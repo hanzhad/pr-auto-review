@@ -24,12 +24,16 @@ the diff creates them:
   leaving sibling copies out of sync;
 - heuristic parsing or guessing in a `Reader` to recover structure discarded or
   concatenated by an upstream `Writer` in this repository;
-- a generic module, protocol, or repository embedding a caller-specific branch,
-  or sorting/filtering on an unindexed payload expression that degrades with
-  table growth;
+- a generic module or protocol embedding a caller-specific branch (explicit
+  domain queries in a storage adapter or repository are not a caller-specific
+  branch), or unbounded reads, N+1 queries, or sorting/filtering on an
+  unindexed payload expression — flag these only when provable from the
+  repository's code and schema or migrations that query count or transferred
+  rows scale with the full table or collection without a limit;
 - wall-clock timing assertions (`Date.now()`, `performance.now()`, or elapsed
-  duration bounds) used to test algorithmic complexity or logic instead of
-  deterministic operation or comparison counters.
+  duration bounds) used in tests to assert algorithmic complexity or logic; do
+  not require adding operation or comparison counters to production function
+  signatures.
 
 Every finding — bug or structural — names the file and the line plus either the
 concrete failing input or state (and what happens then) or the concrete
@@ -102,6 +106,7 @@ one that says there is none. If a line is not the first line, a numbered
 finding, one of the lines a finding is required to carry, or the scope block,
 delete it.
 
-Ten lines of nothing is worse than one. **No findings.** and a single line
-saying what the change does is a complete review, and it is the right one
+Ten lines of nothing is worse than one. **No findings.** on the first line —
+naming what the change does — followed by the `<details><summary>Read:
+...</summary>` scope block is a complete review, and it is the right one
 whenever the diff is fine.

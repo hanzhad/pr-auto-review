@@ -35,15 +35,15 @@ one thing besides them that goes in. It says what you read and how, so a reader
 knows what the review did not cover. Its shape is fixed because the tool checks
 it against the table of files:
 
-<details><summary>Read: 9 closely · 4 by names and assertions · 2 skimmed · 3 not read · task an earlier change</summary>
+<details><summary>Read: 9 closely · 4 by names and assertions · 2 skimmed · 3 not read · task #<N></summary>
 
 | how | files |
 |---|---|
-| closely, against an earlier change | `lib/core.sh`, `check.yml` |
+| closely, against #<N> | `lib/core.sh`, `check.yml` |
 | names and assertions | `test-a.sh`, `test-b.sh` |
 | skimmed | `README.md` |
 | not read | `pnpm-lock.yaml` (generated), `logo.png` (binary) |
-| task | an earlier change (closing), an earlier change (parent, title only) |
+| task | #<N> (closing), #<N> (parent, title only) |
 </details>
 
 Every path in the table of files appears in exactly one row, written in

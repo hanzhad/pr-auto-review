@@ -1001,15 +1001,19 @@ section_5() (
   if printf '%s' "$readme_findings" | grep -qiE 'adjacent (valid|invalid|valid or invalid|valid/invalid) input|overfit'; then pass; else bad "README findings section missing overfit / adjacent input category"; fi
   if printf '%s' "$readme_findings" | grep -qiE 'canonical (module|helper|owner)|sibling (copy|copies|site)'; then pass; else bad "README findings section missing canonical helper / sibling copy category"; fi
   if printf '%s' "$readme_findings" | grep -qE 'Reader.*Writer|Writer.*Reader'; then pass; else bad "README findings section missing Reader/Writer category"; fi
-  if printf '%s' "$readme_findings" | grep -qiE 'caller-specific branch|unindexed payload'; then pass; else bad "README findings section missing caller-specific branch / unindexed payload category"; fi
+  if printf '%s' "$task_norm" | grep -qi 'explicit domain queries in a storage adapter or repository are not a caller-specific branch'; then pass; else bad "task missing storage adapter/repository domain query exclusion"; fi
+  if printf '%s' "$task_norm" | grep -qi 'provable from the repository' && printf '%s' "$task_norm" | grep -qi 'schema or migrations' && printf '%s' "$task_norm" | grep -qi 'without a limit'; then pass; else bad "task missing provable schema/migrations unbounded read condition"; fi
+  if printf '%s' "$task_norm" | grep -q '<details><summary>Read:'; then pass; else bad "task missing scope block requirement on No findings"; fi
+
+  if printf '%s' "$readme_findings" | grep -qiE 'caller-specific branch|unindexed|unbounded'; then pass; else bad "README findings section missing caller-specific branch / unbounded or unindexed query category"; fi
   if printf '%s' "$readme_findings" | grep -q 'Invariant:' && printf '%s' "$readme_findings" | grep -q 'Test:' && printf '%s' "$readme_findings" | grep -qi 'taste' && printf '%s' "$readme_findings" | grep -qi 'speculative'; then pass; else bad "README findings section missing Invariant:/Test: grounding or taste/speculative exclusion"; fi
 
   if printf '%s' "$task_norm" | grep -q 'Also flag five structural defects when'; then pass; else bad "task missing 'Also flag five structural defects when' count update"; fi
   if printf '%s' "$task_norm" | grep -qiE 'wall-clock|wall clock' && printf '%s' "$task_norm" | grep -q 'Date\.now()' && printf '%s' "$task_norm" | grep -q 'performance\.now()' && printf '%s' "$task_norm" | grep -qiE 'elapsed|duration'; then pass; else bad "task missing wall-clock timing defect criterion (Date.now(), performance.now(), elapsed duration bounds)"; fi
-  if printf '%s' "$task_norm" | grep -qiE 'algorithmic|complexity|logic' && printf '%s' "$task_norm" | grep -qi 'deterministic' && printf '%s' "$task_norm" | grep -qiE '(operation|comparison).*counter'; then pass; else bad "task missing deterministic operation or comparison counters alternative for wall-clock timing defect"; fi
+  if printf '%s' "$task_norm" | grep -qiE 'algorithmic|complexity|logic' && printf '%s' "$task_norm" | grep -qi 'do not require adding operation or comparison counters to production function signatures'; then pass; else bad "task missing removal of operation/comparison counters requirement in production signatures"; fi
 
   if printf '%s' "$readme_findings" | grep -q 'five structural defect classes'; then pass; else bad "README findings section missing 'five structural defect classes'"; fi
-  if printf '%s' "$readme_findings" | grep -qiE 'wall-clock|wall clock|Date\.now\(\)|performance\.now\(\)' && printf '%s' "$readme_findings" | grep -qiE '(operation|comparison).*counter'; then pass; else bad "README findings section missing wall-clock timing vs deterministic operation/comparison counters class"; fi
+  if printf '%s' "$readme_findings" | grep -qiE 'wall-clock|wall clock|Date\.now\(\)|performance\.now\(\)' && printf '%s' "$readme_findings" | grep -qi 'algorithmic complexity or logic'; then pass; else bad "README findings section missing wall-clock timing class"; fi
 
   echo "prompt: $ok ok, $fail FAIL"
   [ "$fail" -eq 0 ]

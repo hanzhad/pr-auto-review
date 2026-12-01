@@ -60,8 +60,8 @@ The reviewer receives a staged repository clone, the PR diff, and `prompt/task.m
 1. **Overfit / adjacent valid or invalid input** — logic that only passes the exact test fixture.
 2. **Canonical helper / sibling copy** — duplicated logic instead of updating the canonical owner.
 3. **Reader/Writer mismatch** — patching a reader to tolerate malformed writer output.
-4. **Caller-specific branch / unindexed payload** — ad-hoc special cases or full-scan lookups.
-5. **Wall-clock timing (`Date.now()` / `performance.now()`)** in tests instead of deterministic operation/comparison counters.
+4. **Caller-specific branch / unbounded or unindexed query** — ad-hoc special cases in generic modules (not explicit domain queries in storage adapters/repositories), or provably unbounded, N+1, or unindexed table-scaling queries.
+5. **Wall-clock timing (`Date.now()` / `performance.now()`)** in tests used to assert algorithmic complexity or logic.
 
 ## Why the task is written here
 

@@ -29,8 +29,9 @@ test exists at this commit and that it would fail without the fix beside it. A
 test added to close a finding and green either way is a finding of its own,
 against the invariant that review named.
 
-If that leaves nothing to say, the review is the first line and nothing else,
-naming the review it is unchanged from:
+If that leaves nothing to say, the review is the first line — naming the review
+it is unchanged from — followed by the `<details><summary>Read: ...</summary>`
+scope block:
 
   **No findings.** — unchanged from the review against <the commit it was written on>
 
