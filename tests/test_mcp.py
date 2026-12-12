@@ -259,57 +259,76 @@ class AutoReviewMcpSubprocessTests(unittest.TestCase):
             self.assertTrue(status_payload["ok"])
             self.assertEqual(status_payload["status"]["tokens"], ["gh-acme.token"])
 
-    def test_pipelined_requests_not_consumed_by_child_stdin(self) -> None:
+    def test_child_stdin_isolated_to_devnull_across_requests(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
-            fake_bin = Path(tmpdir) / "stdin-draining-auto-review"
+            fake_bin = Path(tmpdir) / "check-stdin-auto-review"
             fake_bin.write_text(
-                "#!/usr/bin/env bash\n"
-                "cat >/dev/null\n"
-                "case \"$1\" in\n"
-                "  status) echo '{\"tokens\":[],\"harnesses\":{}}' ;;\n"
-                "  list) echo '{\"version\":1,\"projects\":{}}' ;;\n"
-                "  *) exit 1 ;;\n"
-                "esac\n",
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "st0 = os.fstat(0)\n"
+                "st_null = os.stat(os.devnull)\n"
+                "if (st0.st_dev, st0.st_ino) != (st_null.st_dev, st_null.st_ino):\n"
+                "    sys.stderr.write('child stdin is not /dev/null\\n')\n"
+                "    raise SystemExit(9)\n"
+                "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+                "if cmd == 'status':\n"
+                "    print('{\"tokens\":[],\"harnesses\":{}}')\n"
+                "elif cmd == 'list':\n"
+                "    print('{\"version\":1,\"projects\":{}}')\n"
+                "else:\n"
+                "    raise SystemExit(1)\n",
                 encoding="utf-8",
             )
             fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
 
             env = os.environ.copy()
             env["AUTO_REVIEW_BIN"] = str(fake_bin)
-            requests = (
-                json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 11,
-                        "method": "tools/call",
-                        "params": {"name": "auto_review_status", "arguments": {}},
-                    }
-                )
-                + "\n"
-                + json.dumps(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": 12,
-                        "method": "tools/call",
-                        "params": {"name": "auto_review_list", "arguments": {}},
-                    }
-                )
-                + "\n"
-            )
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [str(REPO_ROOT / "bin" / "auto-review"), "mcp"],
-                input=requests,
-                capture_output=True,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 env=env,
-                check=False,
             )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-            lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-            self.assertEqual([r["id"] for r in lines], [11, 12])
-            for resp in lines:
-                payload = json.loads(resp["result"]["content"][0]["text"])
-                self.assertTrue(payload["ok"])
+            try:
+                assert proc.stdin is not None and proc.stdout is not None
+                req1 = {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "auto_review_status", "arguments": {}},
+                }
+                proc.stdin.write(json.dumps(req1) + "\n")
+                proc.stdin.flush()
+                line1 = proc.stdout.readline()
+                resp1 = json.loads(line1)
+                self.assertEqual(resp1["id"], 11)
+                self.assertFalse(resp1["result"]["isError"])
+                self.assertTrue(json.loads(resp1["result"]["content"][0]["text"])["ok"])
+
+                req2 = {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {"name": "auto_review_list", "arguments": {}},
+                }
+                proc.stdin.write(json.dumps(req2) + "\n")
+                proc.stdin.flush()
+                line2 = proc.stdout.readline()
+                resp2 = json.loads(line2)
+                self.assertEqual(resp2["id"], 12)
+                self.assertFalse(resp2["result"]["isError"])
+                self.assertTrue(json.loads(resp2["result"]["content"][0]["text"])["ok"])
+
+                proc.stdin.close()
+                rc = proc.wait(timeout=10)
+                stderr = proc.stderr.read() if proc.stderr is not None else ""
+                self.assertEqual(rc, 0, stderr)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
 
 if __name__ == "__main__":
