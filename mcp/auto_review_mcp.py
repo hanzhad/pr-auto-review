@@ -159,6 +159,7 @@ def _run_cli(argv: list[str], *, timeout: int) -> tuple[int, str, str]:
     bin_path = resolve_auto_review_bin()
     proc = subprocess.run(
         [bin_path, *argv],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,

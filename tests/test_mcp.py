@@ -259,6 +259,58 @@ class AutoReviewMcpSubprocessTests(unittest.TestCase):
             self.assertTrue(status_payload["ok"])
             self.assertEqual(status_payload["status"]["tokens"], ["gh-acme.token"])
 
+    def test_pipelined_requests_not_consumed_by_child_stdin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_bin = Path(tmpdir) / "stdin-draining-auto-review"
+            fake_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                "cat >/dev/null\n"
+                "case \"$1\" in\n"
+                "  status) echo '{\"tokens\":[],\"harnesses\":{}}' ;;\n"
+                "  list) echo '{\"version\":1,\"projects\":{}}' ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IXUSR)
+
+            env = os.environ.copy()
+            env["AUTO_REVIEW_BIN"] = str(fake_bin)
+            requests = (
+                json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {"name": "auto_review_status", "arguments": {}},
+                    }
+                )
+                + "\n"
+                + json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 12,
+                        "method": "tools/call",
+                        "params": {"name": "auto_review_list", "arguments": {}},
+                    }
+                )
+                + "\n"
+            )
+            proc = subprocess.run(
+                [str(REPO_ROOT / "bin" / "auto-review"), "mcp"],
+                input=requests,
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual([r["id"] for r in lines], [11, 12])
+            for resp in lines:
+                payload = json.loads(resp["result"]["content"][0]["text"])
+                self.assertTrue(payload["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()
