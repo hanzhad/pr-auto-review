@@ -74,6 +74,17 @@ Keeping `prompt/task.md` versioned in the repository lets changes be reviewed an
 - `--skip-if-only <glob>` — skip review when all changed files match low-risk patterns (e.g., docs).
 - `projects.example.json` — example registry schema (`interval` at top level, `paused` per project).
 
+## MCP Server
+
+`bin/auto-review mcp` runs a stdio JSON-RPC 2.0 MCP server for agent integration (local or over SSH: `ssh <host> auto-review mcp`).
+
+- `auto_review_status` — returns `auto-review status --json`.
+- `auto_review_list` — returns `auto-review list --json`.
+- `auto_review_setup` — registers and clones a repository (`repo`, optional `all`, `self_review`).
+- `auto_review_toggle` — pauses or resumes automated reviews (`repo`, `action`, optional `reason` for `pause`).
+
+Credential and token commands (`unlock-token`, `credential`, `login`) are excluded from the MCP surface.
+
 ## Documentation & Tests
 
 - [Architecture & Sandbox Perimeter](docs/architecture.md) — two-UID isolation, `bwrap`/`reviewer.sb`, staged diff context, `commit_id` state model, and harness adapters.

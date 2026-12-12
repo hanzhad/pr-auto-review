@@ -24,6 +24,7 @@ Host commands:
   logs [-f]               Follow container logs
   probe                   Verify the auto-review:local image environment
   unlock-token [args...]  Pipe a token from stdin into the running container tmpfs
+  mcp                     Run the stdio MCP server for agent integration
 
 Container commands (delegated to uid 10001 inside the container):
   setup <owner/repo>      Register, clone, and verify a repository
@@ -46,6 +47,10 @@ HELP
   unlock-token)
     shift
     exec "$REPO_DIR/unlock-token.sh" "$@"
+    ;;
+  mcp)
+    shift
+    exec python3 -B "$REPO_DIR/mcp/auto_review_mcp.py" "$@"
     ;;
   *)
     if [ -t 0 ] && [ -t 1 ]; then
