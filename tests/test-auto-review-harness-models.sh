@@ -1008,12 +1008,14 @@ section_5() (
   if printf '%s' "$readme_findings" | grep -qiE 'caller-specific branch|unindexed|unbounded'; then pass; else bad "README findings section missing caller-specific branch / unbounded or unindexed query category"; fi
   if printf '%s' "$readme_findings" | grep -q 'Invariant:' && printf '%s' "$readme_findings" | grep -q 'Test:' && printf '%s' "$readme_findings" | grep -qi 'taste' && printf '%s' "$readme_findings" | grep -qi 'speculative'; then pass; else bad "README findings section missing Invariant:/Test: grounding or taste/speculative exclusion"; fi
 
-  if printf '%s' "$task_norm" | grep -q 'Also flag five structural defects when'; then pass; else bad "task missing 'Also flag five structural defects when' count update"; fi
+  if printf '%s' "$task_norm" | grep -q 'Also flag six structural defects when'; then pass; else bad "task missing 'Also flag six structural defects when' count update"; fi
   if printf '%s' "$task_norm" | grep -qiE 'wall-clock|wall clock' && printf '%s' "$task_norm" | grep -q 'Date\.now()' && printf '%s' "$task_norm" | grep -q 'performance\.now()' && printf '%s' "$task_norm" | grep -qiE 'elapsed|duration'; then pass; else bad "task missing wall-clock timing defect criterion (Date.now(), performance.now(), elapsed duration bounds)"; fi
   if printf '%s' "$task_norm" | grep -qiE 'algorithmic|complexity|logic' && printf '%s' "$task_norm" | grep -qi 'do not require adding operation or comparison counters to production function signatures'; then pass; else bad "task missing removal of operation/comparison counters requirement in production signatures"; fi
+  if printf '%s' "$task_norm" | grep -qi 'zero live call sites' && printf '%s' "$task_norm" | grep -qi 'production-module imports from test paths'; then pass; else bad "task missing dead production code / test-path import defect criterion"; fi
 
-  if printf '%s' "$readme_findings" | grep -q 'five structural defect classes'; then pass; else bad "README findings section missing 'five structural defect classes'"; fi
+  if printf '%s' "$readme_findings" | grep -q 'six structural defect classes'; then pass; else bad "README findings section missing 'six structural defect classes'"; fi
   if printf '%s' "$readme_findings" | grep -qiE 'wall-clock|wall clock|Date\.now\(\)|performance\.now\(\)' && printf '%s' "$readme_findings" | grep -qi 'algorithmic complexity or logic'; then pass; else bad "README findings section missing wall-clock timing class"; fi
+  if printf '%s' "$readme_findings" | grep -qiE 'dead production code|live production call sites' && printf '%s' "$readme_findings" | grep -qi 'test paths'; then pass; else bad "README findings section missing dead production code / test-path import class"; fi
 
   echo "prompt: $ok ok, $fail FAIL"
   [ "$fail" -eq 0 ]
