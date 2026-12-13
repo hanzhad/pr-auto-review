@@ -143,7 +143,7 @@ What you are looking for is what will misbehave: an inverted or wrong
 condition, an off-by-one, a null or undefined that reaches a dereference, a
 missing await, an error swallowed, a guard or a validation dropped, a caller
 left behind by a changed signature, a race, a resource never released, a
-migration that is not safe to run twice. Also flag five structural defects when
+migration that is not safe to run twice. Also flag six structural defects when
 the diff creates them:
 
 - a rule, pattern, or literal overfitted to one example that misclassifies a
@@ -162,7 +162,12 @@ the diff creates them:
 - wall-clock timing assertions (`Date.now()`, `performance.now()`, or elapsed
   duration bounds) used in tests to assert algorithmic complexity or logic; do
   not require adding operation or comparison counters to production function
-  signatures.
+  signatures;
+- new production functions, classes, handlers, CLI flags, or modules with zero
+  live call sites or wired production entrypoints (dead "salami" code called
+  only from tests, excluding documented public library exports), or
+  production-module imports from test paths (`tests/`, `__tests__/`, `*.test.*`,
+  `*.spec.*`, excluding documented dev-mocks).
 
 Every finding — bug or structural — names the file and the line plus either the
 concrete failing input or state (and what happens then) or the concrete

@@ -55,13 +55,14 @@ When no issues are found, `pr-auto-review` posts a clean commit-pinned review (`
 
 ## What the reviewer is given
 
-The reviewer receives a staged repository clone, the PR diff, and `prompt/task.md`. Findings are restricted to concrete bugs backed by `Invariant:` and `Test:` evidence (never `taste` or `speculative` style nitpicks), plus **five structural defect classes**:
+The reviewer receives a staged repository clone, the PR diff, and `prompt/task.md`. Findings are restricted to concrete bugs backed by `Invariant:` and `Test:` evidence (never `taste` or `speculative` style nitpicks), plus **six structural defect classes**:
 
 1. **Overfit / adjacent valid or invalid input** — logic that only passes the exact test fixture.
 2. **Canonical helper / sibling copy** — duplicated logic instead of updating the canonical owner.
 3. **Reader/Writer mismatch** — patching a reader to tolerate malformed writer output.
 4. **Caller-specific branch / unbounded or unindexed query** — ad-hoc special cases in generic modules (not explicit domain queries in storage adapters/repositories), or provably unbounded, N+1, or unindexed table-scaling queries.
 5. **Wall-clock timing (`Date.now()` / `performance.now()`)** in tests used to assert algorithmic complexity or logic.
+6. **Dead production code / test-path imports** — new production symbols or modules without live production call sites or entrypoints (excluding documented public library exports), or production-module imports from test paths (`tests/`, `__tests__/`, `*.test.*`, `*.spec.*`, excluding documented dev-mocks).
 
 ## Why the task is written here
 
