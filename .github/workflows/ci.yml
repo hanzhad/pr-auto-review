@@ -14,6 +14,17 @@ permissions:
   contents: read
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Lint
+        run: |
+          shellcheck -S error bin/auto-review lib/*.sh auto-review.sh entrypoint.sh sync-tokens.sh unlock-token.sh tests/*.sh
+          python3 scripts/scan.py --tree .
+          python3 -m compileall -q scripts mcp tests
+
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
