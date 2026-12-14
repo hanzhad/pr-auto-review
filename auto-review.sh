@@ -10,10 +10,12 @@
 #                                       credential read from stdin
 #   auto-review credential list         each harness: present or missing, age, last check
 #   auto-review login <harness>         run the harness's login flow, then credential set
-#   auto-review setup <owner/repo> [--all] [--self-review]
+#   auto-review setup <owner/repo> [--all] [--self-review] [--yes] [--json]
 #                                       register, clone and check a project in one step
-#   auto-review pause <repo> [--reason T]   stop reviewing a project (its clone stays)
-#   auto-review resume <repo>           review it again
+#   auto-review pause <repo> [--reason T] [--yes] [--json]
+#                                       stop reviewing a project (its clone stays)
+#   auto-review resume <repo> [--yes] [--json]
+#                                       review it again
 #   auto-review forget <repo>           drop a project from the registry
 #   auto-review set   <repo> <key> <val>  change a repo in the machine registry
 #                                       (model, harness, interval and slots are the
@@ -24,7 +26,8 @@
 #   auto-review status --json           the missing or short tokens, the harnesses in fault
 #   auto-review tick                    one machine tick: every registered project
 #   auto-review tick  <path> [flags]    one pass over one checkout
-#   auto-review list                    the registered projects
+#   auto-review list [--json]           the registered projects
+#   auto-review mcp                     run the stdio MCP server (local checkout)
 #
 # <path> is a git checkout. The repository is read from its origin, so that is
 # the only argument any command needs.
@@ -856,11 +859,177 @@ cmd_agy_token() {
   fi
 }
 
-# --- list ---------------------------------------------------------------
+# --- list, setup, pause, resume -----------------------------------------
+
+_has_json_flag() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json) return 0 ;;
+      --reason) shift 2 2>/dev/null || return 1 ;;
+      *) shift ;;
+    esac
+  done
+  return 1
+}
+
+_cli_fail() {
+  local json_mode="$1" msg="$2"
+  if [ "$json_mode" = 1 ]; then
+    msg="$(scrub_reason "$msg")"
+    jq -cn --arg e "$msg" '{ok: false, error: $e}'
+    exit 1
+  fi
+  die "$msg"
+}
+
+cmd_setup() {
+  local repo="" flags=() reg="$REGISTRY_DEFAULT_FILE" arg owner name file token missing clone slug
+  local json_mode=0
+  _has_json_flag "$@" && json_mode=1
+  for arg in "$@"; do
+    case "$arg" in
+      --all | --self-review) flags+=("$arg") ;;
+      --json | --yes) ;;
+      -*) _cli_fail "$json_mode" "setup: unknown flag $arg (setup takes --all, --self-review, --yes, and --json)" ;;
+      *)
+        [ -z "$repo" ] || _cli_fail "$json_mode" "setup takes one repository"
+        repo="$arg"
+        ;;
+    esac
+  done
+  case "$repo" in
+    '' | */*/* | /* | */) _cli_fail "$json_mode" "setup needs a repository as owner/repo" ;;
+    */*) ;;
+    *) _cli_fail "$json_mode" "setup needs a repository as owner/repo" ;;
+  esac
+  owner="${repo%%/*}"
+  name="$(owner_token_name "$repo")"
+
+  file="$(token_path "$name")"
+  if [ ! -s "$file" ] && [ -s "$(token_path "$(printf '%s' "$repo" | tr / -).token")" ]; then
+    name="$(printf '%s' "$repo" | tr / -).token"
+    file="$(token_path "$name")"
+    if [ "$json_mode" = 1 ]; then
+      log "setup $repo: no $(owner_token_name "$repo") yet, using the old $name" >&2
+    else
+      log "setup $repo: no $(owner_token_name "$repo") yet, using the old $name"
+    fi
+  fi
+  [ -s "$file" ] || _cli_fail "$json_mode" "setup $repo: no $name in $TOKEN_DIR — put the token of $owner there first"
+  token="$(tr -d '[:space:]' <"$file")"
+  [ -n "$token" ] || _cli_fail "$json_mode" "setup $repo: $name is empty"
+  missing="$(setup_missing_permissions "$repo" "$token" | paste -sd, - | sed 's/,/, /g')"
+  [ -z "$missing" ] || _cli_fail "$json_mode" "setup $repo: the token in $name lacks $missing on $repo — grant it on GitHub, then run setup again"
+
+  registry_migrate "$reg" || true
+  registry_adopt "$reg" "$repo" ${flags[@]+"${flags[@]}"} || _cli_fail "$json_mode" "setup $repo: could not write the registry"
+
+  slug="$(printf '%s' "$repo" | tr / -)"
+  clone="$CLONE_ROOT/$slug"
+  if [ ! -d "$clone/.git" ]; then
+    mkdir -p "$CLONE_ROOT"
+    GH_TOKEN="$token" gh repo clone "$repo" "$clone" >/dev/null 2>&1 || _cli_fail "$json_mode" "setup $repo: could not clone it into $clone"
+  fi
+  mkdir -p "$MARKER_DIR"
+  printf '%s\n' "$clone" >"$MARKER_DIR/$slug"
+
+  if [ "$json_mode" = 1 ]; then
+    local all_val sr_val paused_val
+    all_val="$(registry_get "$reg" "$repo" all false)"
+    sr_val="$(registry_get "$reg" "$repo" self_review false)"
+    paused_val="$(registry_get "$reg" "$repo" paused false)"
+    [ "$all_val" = true ] || all_val=false
+    [ "$sr_val" = true ] || sr_val=false
+    [ "$paused_val" = true ] || paused_val=false
+    jq -cn --arg repo "$repo" --argjson all "$all_val" --argjson sr "$sr_val" --argjson paused "$paused_val" \
+      '{ok: true, repo: $repo, all: $all, self_review: $sr, paused: $paused}'
+    return 0
+  fi
+
+  echo "setup $repo: registered, cloned to $clone"
+  registry_list "$reg" | awk -v r="$repo" 'NR <= 2 || $1 == r'
+  echo "would pick up $(setup_dry_pick "$repo" \
+    "$(registry_get "$reg" "$repo" all false)" "$(registry_get "$reg" "$repo" self_review false)" "$token") open pull request(s) on the next tick"
+}
+
+cmd_pause() {
+  local repo="" reason="" json_mode=0
+  _has_json_flag "$@" && json_mode=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --reason)
+        [ $# -ge 2 ] || _cli_fail "$json_mode" "pause: --reason needs a text"
+        reason="$2"
+        shift 2
+        ;;
+      --json | --yes) shift ;;
+      -*) _cli_fail "$json_mode" "pause: unknown flag $1" ;;
+      *)
+        [ -z "$repo" ] || _cli_fail "$json_mode" "pause takes one repository"
+        repo="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$repo" ] || _cli_fail "$json_mode" "pause needs a repository"
+  registry_migrate "$REGISTRY_DEFAULT_FILE" || true
+  registry_pause "$REGISTRY_DEFAULT_FILE" "$repo" "$reason" || _cli_fail "$json_mode" "pause $repo: nothing changed"
+  if [ "$json_mode" = 1 ]; then
+    jq -cn --arg repo "$repo" --arg reason "$reason" \
+      '{ok: true, repo: $repo, paused: true, reason: $reason}'
+    return 0
+  fi
+  echo "paused $repo"
+}
+
+cmd_resume() {
+  local repo="" json_mode=0
+  _has_json_flag "$@" && json_mode=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --json | --yes) shift ;;
+      -*) _cli_fail "$json_mode" "resume: unknown flag $1" ;;
+      *)
+        [ -z "$repo" ] || _cli_fail "$json_mode" "resume takes one repository"
+        repo="$1"
+        shift
+        ;;
+    esac
+  done
+  [ -n "$repo" ] || _cli_fail "$json_mode" "resume needs one repository"
+  registry_migrate "$REGISTRY_DEFAULT_FILE" || true
+  registry_resume "$REGISTRY_DEFAULT_FILE" "$repo" || _cli_fail "$json_mode" "resume $repo: nothing changed"
+  if [ "$json_mode" = 1 ]; then
+    jq -cn --arg repo "$repo" '{ok: true, repo: $repo, paused: false}'
+    return 0
+  fi
+  echo "resumed $repo"
+}
 
 cmd_list() {
+  local json_mode=0 arg
+  local pass_args=()
+  for arg in "$@"; do
+    case "$arg" in
+      --json) json_mode=1 ;;
+      --yes) ;;
+      *) pass_args+=("$arg") ;;
+    esac
+  done
   migrate_registry
-  registry_list "$@"
+  if [ "$json_mode" = 1 ]; then
+    registry_init "$REGISTRY_DEFAULT_FILE" || {
+      printf '{"ok":false,"error":"could not initialize registry"}\n'
+      return 1
+    }
+    if ! jq -cn --slurpfile reg "$REGISTRY_DEFAULT_FILE" \
+      '({version: 1, harness: "claude-code", model: "sonnet", projects: {}} + ($reg[0] // {})) + {ok: true}'; then
+      printf '{"ok":false,"error":"could not read registry"}\n'
+      return 1
+    fi
+    return 0
+  fi
+  registry_list ${pass_args[@]+"${pass_args[@]}"}
 }
 
 # --- tick ---------------------------------------------------------------
@@ -2355,13 +2524,22 @@ fi
 # a mistake to scold. Handled here rather than deeper down, because a `usage`
 # called from inside a $(…) substitution would print into a variable and then
 # exit only the subshell.
-for arg in "$@"; do
-  case "$arg" in
-    -h | --help | help) usage 0 ;;
-  esac
-done
+if [ "${1:-}" != mcp ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      -h | --help | help) usage 0 ;;
+    esac
+  done
+fi
 
 case "${1:-}" in
+  mcp)
+    shift
+    mcp_script="$(dirname "$SELF")/mcp/auto_review_mcp.py"
+    [ -f "$mcp_script" ] || die "mcp server not found at $mcp_script"
+    command -v python3 >/dev/null 2>&1 || die "python3 is not on PATH"
+    exec python3 -B "$mcp_script" "$@"
+    ;;
   setup)
     shift
     cmd_setup "$@"
