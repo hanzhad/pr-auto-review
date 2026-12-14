@@ -75,16 +75,57 @@ Keeping `prompt/task.md` versioned in the repository lets changes be reviewed an
 - `--skip-if-only <glob>` — skip review when all changed files match low-risk patterns (e.g., docs).
 - `projects.example.json` — example registry schema (`interval` at top level, `paused` per project).
 
-## MCP Server
+## Platform Support & Installation
 
-`bin/auto-review mcp` runs a stdio JSON-RPC 2.0 MCP server for agent integration (local or over SSH: `ssh <host> auto-review mcp`).
+| Platform | Runtime Mode | MCP Transport | Notes |
+| --- | --- | --- | --- |
+| Linux / VPS | Docker daemon + `bwrap` | Local stdio or SSH | Runs headless with `--json` and `--yes` |
+| macOS | Docker or `sandbox-exec` | Local stdio or SSH | Uses `reviewer.sb` when run natively |
+| Windows | Remote VPS client | `ssh -T -o BatchMode=yes` | Uses `scripts/install.py --ssh <host>` |
 
-- `auto_review_status` — returns `auto-review status --json`.
-- `auto_review_list` — returns `auto-review list --json`.
-- `auto_review_setup` — registers and clones a repository (`repo`, optional `all`, `self_review`).
-- `auto_review_toggle` — pauses or resumes automated reviews (`repo`, `action`, optional `reason` for `pause`).
+Install the plugin bundle and MCP configuration with one command:
 
-Credential and token commands (`unlock-token`, `credential`, `login`) are excluded from the MCP surface.
+```bash
+# Local machine (Antigravity default)
+python3 scripts/install.py local
+
+# Remote VPS over SSH (Antigravity, Claude Code, or Cursor)
+python3 scripts/install.py --ssh <host> --client all --yes
+```
+
+Pass `--check --json` to detect drift or `--dry-run --json` to preview changes.
+The installer never modifies `config/config.json`.
+
+## MCP Server & Approval Matrix
+
+`bin/auto-review mcp` runs a pure local stdio JSON-RPC 2.0 MCP server.
+Remote clients connect with `ssh -T -o BatchMode=yes <host> auto-review mcp`.
+
+| Action / Command | Policy | Scope |
+| --- | --- | --- |
+| `auto_review_status` | `allow` | Read daemon and token status (`auto-review status --json`) |
+| `auto_review_list` | `allow` | List registered repositories (`auto-review list --json`) |
+| `auto_review_setup` | `ask` | Register and clone a repository (`repo`, `all`, `self_review`) |
+| `auto_review_toggle` | `ask` | Pause or resume repository reviews (`repo`, `action`, `reason`) |
+| `token`, `claude-token`, `credential`, `login`, `unlock-token` | CLI-only | Secret injection and auth stay outside MCP |
+| `tick`, `set-global`, `up`, `down` | CLI-only | Daemon and global operator controls stay outside MCP |
+
+### Client Snippets
+
+**Antigravity** (`~/.gemini/config/plugins/pr-auto-review/mcp_config.json`), **Claude Code** (`~/.claude.json`), and **Cursor** (`~/.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "pr-auto-review": {
+      "command": "ssh",
+      "args": ["-T", "-o", "BatchMode=yes", "<host>", "auto-review", "mcp"]
+    }
+  }
+}
+```
+
+For local Linux or macOS setups, replace `command` and `args` with `"command": "python3"` and `"args": ["-B", "/path/to/pr-auto-review/mcp/auto_review_mcp.py"]`.
 
 ## Documentation & Tests
 

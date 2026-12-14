@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "pr-auto-review": {
+      "command": "auto-review",
+      "args": [
+        "mcp"
+      ]
+    }
+  }
+}
