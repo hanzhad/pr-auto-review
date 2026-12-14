@@ -51,7 +51,7 @@ bin/auto-review logs -f
 1. **[high]** `src/auth/session.ts:42` — `verifyToken()` falls back to an empty secret when `JWT_SECRET` is unset, allowing forged tokens to validate.
 ```
 
-When no issues are found, `pr-auto-review` posts a clean commit-pinned review (`No findings`) so downstream gates like [`pr-gate`](https://github.com/hanzhad/pr-gate) can verify the exact `headRefOid`.
+When no issues exist, `pr-auto-review` posts a clean commit-pinned review (`No findings`) so downstream gates like [`delivery-gate`](https://github.com/hanzhad/delivery-gate) verify the exact `headRefOid`.
 
 ## What the reviewer is given
 
@@ -113,5 +113,5 @@ python3 scripts/scan.py --history
 | [`pin-vault`](https://github.com/hanzhad/pin-vault) | PIN-protected, machine-bound credential vault with `stdin` daemon unlock |
 | [`docker-ci-gate`](https://github.com/hanzhad/docker-ci-gate) | Single-use Docker GitHub Actions runners behind a tmpfs credential gate |
 | [`pr-auto-review`](https://github.com/hanzhad/pr-auto-review) *(this repo)* | Sandboxed continuous PR auto-reviewer across repositories |
-| [`pr-gate`](https://github.com/hanzhad/pr-gate) | Deterministic zero-dependency PR merge gate and NDJSON watcher |
+| [`delivery-gate`](https://github.com/hanzhad/delivery-gate) | Deterministic PR merge gate, workspace policy engine, and NDJSON watcher |
 | [`ops-console`](https://github.com/hanzhad/ops-console) | Local operations console for slots, CI gate queue, and GitHub API quota |
