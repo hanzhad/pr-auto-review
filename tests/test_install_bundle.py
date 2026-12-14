@@ -352,6 +352,33 @@ class InstallScriptTests(unittest.TestCase):
                     f"unexpected install side effect for host {host!r}",
                 )
 
+    def test_preserves_unrelated_non_ascii_keys_in_claude_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            preview = _run_install("local", "--client", "claude", "--dry-run", "--json", home=home)
+            self.assertEqual(preview.returncode, 0, preview.stderr or preview.stdout)
+            expected_entry = _server_entry(json.loads(preview.stdout)["snippets"]["claude"])
+
+            claude_json = home / ".claude.json"
+            payload = {
+                "projects": {"/home/user/café": {"trusted": True}},
+                "mcpServers": {"pr-auto-review": expected_entry},
+            }
+            original_bytes = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+            claude_json.write_bytes(original_bytes)
+
+            check_proc = _run_install(
+                "local", "--client", "claude", "--yes", "--check", "--json", home=home
+            )
+            self.assertEqual(check_proc.returncode, 0, check_proc.stderr or check_proc.stdout)
+            check_data = json.loads(check_proc.stdout)
+            self.assertTrue(check_data.get("ok"))
+            self.assertEqual(check_data.get("changed"), [])
+
+            apply_proc = _run_install("local", "--client", "claude", "--yes", "--json", home=home)
+            self.assertEqual(apply_proc.returncode, 0, apply_proc.stderr or apply_proc.stdout)
+            self.assertEqual(claude_json.read_bytes(), original_bytes)
+
 
 class ReadmeMatrixTests(unittest.TestCase):
     def test_readme_contains_platform_matrix_snippets_and_boundaries(self) -> None:
