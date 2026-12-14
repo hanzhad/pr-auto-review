@@ -139,7 +139,26 @@ harness_pairs_in_use() {
 # `auto-review status --json`: the tokens with a problem and the state of each
 # harness in use, as one JSON object.
 cmd_status() {
-  [ "${1:-}" = --json ] || die "status needs --json"
+  local json_mode=0 arg
+  for arg in "$@"; do
+    [ "$arg" = --json ] && json_mode=1
+  done
+  for arg in "$@"; do
+    case "$arg" in
+      --json | --yes) ;;
+      *)
+        if declare -F _cli_fail >/dev/null 2>&1; then
+          _cli_fail "$json_mode" "status: unknown flag $arg"
+        elif [ "$json_mode" = 1 ]; then
+          jq -cn --arg e "$(scrub_reason "status: unknown flag $arg")" '{ok: false, error: $e}'
+          exit 1
+        else
+          die "status: unknown flag $arg"
+        fi
+        ;;
+    esac
+  done
+  [ "$json_mode" = 1 ] || die "status needs --json"
   local tokens='[]' harnesses='{}' reg="$REGISTRY_DEFAULT_FILE" owner name problem
   local pairs h m spec file min state message msg
   if [ -f "$reg" ]; then
