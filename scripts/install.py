@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +88,26 @@ def _collect_plugin_files(mcp_payload: dict[str, Any]) -> dict[str, bytes]:
     return files
 
 
+def _atomic_write_bytes(dest: Path, content: bytes) -> None:
+    """Write content atomically via a temporary file in dest's directory."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(dest.stat().st_mode) if dest.exists() else 0o644
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _sync_antigravity(
     target: Path,
     mcp_payload: dict[str, Any],
@@ -102,8 +125,7 @@ def _sync_antigravity(
         if existing != content:
             changed.append(str(dest))
             if write:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(content)
+                _atomic_write_bytes(dest, content)
 
     if install_root.is_dir():
         for existing_path in sorted(install_root.rglob("*")):
@@ -131,7 +153,6 @@ def _plan_mcp_json_merge(
     *,
     write: bool,
 ) -> list[str]:
-    existing_raw: bytes | None = None
     data: dict[str, Any] = {}
     if config_path.is_file():
         existing_raw = config_path.read_bytes()
@@ -149,13 +170,13 @@ def _plan_mcp_json_merge(
     elif not isinstance(servers, dict):
         raise ValueError(f"expected mcpServers object in {config_path}")
 
-    servers[SERVER_NAME] = entry
-    desired = (json.dumps(data, indent=2) + "\n").encode("utf-8")
-    if existing_raw == desired:
+    if servers.get(SERVER_NAME) == entry:
         return []
+
+    servers[SERVER_NAME] = entry
+    desired = (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     if write:
-        config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_bytes(desired)
+        _atomic_write_bytes(config_path, desired)
     return [str(config_path)]
 
 
