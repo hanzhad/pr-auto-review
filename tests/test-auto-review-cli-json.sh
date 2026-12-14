@@ -140,6 +140,16 @@ check "status --json: exit 0" 0 "$rc"
 check_jq "status --json: contract" "$out" \
   '(.tokens | type == "array") and (.harnesses | type == "object")'
 
+out=$(ar status --yes --json 2>"$fx/err.log"); rc=$?
+check "status --yes --json: exit 0" 0 "$rc"
+check_jq "status --yes --json: contract" "$out" \
+  '(.tokens | type == "array") and (.harnesses | type == "object")'
+
+out=$(ar status --json --unknown 2>"$fx/err.log"); rc=$?
+check "status --json --unknown: non-zero" 1 "$([ "$rc" -ne 0 ] && echo 1 || echo 0)"
+check_jq "status --json --unknown: ok=false and error" "$out" \
+  '.ok == false and (.error | type == "string" and length > 0)'
+
 # 7. --json failure envelopes (non-zero exit, ok=false, error message)
 out=$(ar pause acme/missing --yes --json 2>"$fx/err.log"); rc=$?
 check "pause unregistered --json: non-zero" 1 "$([ "$rc" -ne 0 ] && echo 1 || echo 0)"
