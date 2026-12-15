@@ -162,6 +162,8 @@ def _run_cli(argv: list[str], *, timeout: int) -> tuple[int, str, str]:
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
         check=False,
     )
@@ -169,12 +171,19 @@ def _run_cli(argv: list[str], *, timeout: int) -> tuple[int, str, str]:
 
 
 def _cli_failure(rc: int, stdout: str, stderr: str) -> tuple[bool, dict[str, Any]]:
-    return False, {
+    payload: dict[str, Any] = {
         "ok": False,
         "exit_code": rc,
         "stderr": stderr.strip(),
         "stdout": stdout.strip(),
     }
+    try:
+        parsed = json.loads(stdout)
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+            payload["error"] = parsed["error"]
+    except ValueError:
+        pass
+    return False, payload
 
 
 def call_tool(
@@ -216,9 +225,25 @@ def call_tool(
                 argv.append("--all")
             if self_review:
                 argv.append("--self-review")
+            argv.append("--json")
             rc, stdout, stderr = runner(argv, timeout=_SETUP_TIMEOUT_S)
             if rc != 0:
                 return _cli_failure(rc, stdout, stderr)
+            try:
+                data = json.loads(stdout)
+                if isinstance(data, dict):
+                    if data.get("ok") is False:
+                        return _cli_failure(rc or 1, stdout, stderr)
+                    return True, {
+                        "ok": True,
+                        "repo": data.get("repo", repo),
+                        "all": data.get("all", review_all),
+                        "self_review": data.get("self_review", self_review),
+                        "paused": data.get("paused", False),
+                        "result": data,
+                    }
+            except ValueError:
+                pass
             return True, {
                 "ok": True,
                 "repo": repo,
@@ -237,9 +262,27 @@ def call_tool(
             argv = [action, repo]
             if action == "pause" and reason:
                 argv.extend(["--reason", reason])
+            argv.append("--json")
             rc, stdout, stderr = runner(argv, timeout=_STATUS_TIMEOUT_S)
             if rc != 0:
                 return _cli_failure(rc, stdout, stderr)
+            try:
+                data = json.loads(stdout)
+                if isinstance(data, dict):
+                    if data.get("ok") is False:
+                        return _cli_failure(rc or 1, stdout, stderr)
+                    out_payload: dict[str, Any] = {
+                        "ok": True,
+                        "repo": data.get("repo", repo),
+                        "action": action,
+                        "paused": data.get("paused", action == "pause"),
+                        "result": data,
+                    }
+                    if "reason" in data:
+                        out_payload["reason"] = data["reason"]
+                    return True, out_payload
+            except ValueError:
+                pass
             return True, {
                 "ok": True,
                 "repo": repo,
@@ -356,6 +399,7 @@ def dispatch_message(
                         "text": json.dumps(payload, indent=2, sort_keys=True),
                     }
                 ],
+                "structuredContent": payload,
                 "isError": not ok,
             },
         }
