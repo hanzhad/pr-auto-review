@@ -1833,6 +1833,114 @@ FAKE
   check "entrypoint sleep (rate_limited on graphql, reset in 60s): ~65s (60..68)" "yes" \
     "$(case "$got_rl_gql" in ''|*[!0-9]*) echo no ;; *) [ "$got_rl_gql" -ge 60 ] && [ "$got_rl_gql" -le 68 ] && echo yes || echo "no:$got_rl_gql" ;; esac)"
 
+  # --- Part 5: AUTO_REVIEW_MATERIAL_ROOT, reviewer_material_prune, and MACHINE_WORK ---
+  mat_fx="$fixtures/material"
+  mkdir -p "$mat_fx/src/.git" "$mat_fx/src/sub" "$mat_fx/tmp" "$mat_fx/sym-target"
+  printf 'hello\n' >"$mat_fx/src/sub/file.txt"
+  printf 'secret\n' >"$mat_fx/src/.git/config"
+  printf 'keep\n' >"$mat_fx/sym-target/ok.txt"
+
+  (
+    # shellcheck source=../lib/reviewer-uid.sh
+    . "$here/lib/reviewer-uid.sh"
+
+    # Prepare under AUTO_REVIEW_MATERIAL_ROOT (creates missing parent with 0755)
+    AUTO_REVIEW_MATERIAL_ROOT="$mat_fx/root/nested"
+    export AUTO_REVIEW_MATERIAL_ROOT
+    m1="$(reviewer_material_prepare "$mat_fx/src")"
+    printf '%s\n' "$m1" >"$mat_fx/m1.path"
+    stat -c '%a' "$AUTO_REVIEW_MATERIAL_ROOT" >"$mat_fx/root.mode" 2>/dev/null || stat -f '%Lp' "$AUTO_REVIEW_MATERIAL_ROOT" >"$mat_fx/root.mode"
+
+    # Prepare fallback to TMPDIR when AUTO_REVIEW_MATERIAL_ROOT is unset
+    unset AUTO_REVIEW_MATERIAL_ROOT
+    TMPDIR="$mat_fx/tmp" m2="$(reviewer_material_prepare "$mat_fx/src")"
+    printf '%s\n' "$m2" >"$mat_fx/m2.path"
+
+    # Prune removes stale auto-review-material.* directories only
+    mkdir -p "$mat_fx/prune/auto-review-material.staleA" "$mat_fx/prune/keep-dir"
+    printf 'keep\n' >"$mat_fx/prune/keep-file"
+    ln -s "$mat_fx/sym-target" "$mat_fx/prune/auto-review-material.symlink"
+    reviewer_material_prune "$mat_fx/prune"
+
+    # Prune with unset AUTO_REVIEW_MATERIAL_ROOT is a safe no-op
+    reviewer_material_prune
+  )
+  m1="$(cat "$mat_fx/m1.path")"
+  m2="$(cat "$mat_fx/m2.path")"
+  check "reviewer_material_prepare: uses AUTO_REVIEW_MATERIAL_ROOT" "$mat_fx/root/nested" "$(dirname "$m1")"
+  check "reviewer_material_prepare: creates parent with 0755" "755" "$(cat "$mat_fx/root.mode")"
+  check "reviewer_material_prepare: copies files without .git" "hello:absent" "$(cat "$m1/sub/file.txt"):$([ -e "$m1/.git" ] && echo present || echo absent)"
+  check "reviewer_material_prepare: falls back to TMPDIR when unset" "$mat_fx/tmp" "$(dirname "$m2")"
+  check "reviewer_material_prune: removes stale material dir" "absent" "$([ -e "$mat_fx/prune/auto-review-material.staleA" ] && echo present || echo absent)"
+  check "reviewer_material_prune: keeps unrelated dir and file" "present:present" "$([ -d "$mat_fx/prune/keep-dir" ] && echo present || echo absent):$([ -f "$mat_fx/prune/keep-file" ] && echo present || echo absent)"
+  check "reviewer_material_prune: preserves symlink and target" "present:present" "$([ -L "$mat_fx/prune/auto-review-material.symlink" ] && echo present || echo absent):$([ -f "$mat_fx/sym-target/ok.txt" ] && echo present || echo absent)"
+
+  # Entrypoint daemon startup sets 0755 and prunes stale material before ticking
+  mkdir -p "$ep_root/material/auto-review-material.orphan" "$ep_root/material/other"
+  chmod 0700 "$ep_root/material"
+  env -u AUTO_REVIEW_INTERVAL HOME="$ep_root/home" \
+    AUTO_REVIEW_REGISTRY="$ep_root/var/projects.json" \
+    AUTO_REVIEW_LOCK_DIR="$ep_root/run" \
+    AUTO_REVIEW_CLONE_ROOT="$ep_root/clones" \
+    AUTO_REVIEW_MATERIAL_ROOT="$ep_root/material" \
+    AUTO_REVIEW_STATUS_FILE="$ep_root/run/status.json" \
+    FAKE_SLEEP_OUT="$ep_root/sleep-arg" \
+    PATH="$ep_root/bin:$PATH" \
+    "$ep_root/entrypoint.sh" daemon >/dev/null 2>&1 || true
+  ep_mat_mode="$(stat -c '%a' "$ep_root/material" 2>/dev/null || stat -f '%Lp' "$ep_root/material")"
+  check "entrypoint daemon: sets material root mode to 0755" "755" "$ep_mat_mode"
+  check "entrypoint daemon: prunes stale material dir before tick" "absent" "$([ -e "$ep_root/material/auto-review-material.orphan" ] && echo present || echo absent)"
+  check "entrypoint daemon: keeps unrelated dir in material root" "present" "$([ -d "$ep_root/material/other" ] && echo present || echo absent)"
+
+  # MACHINE_WORK uses AUTO_REVIEW_LOCK_DIR when writable, falls back to TMPDIR otherwise
+  mw_fx="$fixtures/machine-work"
+  mkdir -p "$mw_fx/lock" "$mw_fx/tmp" "$mw_fx/bin"
+  for b in gh claude jq; do
+    printf '#!/bin/sh\nexit 0\n' >"$mw_fx/bin/$b"
+    chmod 755 "$mw_fx/bin/$b"
+  done
+  printf '{"version":1,"projects":{"acme/mw":{"enabled":true}}}\n' >"$mw_fx/reg.json"
+  run_mw_probe() {
+    local lock_dir="$1" out_file="$2"
+    (
+      # shellcheck source=../lib/machine-tick.sh
+      . "$here/lib/machine-tick.sh"
+      PATH="$mw_fx/bin:$PATH"
+      OS="Darwin"
+      REGISTRY_DEFAULT_FILE="$mw_fx/reg.json"
+      AUTO_REVIEW_STATE_DIR="$mw_fx/state"
+      AUTO_REVIEW_LOCK_DIR="$lock_dir"
+      export TMPDIR="$mw_fx/tmp"
+      MODEL="m" HARNESS="claude-code" PLAN_OVER="0" PLAN_OVER_FILES="0" READ_BUDGET="0"
+      log() { :; }
+      die() { exit 1; }
+      registry_list_enabled() { printf 'acme/mw\n'; }
+      sched_parallel() { printf '1\n'; }
+      sched_slots() { printf '1\n'; }
+      sched_workers() { printf '1\n'; }
+      status_interval_s() { printf '60\n'; }
+      machine_lock_take() { return 0; }
+      status_tick_error_clear() { :; }
+      machine_check_rate_limit() { return 0; }
+      registry_get_global() { printf '%s\n' "$3"; }
+      harness_load() { return 0; }
+      status_phase_set() { :; }
+      status_queued_set() { printf '%s\n' "$(dirname "$1")" >"$out_file"; }
+      status_active_reset() { :; }
+      machine_list_project() { return 0; }
+      sched_pick() { return 1; }
+      cmd_machine_tick
+    )
+  }
+  run_mw_probe "$mw_fx/lock" "$mw_fx/work-in-lock.path"
+  mw_in_lock="$(cat "$mw_fx/work-in-lock.path")"
+  check "MACHINE_WORK: created under AUTO_REVIEW_LOCK_DIR when writable" "$mw_fx/lock" "$(dirname "$mw_in_lock")"
+  check "MACHINE_WORK: cleaned up after tick" "absent" "$([ -e "$mw_in_lock" ] && echo present || echo absent)"
+
+  run_mw_probe "$mw_fx/missing-lock-dir" "$mw_fx/work-fallback.path"
+  mw_fallback="$(cat "$mw_fx/work-fallback.path")"
+  check "MACHINE_WORK: falls back to TMPDIR when AUTO_REVIEW_LOCK_DIR is not writable" "$mw_fx/tmp" "$(dirname "$mw_fallback")"
+
   exit "$fail"
 )
 

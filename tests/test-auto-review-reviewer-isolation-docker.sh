@@ -72,7 +72,10 @@ printf 'ghp_FIXTURE\n' >/run/auto-review/r.token
 mkdir -p "$t/src/.git" "$t/src/sub"; echo code >"$t/src/sub/a.txt"; echo secret >"$t/src/.git/config"
 check "gate runs as 10001" 10001 "$gate_uid"
 check "reviewer_uid_mode is on" yes "$(reviewer_uid_mode && echo yes || echo no)"
+check "AUTO_REVIEW_MATERIAL_ROOT points to /var/cache/auto-review-material" /var/cache/auto-review-material "${AUTO_REVIEW_MATERIAL_ROOT:-}"
+check "material root is 0755 owned by the gate" "755 10001" "$(stat -c '%a %u' /var/cache/auto-review-material)"
 m=$(reviewer_material_prepare "$t/src")
+check "material lives under /var/cache/auto-review-material" /var/cache/auto-review-material "$(dirname "$m")"
 check "material has the tree" code "$(cat "$m/sub/a.txt")"
 check "material has no .git" absent "$([ -e "$m/.git" ] && echo present || echo absent)"
 home=$(reviewer_home_name)
@@ -86,6 +89,7 @@ check "reviewer cannot list the token dir" unreadable "$(r 'ls /run/auto-review 
 check "reviewer cannot read the gate's /proc/<pid>/environ" unreadable "$(r "cat /proc/$$/environ >/dev/null 2>&1 && echo readable || echo unreadable")"
 check "reviewer cannot read any process environ" 0 "$(r 'n=0; for f in /proc/[0-9]*/environ; do cat "$f" >/dev/null 2>&1 && [ "$f" != "/proc/$$/environ" ] && n=$((n+1)); done; echo $n' | tr -d ' ')"
 check "reviewer reads the material" code "$(r "cat $m/sub/a.txt")"
+check "reviewer cannot write in the material root" denied "$(r 'touch /var/cache/auto-review-material/x 2>/dev/null && echo wrote || echo denied')"
 check "reviewer cannot write in the material" denied "$(r "touch $m/x 2>/dev/null && echo wrote || echo denied")"
 check "reviewer cannot change a material file" denied "$(r "echo x >>$m/sub/a.txt 2>/dev/null && echo wrote || echo denied")"
 check "reviewer cannot switch back to the gate uid" denied "$(r 'setpriv --reuid 10001 --regid 10001 --clear-groups true 2>/dev/null && echo switched || echo denied')"
@@ -101,7 +105,9 @@ rm -r -f /var/lib/auto-review/clones/acme-widgets
 check "reviewer has a writable HOME of its own" ok "$(r 'touch "$HOME/f" && echo ok')"
 reviewer_home_remove "$home"
 check "the reviewer HOME is gone after reviewer_home_remove" gone "$(reviewer_exec "$home" sh -c '[ -e "$HOME" ] && echo present || echo gone')"
-rm -rf "$m" "$t"
+reviewer_material_prune
+check "reviewer_material_prune removes staged material" gone "$([ -e "$m" ] && echo present || echo gone)"
+rm -rf "$t"
 exit "$bad"
 INNER
 

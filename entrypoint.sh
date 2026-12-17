@@ -119,6 +119,15 @@ case "${1:-daemon}" in
       fail=1
     fi
 
+    # 5. Material staging directory
+    material_root="${AUTO_REVIEW_MATERIAL_ROOT:-/var/cache/auto-review-material}"
+    if [ -d "$material_root" ]; then
+      echo "ok    material staging dir present: $material_root"
+    else
+      echo "FAIL  missing material staging dir: $material_root"
+      fail=1
+    fi
+
     exit "$fail"
     ;;
 
@@ -128,6 +137,13 @@ case "${1:-daemon}" in
     export AUTO_REVIEW_REGISTRY="${AUTO_REVIEW_REGISTRY:-/var/lib/auto-review/projects.json}"
     export AUTO_REVIEW_LOCK_DIR="${AUTO_REVIEW_LOCK_DIR:-/run/auto-review}"
     export AUTO_REVIEW_STATUS_FILE="${AUTO_REVIEW_LOCK_DIR:-/run/auto-review}/status.json"
+    export AUTO_REVIEW_MATERIAL_ROOT="${AUTO_REVIEW_MATERIAL_ROOT:-/var/cache/auto-review-material}"
+    if [ -d "$AUTO_REVIEW_MATERIAL_ROOT" ]; then
+      chmod 0755 "$AUTO_REVIEW_MATERIAL_ROOT" 2>/dev/null || true
+    fi
+    if declare -F reviewer_material_prune >/dev/null 2>&1; then
+      reviewer_material_prune "$AUTO_REVIEW_MATERIAL_ROOT"
+    fi
     if [ -d "${AUTO_REVIEW_LOCK_DIR:-/run/auto-review}" ] && declare -F status_daemon_started >/dev/null 2>&1; then
       status_daemon_started
     fi

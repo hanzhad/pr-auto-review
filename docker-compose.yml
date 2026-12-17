@@ -30,6 +30,7 @@ services:
       # git checkout, written only by the container's own CLI.
       - auto-review-state:/var/lib/auto-review
       - auto-review-clones:/var/lib/auto-review/clones
+      - auto-review-material:/var/cache/auto-review-material
       # The checkout, read-only: an untracked projects.json in it from before the
       # volume is copied into the registry once, at start (see the README).
       - .:/etc/auto-review/legacy:ro
@@ -43,3 +44,5 @@ volumes:
     name: auto-review-state
   auto-review-clones:
     name: auto-review-clones
+  auto-review-material:
+    name: auto-review-material

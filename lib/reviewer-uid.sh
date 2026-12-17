@@ -63,12 +63,17 @@ reviewer_home_name() {
   printf '%s/r.%s.%s' "${AUTO_REVIEW_REVIEWER_HOME_ROOT:-$REVIEWER_HOME_ROOT_DEFAULT}" "$$" "$RANDOM$RANDOM"
 }
 
-# $1 = the tree to copy. Prints the path of a new directory holding that tree
+# $1 = source tree to copy. Prints the path of a new directory holding that tree
 # without .git, owned by the caller, 0755/0644: readable by the reviewer, not
 # writable by it.
 reviewer_material_prepare() {
-  local src="$1" dir
-  dir="$(mktemp -d "${TMPDIR:-/tmp}/auto-review-material.XXXXXX")" || return 1
+  local src="$1" root dir
+  root="${AUTO_REVIEW_MATERIAL_ROOT:-${TMPDIR:-/tmp}}"
+  mkdir -p "$root" || return 1
+  if [ -n "${AUTO_REVIEW_MATERIAL_ROOT:-}" ]; then
+    chmod 0755 "$root" 2>/dev/null || true
+  fi
+  dir="$(mktemp -d "$root/auto-review-material.XXXXXX")" || return 1
   tar -C "$src" --exclude=./.git -cf - . | tar -C "$dir" --no-same-owner --no-same-permissions -xf -
   local -a st=("${PIPESTATUS[@]}")
   if [ "${st[0]:-1}" != 0 ] || [ "${st[1]:-1}" != 0 ]; then
@@ -77,6 +82,19 @@ reviewer_material_prepare() {
   fi
   chmod -R u+rwX,go+rX,go-w "$dir" && chmod 755 "$dir" || { rm -rf "$dir"; return 1; }
   printf '%s' "$dir"
+}
+
+# Remove stale auto-review-material.* directories under the material root.
+# Pass an optional directory path to override AUTO_REVIEW_MATERIAL_ROOT.
+reviewer_material_prune() {
+  local root="${1:-${AUTO_REVIEW_MATERIAL_ROOT:-}}" entry
+  [ -n "$root" ] && [ -d "$root" ] || return 0
+  for entry in "$root"/auto-review-material.*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    [ -d "$entry" ] && [ ! -L "$entry" ] || continue
+    rm -rf -- "$entry" 2>/dev/null || true
+  done
+  return 0
 }
 
 # The gate's state directories: the clone root and its parent. Only the gate may

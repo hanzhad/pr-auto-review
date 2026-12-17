@@ -195,11 +195,19 @@ projects.json" "$(ls -A "$wdir")"
   has "docker-compose.yml: container_name remains auto-review" "$compose_text" "container_name: auto-review"
   has "docker-compose.yml: preserves explicit auto-review-state volume name" "$compose_text" "    name: auto-review-state"
   has "docker-compose.yml: preserves explicit auto-review-clones volume name" "$compose_text" "    name: auto-review-clones"
+  has "docker-compose.yml: preserves explicit auto-review-material volume name" "$compose_text" "    name: auto-review-material"
   has "docker-compose.yml: state volume at /var/lib/auto-review" "$compose_text" "- auto-review-state:/var/lib/auto-review
 "
+  has "docker-compose.yml: material volume at /var/cache/auto-review-material" "$compose_text" "- auto-review-material:/var/cache/auto-review-material"
+  has "docker-compose.yml: keeps 128M /tmp tmpfs" "$compose_text" "- /tmp:size=128M,mode=1777"
   has "docker-compose.yml: legacy checkout mounted read-only" "$compose_text" ":/etc/auto-review/legacy:ro"
   lacks "docker-compose.yml: checkout is not mounted as config" "$compose_text" "/var/lib/auto-review/config"
   has "docker-compose.yml: registry in the state dir" "$compose_text" "AUTO_REVIEW_REGISTRY=/var/lib/auto-review/projects.json"
+
+  dockerfile_text="$(cat "$here/Dockerfile" 2>/dev/null)"
+  has "Dockerfile: creates /var/cache/auto-review-material" "$dockerfile_text" "/var/cache/auto-review-material"
+  has "Dockerfile: sets AUTO_REVIEW_MATERIAL_ROOT env" "$dockerfile_text" "AUTO_REVIEW_MATERIAL_ROOT=/var/cache/auto-review-material"
+  has "Dockerfile: declares material volume" "$dockerfile_text" 'VOLUME ["/var/lib/auto-review/clones", "/var/cache/auto-review-material"]'
   check "tracked example registry exists" "present" "$([ -f "$here/projects.example.json" ] && echo present || echo absent)"
   check "live registry is not tracked" "" "$(git -C "$here" ls-files projects.json 2>/dev/null)"
   check "live registry path is git-ignored" "projects.json" "$(git -C "$here" check-ignore projects.json 2>/dev/null)"
@@ -211,6 +219,8 @@ projects.json" "$(ls -A "$wdir")"
   migrates_early=$(awk '/registry_migrate_legacy/{m=1} /case "\$\{1:-daemon\}"/{if(m) print "yes"; exit}' "$here/entrypoint.sh")
   check "entrypoint.sh: migrates before the daemon/CLI case" "yes" "${migrates_early:-no}"
   has "entrypoint.sh: registry subcommand reaches the CLI" "$entrypoint_text" "|registry|"
+  has "entrypoint.sh: exports AUTO_REVIEW_MATERIAL_ROOT" "$entrypoint_text" "export AUTO_REVIEW_MATERIAL_ROOT="
+  has "entrypoint.sh: prunes stale material at daemon startup" "$entrypoint_text" "reviewer_material_prune"
 
   exit "$fail"
 )
