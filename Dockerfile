@@ -48,11 +48,13 @@ RUN groupadd -g 10001 reviewer && \
 
 # Create directory layout
 RUN mkdir -p /var/lib/auto-review/clones \
+             /var/cache/auto-review-material \
              /run/auto-review \
              /usr/local/lib/auto-review \
              /usr/local/share/auto-review && \
-    chown -R reviewer:reviewer /var/lib/auto-review /run/auto-review && \
-    chmod 0700 /var/lib/auto-review /var/lib/auto-review/clones
+    chown -R reviewer:reviewer /var/lib/auto-review /var/cache/auto-review-material /run/auto-review && \
+    chmod 0700 /var/lib/auto-review /var/lib/auto-review/clones && \
+    chmod 0755 /var/cache/auto-review-material
 
 # Copy auto-review tool, libraries, and adapters from auto-review/
 COPY auto-review.sh /usr/local/bin/auto-review
@@ -68,9 +70,10 @@ WORKDIR /var/lib/auto-review
 
 ENV AUTO_REVIEW_TOKEN_DIR=/run/auto-review \
     AUTO_REVIEW_REGISTRY=/var/lib/auto-review/projects.json \
-    AUTO_REVIEW_CLONE_ROOT=/var/lib/auto-review/clones
+    AUTO_REVIEW_CLONE_ROOT=/var/lib/auto-review/clones \
+    AUTO_REVIEW_MATERIAL_ROOT=/var/cache/auto-review-material
 
-VOLUME ["/var/lib/auto-review/clones"]
+VOLUME ["/var/lib/auto-review/clones", "/var/cache/auto-review-material"]
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["daemon"]

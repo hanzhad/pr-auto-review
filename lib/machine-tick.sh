@@ -366,7 +366,11 @@ cmd_machine_tick() {
   PLAN_OVER_FILES="$(registry_get_global "$reg" plan_over_files "$PLAN_OVER_FILES")"
   READ_BUDGET="$(registry_get_global "$reg" read_budget "$READ_BUDGET")"
   harness_load "$HARNESS" || die "no adapter for harness $HARNESS (adapters/harness/<name>.sh)"
-  work="$(mktemp -d)"
+  if [ -n "${AUTO_REVIEW_LOCK_DIR:-}" ] && [ -d "$AUTO_REVIEW_LOCK_DIR" ] && [ -w "$AUTO_REVIEW_LOCK_DIR" ]; then
+    work="$(mktemp -d "$AUTO_REVIEW_LOCK_DIR/machine-work.XXXXXX")"
+  else
+    work="$(mktemp -d)"
+  fi
   MACHINE_WORK="$work"
   MACHINE_ACTIVE=1
   DECISION_CACHE="$state/decisions"
