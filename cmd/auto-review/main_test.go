@@ -3,6 +3,7 @@ package main_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"testing"
 
 	assets "github.com/hanzhad/pr-auto-review"
+	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
 var testBinary string
@@ -86,7 +88,7 @@ func TestCLIHelpVersionAndProbe(t *testing.T) {
 			wantExit: 0,
 			checkOut: func(t *testing.T, stdout, stderr string) {
 				combined := stdout + stderr
-				for _, tok := range []string{"auto-review", "version", "probe"} {
+				for _, tok := range []string{"auto-review", "version", "probe", "secret", "health"} {
 					if !strings.Contains(combined, tok) {
 						t.Errorf("--help output missing %q: %s", tok, combined)
 					}
@@ -232,5 +234,139 @@ func TestCLIRepoDispatch(t *testing.T) {
 	}
 	if ok, exists := errPayload["ok"].(bool); !exists || ok {
 		t.Fatalf("repo error --json expected ok=false, got %v", errPayload)
+	}
+}
+
+func TestCLISecretAndHealthDispatch(t *testing.T) {
+	dir := t.TempDir()
+	rtDir := filepath.Join(dir, "rt")
+	envName := "AUTO_REVIEW_MAIN_TEST_PAT"
+	envVal := "main-test-vps-env-secret-value-37xx"
+	t.Setenv(envName, envVal)
+
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgBody := fmt.Sprintf(`version: 2
+secrets:
+  mode: ram
+  runtime_dir: %q
+  vps:
+    env:
+      gh-pat: %s
+auth:
+  pat:
+    kind: github-pat
+    token_secret: gh-pat
+`, rtDir, envName)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	runCmd := func(stdin string, args ...string) (int, string, string) {
+		t.Helper()
+		cmd := exec.Command(testBinary, args...)
+		cmd.Stdin = strings.NewReader(stdin)
+		var stdoutBuf, stderrBuf strings.Builder
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		err := cmd.Run()
+		if err == nil {
+			return 0, stdoutBuf.String(), stderrBuf.String()
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("exec %v failed: %v", args, err)
+		}
+		return exitErr.ExitCode(), stdoutBuf.String(), stderrBuf.String()
+	}
+
+	// Default ram mode ignores secrets.vps env mapping.
+	code, out, errOut := runCmd("", "health", "--config", cfgPath, "--json")
+	if code != 0 {
+		t.Fatalf("health --json failed (code=%d stdout=%q stderr=%q)", code, out, errOut)
+	}
+	if strings.Contains(out+errOut, envVal) {
+		t.Fatalf("health leaked secret value")
+	}
+	if !strings.Contains(out, `"missing"`) {
+		t.Fatalf("health default ram mode expected missing readiness, got %s", out)
+	}
+
+	// --vps-secrets overrides secrets.mode to vps.
+	code, out, errOut = runCmd("", "health", "--vps-secrets", "--config", cfgPath, "--json")
+	if code != 0 {
+		t.Fatalf("health --vps-secrets --json failed (code=%d stdout=%q stderr=%q)", code, out, errOut)
+	}
+	if strings.Contains(out+errOut, envVal) {
+		t.Fatalf("health --vps-secrets leaked secret value")
+	}
+	if !strings.Contains(out, `"vps_env"`) || !strings.Contains(out, `"present"`) {
+		t.Fatalf("health --vps-secrets expected present vps_env readiness, got %s", out)
+	}
+
+	// secret set with --vps-secrets succeeds with overlay warning without leaking secret.
+	overlayVal := "overlay-main-secret-value-exact-37xx"
+	code, out, errOut = runCmd(overlayVal+"\n", "secret", "set", "gh-pat", "--vps-secrets", "--config", cfgPath, "--json")
+	if code != 0 {
+		t.Fatalf("secret set --vps-secrets failed (code=%d stdout=%q stderr=%q)", code, out, errOut)
+	}
+	if strings.Contains(out+errOut, overlayVal) || strings.TrimSpace(errOut) == "" {
+		t.Fatalf("secret set --vps-secrets leaked secret or missed warning (out=%q err=%q)", out, errOut)
+	}
+
+	// Non-tmpfs host disk refusal for secret set in ram mode.
+	if !secret.IsTmpfs(dir) {
+		code, out, errOut = runCmd("refused-secret-123\n", "secret", "set", "gh-pat", "--config", cfgPath, "--json")
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for non-tmpfs secret set (stdout=%q)", out)
+		}
+		if strings.Contains(out+errOut, "refused-secret-123") {
+			t.Fatalf("secret set leaked value on error")
+		}
+	}
+
+	// Linux tmpfs round-trip via subprocess CLI.
+	if runtime.GOOS == "linux" && secret.IsTmpfs("/dev/shm") {
+		shmDir, err := os.MkdirTemp("/dev/shm", "auto-review-main-test-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp /dev/shm: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shmDir) })
+
+		shmRT := filepath.Join(shmDir, "rt")
+		shmCfg := filepath.Join(dir, "shm-config.yaml")
+		if err := os.WriteFile(shmCfg, []byte(fmt.Sprintf("version: 2\nsecrets:\n  mode: ram\n  runtime_dir: %q\n", shmRT)), 0o600); err != nil {
+			t.Fatalf("write shmCfg: %v", err)
+		}
+		code, out, errOut = runCmd("tmpfs-main-secret-123\r\n", "secret", "set", "gh-pat", "--config", shmCfg, "--json")
+		if code != 0 || strings.Contains(out+errOut, "tmpfs-main-secret-123") {
+			t.Fatalf("tmpfs secret set failed or leaked (code=%d out=%q err=%q)", code, out, errOut)
+		}
+		code, out, errOut = runCmd(`{"lin-key":"tmpfs-imported-123"}`, "secret", "import", "--format", "json", "--config", shmCfg, "--json")
+		if code != 0 || strings.Contains(out+errOut, "tmpfs-imported-123") {
+			t.Fatalf("tmpfs secret import failed or leaked (code=%d out=%q err=%q)", code, out, errOut)
+		}
+	}
+
+	// Absence of secret get and secret export, plus scrubbed --json error envelopes.
+	tok := "gh" + "p_" + strings.Repeat("Q1w2E3r4T5", 4)
+	for _, args := range [][]string{
+		{"secret", "get", "gh-pat", "--json"},
+		{"secret", "export", "--json"},
+		{"no-such-cmd-" + tok, "--json"},
+	} {
+		code, out, errOut = runCmd("", args...)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit for %v", args)
+		}
+		var errPayload map[string]any
+		if err := json.Unmarshal([]byte(out), &errPayload); err != nil {
+			t.Fatalf("%v --json invalid JSON: %v (stdout=%q)", args, err, out)
+		}
+		if ok, exists := errPayload["ok"].(bool); !exists || ok {
+			t.Fatalf("%v --json expected ok=false, got %v", args, errPayload)
+		}
+		if strings.Contains(out+errOut, tok) {
+			t.Fatalf("%v leaked token in error output", args)
+		}
 	}
 }
