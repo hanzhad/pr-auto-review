@@ -176,3 +176,61 @@ func TestCLIHelpVersionAndProbe(t *testing.T) {
 		})
 	}
 }
+
+func TestCLIRepoDispatch(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+	runCmd := func(args ...string) (int, string, string) {
+		t.Helper()
+		cmd := exec.Command(testBinary, args...)
+		var stdoutBuf, stderrBuf strings.Builder
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		err := cmd.Run()
+		if err == nil {
+			return 0, stdoutBuf.String(), stderrBuf.String()
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("exec %v failed: %v", args, err)
+		}
+		return exitErr.ExitCode(), stdoutBuf.String(), stderrBuf.String()
+	}
+
+	assertOK := func(args ...string) map[string]any {
+		t.Helper()
+		code, out, errOut := runCmd(args...)
+		if code != 0 {
+			t.Fatalf("command %v failed (code=%d stdout=%q stderr=%q)", args, code, out, errOut)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(out), &payload); err != nil {
+			t.Fatalf("command %v invalid JSON: %v (stdout=%q)", args, err, out)
+		}
+		if ok, _ := payload["ok"].(bool); !ok {
+			t.Fatalf("command %v expected ok=true, got %v", args, payload)
+		}
+		return payload
+	}
+
+	assertOK("repo", "add", "acme/api", "--no-verify", "--config", cfgPath, "--json")
+	assertOK("repo", "pause", "acme/api", "--reason", "freeze", "--config", cfgPath, "--json")
+	listPayload := assertOK("repo", "list", "--config", cfgPath, "--json")
+	reposRaw, _ := json.Marshal(listPayload["repos"])
+	if !strings.Contains(string(reposRaw), "acme/api") || !strings.Contains(string(reposRaw), "freeze") {
+		t.Fatalf("repo list --json missing expected repo state: %s", reposRaw)
+	}
+	assertOK("repo", "resume", "acme/api", "--config", cfgPath, "--json")
+
+	code, out, _ := runCmd("repo", "unknown-subcmd", "--json")
+	if code == 0 {
+		t.Fatalf("expected non-zero exit for unknown repo subcommand")
+	}
+	var errPayload map[string]any
+	if err := json.Unmarshal([]byte(out), &errPayload); err != nil {
+		t.Fatalf("repo error --json invalid JSON: %v (stdout=%q)", err, out)
+	}
+	if ok, exists := errPayload["ok"].(bool); !exists || ok {
+		t.Fatalf("repo error --json expected ok=false, got %v", errPayload)
+	}
+}

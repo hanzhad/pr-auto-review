@@ -1,0 +1,159 @@
+package cli
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/hanzhad/pr-auto-review/internal/config"
+	"github.com/hanzhad/pr-auto-review/internal/model"
+)
+
+type repoView struct {
+	Repo         string `json:"repo"`
+	Paused       bool   `json:"paused"`
+	PausedReason string `json:"paused_reason,omitempty"`
+	Model        string `json:"model,omitempty"`
+}
+
+func RunRepo(args []string, stdout, stderr io.Writer) int {
+	var wantJSON bool
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" || a == "--json=true" {
+			wantJSON = true
+		} else if a == "--json=false" {
+			wantJSON = false
+		}
+	}
+	payload, text, err := runRepoSub(args)
+	if err != nil {
+		if wantJSON {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "error: %s\n", err)
+		}
+		return 1
+	}
+	if payload == nil || !wantJSON {
+		_, _ = io.WriteString(stdout, text)
+	} else {
+		_ = json.NewEncoder(stdout).Encode(payload)
+	}
+	return 0
+}
+
+func runRepoSub(args []string) (map[string]any, string, error) {
+	if len(args) == 0 || (strings.HasPrefix(args[0], "-") && args[0] != "--help" && args[0] != "-h") {
+		return nil, "", fmt.Errorf("missing repo subcommand")
+	}
+	sub := args[0]
+	if sub == "--help" || sub == "-h" || sub == "help" {
+		return nil, "Usage: auto-review repo <add|pause|resume|list> [flags]\n", nil
+	}
+	valFlags, boolFlags, wantPos := []string{"--config"}, []string{"--json"}, 1
+	switch sub {
+	case "add":
+		valFlags = append(valFlags, "--model", "--forge", "--forge-auth", "--tracker", "--tracker-auth", "--harness", "--harness-auth")
+		boolFlags = append(boolFlags, "--all", "--self-review", "--skip-bots", "--update", "--no-verify")
+	case "pause":
+		valFlags = append(valFlags, "--reason")
+	case "resume":
+	case "list":
+		wantPos = 0
+	default:
+		return nil, "", fmt.Errorf("unknown repo subcommand: %s", sub)
+	}
+	vals, bools, pos, cfgPath, explicit, err := parseRepoCmd(args[1:], valFlags, boolFlags, wantPos)
+	if err != nil {
+		return nil, "", err
+	}
+	if sub == "list" {
+		repos, err := config.RepoList(cfgPath, explicit)
+		if err != nil {
+			return nil, "", err
+		}
+		views := make([]repoView, 0, len(repos))
+		var b strings.Builder
+		for _, r := range repos {
+			views = append(views, repoView{Repo: r.Repo, Paused: r.Paused, PausedReason: r.PausedReason, Model: r.Model})
+			fmt.Fprintf(&b, "%s\tpaused=%v\t%s\n", r.Repo, r.Paused, r.PausedReason)
+		}
+		return map[string]any{"ok": true, "config": cfgPath, "repos": views}, b.String(), nil
+	}
+	var cfg model.Config
+	if sub == "add" {
+		rc := model.RepoConfig{
+			Repo: pos[0], Forge: vals["--forge"], ForgeAuth: vals["--forge-auth"],
+			Tracker: vals["--tracker"], TrackerAuth: vals["--tracker-auth"],
+			Harness: vals["--harness"], HarnessAuth: vals["--harness-auth"], Model: vals["--model"],
+		}
+		for dst, flag := range map[**bool]string{&rc.ReviewAll: "--all", &rc.SelfReview: "--self-review", &rc.SkipBots: "--skip-bots"} {
+			if v, ok := bools[flag]; ok {
+				*dst = &v
+			}
+		}
+		cfg, err = config.RepoAdd(cfgPath, rc, bools["--update"])
+	} else if sub == "pause" {
+		cfg, err = config.RepoPause(cfgPath, pos[0], vals["--reason"])
+	} else {
+		cfg, err = config.RepoResume(cfgPath, pos[0])
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var found model.RepoConfig
+	for _, r := range cfg.Repos {
+		if strings.EqualFold(r.Repo, pos[0]) {
+			found = r
+			break
+		}
+	}
+	return map[string]any{
+		"ok": true, "config": cfgPath,
+		"repo": repoView{Repo: found.Repo, Paused: found.Paused, PausedReason: found.PausedReason, Model: found.Model},
+	}, fmt.Sprintf("%sd %s\n", sub, found.Repo), nil
+}
+
+func parseRepoCmd(args, valueFlags, boolFlags []string, wantPos int) (map[string]string, map[string]bool, []string, string, bool, error) {
+	vals, bools := map[string]string{}, map[string]bool{}
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			pos = append(pos, arg)
+			continue
+		}
+		name, eqVal, hasEq := strings.Cut(arg, "=")
+		if slices.Contains(boolFlags, name) {
+			if hasEq && eqVal != "true" && eqVal != "false" {
+				return nil, nil, nil, "", false, fmt.Errorf("invalid boolean for %s: %q", name, eqVal)
+			}
+			bools[name] = !hasEq || eqVal == "true"
+		} else if slices.Contains(valueFlags, name) {
+			if !hasEq {
+				if i+1 >= len(args) {
+					return nil, nil, nil, "", false, fmt.Errorf("flag %s requires a value", name)
+				}
+				i++
+				eqVal = args[i]
+			}
+			vals[name] = eqVal
+		} else {
+			return nil, nil, nil, "", false, fmt.Errorf("unknown flag: %s", name)
+		}
+	}
+	if len(pos) != wantPos {
+		return nil, nil, nil, "", false, fmt.Errorf("expected %d positional argument(s), got %d", wantPos, len(pos))
+	}
+	cfgPath, explicit, err := config.ResolvePath(vals["--config"])
+	return vals, bools, pos, cfgPath, explicit, err
+}
