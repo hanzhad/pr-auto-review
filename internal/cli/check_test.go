@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
@@ -166,91 +167,14 @@ func TestRunCheckStatesAndForgedMarkIgnored(t *testing.T) {
 		wantStale     bool
 		wantReviewSHA string
 	}{
-		{
-			name: "clean-at-head-sha",
-			reviews: []reviewFixture{
-				{ID: 1, Author: "Reviewer-Bot", CommitID: headSHA, State: "APPROVED", Body: cleanBody},
-			},
-			wantCode:      0,
-			wantReviewed:  true,
-			wantVerdict:   "clean",
-			wantFindings:  0,
-			wantStale:     false,
-			wantReviewSHA: headSHA,
-		},
-		{
-			name: "legacy-footer-at-head-sha",
-			reviews: []reviewFixture{
-				{ID: 2, Author: "reviewer-bot", CommitID: headSHA, State: "APPROVED", Body: legacyBody},
-			},
-			wantCode:      0,
-			wantReviewed:  true,
-			wantVerdict:   "clean",
-			wantFindings:  0,
-			wantStale:     false,
-			wantReviewSHA: headSHA,
-		},
-		{
-			name: "findings-at-head-sha",
-			reviews: []reviewFixture{
-				{ID: 3, Author: "reviewer-bot", CommitID: headSHA, State: "REQUEST_CHANGES", Body: findingsBody},
-			},
-			wantCode:      3,
-			wantReviewed:  true,
-			wantVerdict:   "findings",
-			wantFindings:  2,
-			wantStale:     false,
-			wantReviewSHA: headSHA,
-		},
-		{
-			name:          "unreviewed-empty",
-			reviews:       nil,
-			wantCode:      2,
-			wantReviewed:  false,
-			wantStale:     false,
-			wantReviewSHA: "",
-		},
-		{
-			name: "forged-untrusted-author-mark-ignored",
-			reviews: []reviewFixture{
-				{ID: 4, Author: "untrusted-fork-user", CommitID: headSHA, State: "COMMENTED", Body: cleanBody},
-			},
-			wantCode:      2,
-			wantReviewed:  false,
-			wantStale:     false,
-			wantReviewSHA: "",
-		},
-		{
-			name: "dismissed-trusted-review-ignored",
-			reviews: []reviewFixture{
-				{ID: 5, Author: "reviewer-bot", CommitID: headSHA, State: "DISMISSED", Body: cleanBody},
-			},
-			wantCode:      2,
-			wantReviewed:  false,
-			wantStale:     false,
-			wantReviewSHA: "",
-		},
-		{
-			name: "malformed-mark-ignored-as-unreviewed",
-			reviews: []reviewFixture{
-				{ID: 6, Author: "reviewer-bot", CommitID: headSHA, State: "COMMENTED", Body: malformedBody},
-			},
-			wantCode:      2,
-			wantReviewed:  false,
-			wantStale:     false,
-			wantReviewSHA: "",
-		},
-		{
-			name: "stale-trusted-review-and-forged-head-mark",
-			reviews: []reviewFixture{
-				{ID: 7, Author: "reviewer-bot", CommitID: oldSHA, State: "APPROVED", Body: staleBody},
-				{ID: 8, Author: "attacker", CommitID: headSHA, State: "COMMENTED", Body: cleanBody},
-			},
-			wantCode:      2,
-			wantReviewed:  false,
-			wantStale:     true,
-			wantReviewSHA: oldSHA,
-		},
+		{"clean-at-head-sha", []reviewFixture{{1, "Reviewer-Bot", headSHA, "APPROVED", cleanBody}}, 0, true, "clean", 0, false, headSHA},
+		{"legacy-footer-at-head-sha", []reviewFixture{{2, "reviewer-bot", headSHA, "APPROVED", legacyBody}}, 0, true, "clean", 0, false, headSHA},
+		{"findings-at-head-sha", []reviewFixture{{3, "reviewer-bot", headSHA, "REQUEST_CHANGES", findingsBody}}, 3, true, "findings", 2, false, headSHA},
+		{"unreviewed-empty", nil, 2, false, "", 0, false, ""},
+		{"forged-untrusted-author-mark-ignored", []reviewFixture{{4, "untrusted-fork-user", headSHA, "COMMENTED", cleanBody}}, 2, false, "", 0, false, ""},
+		{"dismissed-trusted-review-ignored", []reviewFixture{{5, "reviewer-bot", headSHA, "DISMISSED", cleanBody}}, 2, false, "", 0, false, ""},
+		{"malformed-mark-ignored-as-unreviewed", []reviewFixture{{6, "reviewer-bot", headSHA, "COMMENTED", malformedBody}}, 2, false, "", 0, false, ""},
+		{"stale-trusted-review-and-forged-head-mark", []reviewFixture{{7, "reviewer-bot", oldSHA, "APPROVED", staleBody}, {8, "attacker", headSHA, "COMMENTED", cleanBody}}, 2, false, "", 0, true, oldSHA},
 	}
 
 	for _, tc := range cases {
@@ -327,6 +251,32 @@ func TestRunCheckArgAndErrorHandling(t *testing.T) {
 				t.Fatalf("expected exit 1 for %s, got %d (stdout=%q stderr=%q)", tc.name, code, stdout.String(), stderr.String())
 			}
 			assertJSONErrorEnvelope(t, code, stdout.String())
+		})
+	}
+
+	// Query/fragment injection in repo slug must fail validation before any HTTP call.
+	tok := "gh" + "p_" + strings.Repeat("SlugInj12A", 4)
+	envName := "AUTO_REVIEW_CHECK_SLUG_INJ_PAT"
+	t.Setenv(envName, tok)
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	liveCfgPath := writeCheckTestConfig(t, srv.URL, envName)
+	for _, badRepo := range []string{"acme/api?state=open", "acme/api#frag"} {
+		t.Run("slug-injection/"+badRepo, func(t *testing.T) {
+			before := httpHits.Load()
+			var stdout, stderr bytes.Buffer
+			code := cli.RunCheck([]string{badRepo, "7", "--vps-secrets", "--config", liveCfgPath, "--json"}, &stdout, &stderr)
+			if code != 1 {
+				t.Fatalf("expected exit 1 for %q, got %d (stdout=%q stderr=%q)", badRepo, code, stdout.String(), stderr.String())
+			}
+			assertJSONErrorEnvelope(t, code, stdout.String())
+			if got := httpHits.Load(); got != before {
+				t.Fatalf("expected 0 HTTP requests for invalid repo %q, got %d", badRepo, got-before)
+			}
 		})
 	}
 }

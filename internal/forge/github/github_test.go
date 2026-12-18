@@ -551,3 +551,41 @@ func TestHealth(t *testing.T) {
 		t.Fatal("Health error leaked token")
 	}
 }
+
+func TestRejectQueryAndFragmentInRepoSlug(t *testing.T) {
+	ctx := context.Background()
+	tok := syntheticPAT("SlugInj99Z")
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	st := newTestStore(t, "gh-pat", tok)
+	f, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+
+	for _, badRepo := range []string{"acme/api?state=open", "acme/api#frag"} {
+		t.Run(badRepo, func(t *testing.T) {
+			before := hits.Load()
+			if _, err := f.GetPR(ctx, badRepo, 7); err == nil {
+				t.Fatalf("GetPR(%q) expected validation error, got nil", badRepo)
+			}
+			if got := hits.Load(); got != before {
+				t.Fatalf("GetPR(%q) hit HTTP server %d time(s) before validation failed", badRepo, got-before)
+			}
+
+			before = hits.Load()
+			if err := f.Health(ctx, badRepo); err == nil {
+				t.Fatalf("Health(%q) expected validation error, got nil", badRepo)
+			}
+			if got := hits.Load(); got != before {
+				t.Fatalf("Health(%q) hit HTTP server %d time(s) before validation failed", badRepo, got-before)
+			}
+		})
+	}
+}
