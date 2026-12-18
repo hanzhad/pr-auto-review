@@ -215,6 +215,9 @@ func TestDefaultAndEnsureCloneRoot(t *testing.T) {
 	if _, err := gitops.EnsureCloneRoot(symlinkRoot); err == nil {
 		t.Fatalf("expected EnsureCloneRoot to reject symlink %q", symlinkRoot)
 	}
+	if _, err := gitops.EnsureCloneRoot(symlinkRoot + string(os.PathSeparator)); err == nil {
+		t.Fatalf("expected EnsureCloneRoot to reject trailing-slash symlink %q", symlinkRoot+string(os.PathSeparator))
+	}
 
 	fileRoot := filepath.Join(t.TempDir(), "file-clones")
 	if err := os.WriteFile(fileRoot, []byte("x"), 0o600); err != nil {
