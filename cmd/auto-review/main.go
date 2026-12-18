@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -32,9 +31,9 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	wantJSON := hasJSONFlag(args)
+	wantJSON := cli.HasJSONFlag(args)
 	if len(args) == 0 {
-		return fail(wantJSON, stdout, stderr, "missing subcommand")
+		return cli.Fail(wantJSON, stdout, stderr, "missing subcommand")
 	}
 
 	cmd := args[0]
@@ -47,11 +46,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "repo":
 		return cli.RunRepo(rest, stdout, stderr)
 	case "version":
-		if err := ensureOnlyJSONFlag(rest); err != nil {
-			return fail(wantJSON, stdout, stderr, err.Error())
+		if err := cli.EnsureOnlyJSONFlag(rest); err != nil {
+			return cli.Fail(wantJSON, stdout, stderr, err.Error())
 		}
 		if wantJSON {
-			writeJSON(stdout, map[string]any{
+			cli.WriteJSON(stdout, map[string]any{
 				"ok":      true,
 				"version": version,
 			})
@@ -62,47 +61,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "probe":
 		return cli.RunProbe(rest, stdout, stderr)
 	default:
-		return fail(wantJSON, stdout, stderr, fmt.Sprintf("unknown command: %s", cmd))
+		return cli.Fail(wantJSON, stdout, stderr, fmt.Sprintf("unknown command: %s", cmd))
 	}
-}
-
-func hasJSONFlag(args []string) bool {
-	res := false
-	for _, arg := range args {
-		switch arg {
-		case "--":
-			return res
-		case "--json", "--json=true":
-			res = true
-		case "--json=false":
-			res = false
-		}
-	}
-	return res
-}
-
-func ensureOnlyJSONFlag(args []string) error {
-	for _, arg := range args {
-		if arg != "--json" && arg != "--json=true" && arg != "--json=false" {
-			return fmt.Errorf("unexpected argument: %s", arg)
-		}
-	}
-	return nil
-}
-
-func fail(wantJSON bool, stdout, stderr io.Writer, msg string) int {
-	if wantJSON {
-		writeJSON(stdout, map[string]any{
-			"ok":    false,
-			"error": msg,
-		})
-	} else {
-		fmt.Fprintf(stderr, "error: %s\n", msg)
-	}
-	return 1
-}
-
-func writeJSON(w io.Writer, payload any) {
-	enc := json.NewEncoder(w)
-	_ = enc.Encode(payload)
 }

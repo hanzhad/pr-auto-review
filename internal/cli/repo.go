@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 	"slices"
@@ -19,30 +18,15 @@ type repoView struct {
 }
 
 func RunRepo(args []string, stdout, stderr io.Writer) int {
-	var wantJSON bool
-	for _, a := range args {
-		if a == "--" {
-			break
-		}
-		if a == "--json" || a == "--json=true" {
-			wantJSON = true
-		} else if a == "--json=false" {
-			wantJSON = false
-		}
-	}
+	wantJSON := HasJSONFlag(args)
 	payload, text, err := runRepoSub(args)
 	if err != nil {
-		if wantJSON {
-			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
-		} else {
-			fmt.Fprintf(stderr, "error: %s\n", err)
-		}
-		return 1
+		return Fail(wantJSON, stdout, stderr, err.Error())
 	}
 	if payload == nil || !wantJSON {
 		_, _ = io.WriteString(stdout, text)
 	} else {
-		_ = json.NewEncoder(stdout).Encode(payload)
+		WriteJSON(stdout, payload)
 	}
 	return 0
 }
