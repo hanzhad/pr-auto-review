@@ -247,3 +247,58 @@ func TestRepoCLIJSONErrorEnvelopes(t *testing.T) {
 		})
 	}
 }
+
+func TestRepoAddBoolFalseOverride(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+
+	var stdout, stderr bytes.Buffer
+	code := cli.RunRepo([]string{
+		"add", "acme/api", "--all", "--self-review", "--skip-bots", "--no-verify", "--config", path, "--json",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("seed repo add failed (code=%d stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.RunRepo([]string{
+		"add", "acme/api", "--update", "--all=false", "--config", path, "--json=true",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("repo add --all=false failed (code=%d stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	res := decodeJSONObject(t, stdout.String())
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("expected ok=true with --json=true, got %v (stdout=%q)", res, stdout.String())
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("load config after --all=false: %v", err)
+	}
+	if len(cfg.Repos) != 1 || cfg.Repos[0].ReviewAll == nil || *cfg.Repos[0].ReviewAll {
+		t.Fatalf("expected ReviewAll=*false, got %+v", cfg.Repos)
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	code = cli.RunRepo([]string{
+		"add", "acme/api", "--update", "--self-review=false", "--skip-bots=false", "--config", path, "--json=true",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("repo add --self-review=false --skip-bots=false failed (code=%d stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+	}
+	res = decodeJSONObject(t, stdout.String())
+	if ok, _ := res["ok"].(bool); !ok {
+		t.Fatalf("expected ok=true with --json=true, got %v (stdout=%q)", res, stdout.String())
+	}
+	cfg, err = config.Load(path)
+	if err != nil {
+		t.Fatalf("load config after --self-review=false --skip-bots=false: %v", err)
+	}
+	if len(cfg.Repos) != 1 ||
+		cfg.Repos[0].SelfReview == nil || *cfg.Repos[0].SelfReview ||
+		cfg.Repos[0].SkipBots == nil || *cfg.Repos[0].SkipBots {
+		t.Fatalf("expected SelfReview=*false and SkipBots=*false, got %+v", cfg.Repos)
+	}
+}
