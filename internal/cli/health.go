@@ -40,7 +40,7 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 				names = append(names, s)
 			}
 		}
-		if p.Kind == "github-pat" {
+		if p.Kind == "github-pat" || p.Kind == "github-app" {
 			forgeNames = append(forgeNames, name)
 		}
 	}

@@ -24,12 +24,18 @@ import (
 
 const maxResponseBytes = 4 << 20
 
+type baseClient struct {
+	profile    model.AuthProfile
+	store      secret.Store
+	httpClient *http.Client
+	baseURL    string
+	parsedBase *url.URL
+	tokenFn    func(context.Context) (string, error)
+	scrubExtra func(string) string
+}
+
 type patClient struct {
-	profile            model.AuthProfile
-	store              secret.Store
-	httpClient         *http.Client
-	baseURL            string
-	parsedBase         *url.URL
+	baseClient
 	hmacKey, cachedMAC []byte
 	mu                 sync.Mutex
 	hasCached          bool
@@ -39,22 +45,49 @@ type patClient struct {
 
 // New constructs a GitHub Forge adapter for the given auth profile and secret store.
 func New(profile model.AuthProfile, store secret.Store, httpClient *http.Client) (forge.Forge, error) {
-	if store == nil || profile.Kind != "github-pat" || strings.TrimSpace(profile.TokenSecret) == "" {
-		return nil, errors.New("invalid github-pat forge profile or nil store")
+	if store == nil {
+		return nil, errors.New("nil secret store")
 	}
+	switch profile.Kind {
+	case "github-pat":
+		return newPATClient(profile, store, httpClient)
+	case "github-app":
+		return newAppClient(profile, store, httpClient)
+	default:
+		return nil, fmt.Errorf("unsupported github forge profile kind %q", profile.Kind)
+	}
+}
+
+func newBaseClient(profile model.AuthProfile, store secret.Store, httpClient *http.Client) (baseClient, error) {
 	baseURL := strings.TrimRight(cmp.Or(strings.TrimSpace(profile.BaseURL), "https://api.github.com"), "/")
 	parsed, err := url.Parse(baseURL)
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return nil, fmt.Errorf("invalid github base_url %q", baseURL)
+		return baseClient{}, fmt.Errorf("invalid github base_url %q", baseURL)
+	}
+	return baseClient{
+		profile:    profile,
+		store:      store,
+		baseURL:    baseURL,
+		parsedBase: parsed,
+		httpClient: cmp.Or(httpClient, &http.Client{Timeout: 30 * time.Second}),
+	}, nil
+}
+
+func newPATClient(profile model.AuthProfile, store secret.Store, httpClient *http.Client) (forge.Forge, error) {
+	if strings.TrimSpace(profile.TokenSecret) == "" {
+		return nil, errors.New("invalid github-pat forge profile: missing token_secret")
+	}
+	base, err := newBaseClient(profile, store, httpClient)
+	if err != nil {
+		return nil, err
 	}
 	hmacKey := make([]byte, 32)
 	if _, err := rand.Read(hmacKey); err != nil {
 		return nil, fmt.Errorf("init hmac key: %w", err)
 	}
-	return &patClient{
-		profile: profile, store: store, baseURL: baseURL, parsedBase: parsed, hmacKey: hmacKey,
-		httpClient: cmp.Or(httpClient, &http.Client{Timeout: 30 * time.Second}),
-	}, nil
+	c := &patClient{baseClient: base, hmacKey: hmacKey}
+	c.tokenFn = c.GitToken
+	return c, nil
 }
 
 func (c *patClient) Name() string { return "github-pat" }
@@ -100,11 +133,45 @@ func (c *patClient) Health(ctx context.Context, repo string) error {
 	if repo == "" {
 		return nil
 	}
-	_, _, err = c.getJSON(ctx, c.baseURL+"/repos/"+repo, tok, nil)
+	return c.checkRepoHealth(ctx, repo, tok)
+}
+
+func (c *patClient) setCachedID(id model.Identity, gen uint64, mac []byte) {
+	c.mu.Lock()
+	c.cachedID, c.cachedGen, c.cachedMAC, c.hasCached = id, gen, mac, true
+	c.mu.Unlock()
+}
+
+func (c *patClient) tokenAndMAC(ctx context.Context) (string, uint64, []byte, error) {
+	raw, ok := c.store.Resolve(ctx, c.profile.TokenSecret)
+	if !ok || len(raw) == 0 {
+		return "", 0, nil, fmt.Errorf("%w: %s", model.ErrSecretNotFound, c.profile.TokenSecret)
+	}
+	mac := hmac.New(sha256.New, c.hmacKey)
+	mac.Write(raw)
+	return string(raw), c.store.Generation(c.profile.TokenSecret), mac.Sum(nil), nil
+}
+
+func (c *patClient) fetchUser(ctx context.Context, tok string) (model.Identity, error) {
+	var u struct{ Login string }
+	if _, _, err := c.doJSON(ctx, http.MethodGet, c.baseURL+"/user", nil, tok, &u); err != nil {
+		return model.Identity{}, err
+	}
+	if strings.TrimSpace(u.Login) == "" {
+		return model.Identity{}, errors.New("invalid /user response: empty login")
+	}
+	return model.Identity{Login: u.Login}, nil
+}
+
+func (b *baseClient) checkRepoHealth(ctx context.Context, repo, tok string) error {
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return err
+	}
+	_, _, err := b.doJSON(ctx, http.MethodGet, b.baseURL+"/repos/"+repo, nil, tok, nil)
 	return err
 }
 
-func (c *patClient) GetPR(ctx context.Context, repo string, pr int) (model.PullRequest, error) {
+func (b *baseClient) GetPR(ctx context.Context, repo string, pr int) (model.PullRequest, error) {
 	if err := validateRepoPR(repo, pr); err != nil {
 		return model.PullRequest{}, err
 	}
@@ -120,7 +187,7 @@ func (c *patClient) GetPR(ctx context.Context, repo string, pr int) (model.PullR
 		Labels    []struct{ Name string }      `json:"labels"`
 		Assignees []struct{ Login string }     `json:"assignees"`
 	}
-	if _, _, err := c.getJSON(ctx, fmt.Sprintf("%s/repos/%s/pulls/%d", c.baseURL, repo, pr), "", &raw); err != nil {
+	if _, _, err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/pulls/%d", b.baseURL, repo, pr), nil, "", &raw); err != nil {
 		return model.PullRequest{}, err
 	}
 	labels, assignees := make([]string, len(raw.Labels)), make([]string, len(raw.Assignees))
@@ -138,7 +205,7 @@ func (c *patClient) GetPR(ctx context.Context, repo string, pr int) (model.PullR
 	}, nil
 }
 
-func (c *patClient) GetCIStatus(ctx context.Context, repo, headSHA string) (model.CIStatus, error) {
+func (b *baseClient) GetCIStatus(ctx context.Context, repo, headSHA string) (model.CIStatus, error) {
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return model.CIStatus{}, err
 	}
@@ -156,7 +223,7 @@ func (c *patClient) GetCIStatus(ctx context.Context, repo, headSHA string) (mode
 			WorkflowRuns []model.CICheckItem `json:"workflow_runs"`
 			CheckRuns    []model.CICheckItem `json:"check_runs"`
 		}
-		if st, _, err := c.getJSON(ctx, c.baseURL+ep.path, "", &resp); st == http.StatusForbidden {
+		if st, _, err := b.doJSON(ctx, http.MethodGet, b.baseURL+ep.path, nil, "", &resp); st == http.StatusForbidden {
 			out.Unreadable = append(out.Unreadable, ep.name)
 			continue
 		} else if err != nil {
@@ -173,7 +240,7 @@ func (c *patClient) GetCIStatus(ctx context.Context, repo, headSHA string) (mode
 		State    string                            `json:"state"`
 		Statuses []struct{ Context, State string } `json:"statuses"`
 	}
-	if st, _, err := c.getJSON(ctx, fmt.Sprintf("%s/repos/%s/commits/%s/status", c.baseURL, repo, url.PathEscape(headSHA)), "", &cs); st == http.StatusForbidden {
+	if st, _, err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/commits/%s/status", b.baseURL, repo, url.PathEscape(headSHA)), nil, "", &cs); st == http.StatusForbidden {
 		out.Unreadable = append(out.Unreadable, "commit-status")
 	} else if err != nil {
 		return model.CIStatus{}, err
@@ -197,11 +264,11 @@ func (c *patClient) GetCIStatus(ctx context.Context, repo, headSHA string) (mode
 	return out, nil
 }
 
-func (c *patClient) ListReviews(ctx context.Context, repo string, pr int) ([]model.Review, error) {
+func (b *baseClient) ListReviews(ctx context.Context, repo string, pr int) ([]model.Review, error) {
 	if err := validateRepoPR(repo, pr); err != nil {
 		return nil, err
 	}
-	nextURL := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", c.baseURL, repo, pr)
+	nextURL := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", b.baseURL, repo, pr)
 	var out []model.Review
 	for page := 0; nextURL != "" && page < 100; page++ {
 		var raw []struct {
@@ -212,80 +279,57 @@ func (c *patClient) ListReviews(ctx context.Context, repo string, pr int) ([]mod
 			Body        string                 `json:"body"`
 			SubmittedAt time.Time              `json:"submitted_at"`
 		}
-		_, hdr, err := c.getJSON(ctx, nextURL, "", &raw)
+		_, hdr, err := b.doJSON(ctx, http.MethodGet, nextURL, nil, "", &raw)
 		if err != nil {
 			return nil, err
 		}
 		for _, r := range raw {
 			out = append(out, model.Review{ID: r.ID, Author: r.User.Login, CommitID: r.CommitID, State: r.State, Body: r.Body, SubmittedAt: r.SubmittedAt})
 		}
-		nextURL = c.resolveNextLink(hdr.Get("Link"))
+		nextURL = b.resolveNextLink(hdr.Get("Link"))
 	}
 	return out, nil
 }
 
-func (c *patClient) setCachedID(id model.Identity, gen uint64, mac []byte) {
-	c.mu.Lock()
-	c.cachedID, c.cachedGen, c.cachedMAC, c.hasCached = id, gen, mac, true
-	c.mu.Unlock()
-}
-func (c *patClient) tokenAndMAC(ctx context.Context) (string, uint64, []byte, error) {
-	raw, ok := c.store.Resolve(ctx, c.profile.TokenSecret)
-	if !ok || len(raw) == 0 {
-		return "", 0, nil, fmt.Errorf("%w: %s", model.ErrSecretNotFound, c.profile.TokenSecret)
-	}
-	mac := hmac.New(sha256.New, c.hmacKey)
-	mac.Write(raw)
-	return string(raw), c.store.Generation(c.profile.TokenSecret), mac.Sum(nil), nil
-}
-func (c *patClient) fetchUser(ctx context.Context, tok string) (model.Identity, error) {
-	var u struct{ Login string }
-	if _, _, err := c.getJSON(ctx, c.baseURL+"/user", tok, &u); err != nil {
-		return model.Identity{}, err
-	}
-	if strings.TrimSpace(u.Login) == "" {
-		return model.Identity{}, errors.New("invalid /user response: empty login")
-	}
-	return model.Identity{Login: u.Login}, nil
-}
-func (c *patClient) getJSON(ctx context.Context, rawURL, tok string, dst any) (int, http.Header, error) {
+func (b *baseClient) doJSON(ctx context.Context, method, rawURL string, reqBody io.Reader, tok string, dst any) (int, http.Header, error) {
 	if tok == "" {
 		var err error
-		if tok, _, _, err = c.tokenAndMAC(ctx); err != nil {
+		if tok, err = b.tokenFn(ctx); err != nil {
 			return 0, nil, err
 		}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, reqBody)
 	if err != nil {
-		return 0, nil, c.scrubErr(err)
+		return 0, nil, b.scrubErr(err, tok)
 	}
-	if req.URL.Scheme == c.parsedBase.Scheme && req.URL.Host == c.parsedBase.Host {
+	if req.URL.Scheme == b.parsedBase.Scheme && req.URL.Host == b.parsedBase.Host {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "pr-auto-review/2.0")
-	resp, err := c.httpClient.Do(req)
+	resp, err := b.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, c.scrubErr(err)
+		return 0, nil, b.scrubErr(err, tok)
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
-		return resp.StatusCode, resp.Header, c.scrubErr(err)
+		return resp.StatusCode, resp.Header, b.scrubErr(err, tok)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var msg struct{ Message string }
 		_ = json.Unmarshal(body, &msg)
-		return resp.StatusCode, resp.Header, c.scrubErr(fmt.Errorf("github GET %s: HTTP %d %s", req.URL.Path, resp.StatusCode, msg.Message))
+		return resp.StatusCode, resp.Header, b.scrubErr(fmt.Errorf("github %s %s: HTTP %d %s", method, req.URL.Path, resp.StatusCode, msg.Message), tok)
 	}
 	if dst != nil {
 		if err := json.Unmarshal(body, dst); err != nil {
-			return resp.StatusCode, resp.Header, c.scrubErr(fmt.Errorf("decode %s: %w", req.URL.Path, err))
+			return resp.StatusCode, resp.Header, b.scrubErr(fmt.Errorf("decode %s: %w", req.URL.Path, err), tok)
 		}
 	}
 	return resp.StatusCode, resp.Header, nil
 }
-func (c *patClient) resolveNextLink(link string) string {
+
+func (b *baseClient) resolveNextLink(link string) string {
 	for _, part := range strings.Split(link, ",") {
 		segs := strings.Split(strings.TrimSpace(part), ";")
 		t := strings.TrimSpace(segs[0])
@@ -294,7 +338,7 @@ func (c *patClient) resolveNextLink(link string) string {
 		}
 		for _, p := range segs[1:] {
 			if p = strings.TrimSpace(p); p == `rel="next"` || p == "rel=next" {
-				if u, err := c.parsedBase.Parse(t[1 : len(t)-1]); err == nil && u.Scheme == c.parsedBase.Scheme && u.Host == c.parsedBase.Host {
+				if u, err := b.parsedBase.Parse(t[1 : len(t)-1]); err == nil && u.Scheme == b.parsedBase.Scheme && u.Host == b.parsedBase.Host {
 					return u.String()
 				}
 				return ""
@@ -303,12 +347,27 @@ func (c *patClient) resolveNextLink(link string) string {
 	}
 	return ""
 }
-func (c *patClient) scrubErr(err error) error {
-	return errors.New(c.store.Scrubber().Scrub(err.Error()))
+
+func (b *baseClient) scrubErr(err error, extraSecrets ...string) error {
+	msg := err.Error()
+	if sc := b.store.Scrubber(); sc != nil {
+		msg = sc.Scrub(msg)
+	}
+	for _, sec := range extraSecrets {
+		if sec != "" {
+			msg = strings.ReplaceAll(msg, sec, "[REDACTED]")
+		}
+	}
+	if b.scrubExtra != nil {
+		msg = b.scrubExtra(msg)
+	}
+	return errors.New(msg)
 }
+
 func isFailedConclusion(c string) bool {
 	return c == "failure" || c == "timed_out" || c == "cancelled" || c == "action_required" || c == "startup_failure"
 }
+
 func validateRepoPR(repo string, pr int) error {
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return err
