@@ -1,0 +1,22 @@
+//go:build !linux && !darwin
+
+package sandbox
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+
+	"github.com/hanzhad/pr-auto-review/internal/model"
+)
+
+func defaultCapEff() (uint64, error) { return 0, errors.New("linux caps unavailable on this platform") }
+
+func probeContainer(context.Context, string) (ProbeResult, error) {
+	return ProbeResult{}, fmt.Errorf("%w: container mode unsupported on this platform", model.ErrPerimeterFailed)
+}
+
+func probeHost(_ context.Context, materialRoot string, _ func(string) (string, error)) (ProbeResult, error) {
+	return ProbeResult{MaterialRoot: materialRoot, SandboxOK: false, UID: os.Geteuid(), Mode: "unsupported"}, nil
+}

@@ -22,7 +22,7 @@ func TestRunProbeTextAndJSON(t *testing.T) {
 			t.Fatalf("unexpected stderr: %q", stderr.String())
 		}
 		out := stdout.String()
-		for _, tok := range []string{"probe ok", "prompts=", "sandbox_profile_bytes=", "diff"} {
+		for _, tok := range []string{"probe ok", "prompts=", "sandbox_profile_bytes=", "diff", "material_root=", "sandbox"} {
 			if !strings.Contains(out, tok) {
 				t.Errorf("probe text output missing %q: %q", tok, out)
 			}
@@ -39,16 +39,22 @@ func TestRunProbeTextAndJSON(t *testing.T) {
 			t.Fatalf("unexpected stderr: %q", stderr.String())
 		}
 		var payload struct {
-			OK                  bool `json:"ok"`
-			Prompts             int  `json:"prompts"`
-			SandboxProfileBytes int  `json:"sandbox_profile_bytes"`
-			DiffOK              bool `json:"diff_ok"`
+			OK                  bool   `json:"ok"`
+			Prompts             int    `json:"prompts"`
+			SandboxProfileBytes int    `json:"sandbox_profile_bytes"`
+			DiffOK              bool   `json:"diff_ok"`
+			SandboxOK           *bool  `json:"sandbox_ok"`
+			MaterialRoot        string `json:"material_root"`
 		}
 		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
 			t.Fatalf("invalid JSON from probe --json: %v (raw=%q)", err, stdout.String())
 		}
-		if !payload.OK || payload.Prompts < 6 || payload.SandboxProfileBytes <= 0 || !payload.DiffOK {
+		if !payload.OK || payload.Prompts < 6 || payload.SandboxProfileBytes <= 0 || !payload.DiffOK ||
+			payload.SandboxOK == nil || strings.TrimSpace(payload.MaterialRoot) == "" {
 			t.Fatalf("unexpected probe --json payload: %+v", payload)
+		}
+		if os.Geteuid() == 0 && !*payload.SandboxOK {
+			t.Fatalf("expected sandbox_ok=true when running as root in container: %+v", payload)
 		}
 	})
 }
@@ -225,6 +231,79 @@ func TestRunProbeCloneRootAndGitErrors(t *testing.T) {
 		code := cli.RunProbe([]string{"--json"}, &stdout, &stderr)
 		if code == 0 {
 			t.Fatalf("expected non-zero exit when git is missing from PATH")
+		}
+		var payload struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid JSON error output: %v (raw=%q)", err, stdout.String())
+		}
+		if payload.OK || strings.TrimSpace(payload.Error) == "" {
+			t.Fatalf("expected ok=false with error, got %+v", payload)
+		}
+	})
+}
+
+func TestRunProbeSandboxAndMaterialRoot(t *testing.T) {
+	materialRoot := filepath.Join(t.TempDir(), "material")
+	t.Setenv("AUTO_REVIEW_MATERIAL_ROOT", materialRoot)
+
+	t.Run("text", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe(nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("RunProbe exited %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		out := stdout.String()
+		for _, tok := range []string{"material_root=", "sandbox"} {
+			if !strings.Contains(out, tok) {
+				t.Errorf("probe text output missing %q: %q", tok, out)
+			}
+		}
+	})
+
+	t.Run("json", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe([]string{"--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("RunProbe --json exited %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		var payload struct {
+			OK           bool   `json:"ok"`
+			SandboxOK    *bool  `json:"sandbox_ok"`
+			MaterialRoot string `json:"material_root"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid JSON from probe --json: %v (raw=%q)", err, stdout.String())
+		}
+		if !payload.OK || payload.SandboxOK == nil || payload.MaterialRoot != materialRoot {
+			t.Fatalf("unexpected probe sandbox/material_root payload: %+v (want material_root=%q)", payload, materialRoot)
+		}
+		if os.Geteuid() == 0 && !*payload.SandboxOK {
+			t.Fatalf("expected sandbox_ok=true when running as root in container: %+v", payload)
+		}
+		info, err := os.Lstat(materialRoot)
+		if err != nil {
+			t.Fatalf("Lstat materialRoot: %v", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o755 {
+			t.Fatalf("unexpected materialRoot mode/type: %v", info.Mode())
+		}
+	})
+
+	t.Run("symlink_material_root_rejected", func(t *testing.T) {
+		target := t.TempDir()
+		link := filepath.Join(t.TempDir(), "material-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		t.Setenv("AUTO_REVIEW_MATERIAL_ROOT", link)
+
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe([]string{"--json"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when material root is a symlink")
 		}
 		var payload struct {
 			OK    bool   `json:"ok"`
