@@ -5,14 +5,19 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	assets "github.com/hanzhad/pr-auto-review"
+	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -469,5 +474,235 @@ func TestAskPassEarlyDispatch(t *testing.T) {
 				t.Fatalf("stdout = %q, want %q", out, tc.wantOut)
 			}
 		})
+	}
+}
+
+func TestCLICheckAndForgeHealthDispatch(t *testing.T) {
+	const (
+		headSHA = "2222222222222222222222222222222222222222"
+		oldSHA  = "1111111111111111111111111111111111111111"
+	)
+	tok := "gh" + "p_" + strings.Repeat("MainChk77C", 4)
+	envName := "AUTO_REVIEW_MAIN_CHECK_PAT"
+	t.Setenv(envName, tok)
+
+	cleanBody, err := prompt.FormatReviewWithMark("ok", headSHA, model.Verdict{Kind: model.VerdictClean}, 1700000001)
+	if err != nil {
+		t.Fatalf("FormatReviewWithMark clean: %v", err)
+	}
+	findingsBody, err := prompt.FormatReviewWithMark("issues", headSHA, model.Verdict{Kind: model.VerdictFindings, Findings: 3}, 1700000002)
+	if err != nil {
+		t.Fatalf("FormatReviewWithMark findings: %v", err)
+	}
+	staleBody, err := prompt.FormatReviewWithMark("stale", oldSHA, model.Verdict{Kind: model.VerdictClean}, 1700000000)
+	if err != nil {
+		t.Fatalf("FormatReviewWithMark stale: %v", err)
+	}
+
+	var mode atomic.Value
+	mode.Store("")
+	var userStatus atomic.Int64
+	userStatus.Store(http.StatusOK)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"message":"unauthorized"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		curMode, _ := mode.Load().(string)
+		switch r.URL.Path {
+		case "/user":
+			st := int(userStatus.Load())
+			w.WriteHeader(st)
+			if st == http.StatusOK {
+				_, _ = w.Write([]byte(`{"login":"alice","type":"User"}`))
+			}
+		case "/repos/acme/api":
+			_, _ = w.Write([]byte(`{"full_name":"acme/api"}`))
+		case "/repos/acme/api/pulls/7":
+			if curMode == "error" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"message":"Not Found"}`))
+				return
+			}
+			_, _ = w.Write([]byte(fmt.Sprintf(`{
+				"number": 7,
+				"title": "Main check PR",
+				"body": "",
+				"draft": false,
+				"updated_at": "2026-03-01T12:00:00Z",
+				"user": {"login": "dev", "type": "User"},
+				"head": {"sha": %q, "ref": "feat/main-check"},
+				"base": {"ref": "v2"},
+				"labels": [],
+				"assignees": []
+			}`, headSHA)))
+		case "/repos/acme/api/pulls/7/reviews":
+			switch curMode {
+			case "clean":
+				_, _ = w.Write([]byte(fmt.Sprintf(`[{"id":1,"user":{"login":"alice"},"commit_id":%q,"state":"APPROVED","body":%q,"submitted_at":"2026-03-01T12:01:00Z"}]`, headSHA, cleanBody)))
+			case "forged":
+				_, _ = w.Write([]byte(fmt.Sprintf(`[{"id":2,"user":{"login":"mallory"},"commit_id":%q,"state":"COMMENTED","body":%q,"submitted_at":"2026-03-01T12:01:00Z"}]`, headSHA, cleanBody)))
+			case "stale":
+				_, _ = w.Write([]byte(fmt.Sprintf(`[{"id":3,"user":{"login":"alice"},"commit_id":%q,"state":"APPROVED","body":%q,"submitted_at":"2026-03-01T11:00:00Z"}]`, oldSHA, staleBody)))
+			case "findings":
+				_, _ = w.Write([]byte(fmt.Sprintf(`[{"id":4,"user":{"login":"alice"},"commit_id":%q,"state":"REQUEST_CHANGES","body":%q,"submitted_at":"2026-03-01T12:01:00Z"}]`, headSHA, findingsBody)))
+			default:
+				_, _ = w.Write([]byte(`[]`))
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	rtDir := filepath.Join(dir, "rt")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfgBody := fmt.Sprintf(`version: 2
+secrets:
+  mode: ram
+  runtime_dir: %q
+  vps:
+    env:
+      gh-pat: %s
+auth:
+  pat:
+    kind: github-pat
+    token_secret: gh-pat
+    base_url: %q
+defaults:
+  forge: github
+  forge_auth: pat
+repos:
+  - repo: acme/api
+`, rtDir, envName, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgBody), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	runCmd := func(args ...string) (int, string, string) {
+		t.Helper()
+		cmd := exec.Command(testBinary, args...)
+		var stdoutBuf, stderrBuf strings.Builder
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		err := cmd.Run()
+		if err == nil {
+			return 0, stdoutBuf.String(), stderrBuf.String()
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("exec %v failed: %v", args, err)
+		}
+		return exitErr.ExitCode(), stdoutBuf.String(), stderrBuf.String()
+	}
+
+	if code, out, errOut := runCmd("--help"); code != 0 || !strings.Contains(out+errOut, "check") {
+		t.Fatalf("--help missing check command: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	cases := []struct {
+		mode         string
+		wantExit     int
+		wantReviewed bool
+		wantStale    bool
+		wantFindings int
+	}{
+		{"clean", 0, true, false, 0},
+		{"forged", 2, false, false, 0},
+		{"stale", 2, false, true, 0},
+		{"findings", 3, true, false, 3},
+	}
+
+	for _, tc := range cases {
+		mode.Store(tc.mode)
+		for _, jsonFlag := range []string{"--json", "--json=true"} {
+			code, out, errOut := runCmd("check", "acme/api", "7", "--vps-secrets", "--config", cfgPath, jsonFlag)
+			if code != tc.wantExit {
+				t.Fatalf("check %s (%s) exit = %d, want %d (out=%q err=%q)", tc.mode, jsonFlag, code, tc.wantExit, out, errOut)
+			}
+			var payload struct {
+				OK       bool `json:"ok"`
+				Reviewed bool `json:"reviewed"`
+				Stale    bool `json:"stale"`
+				Findings int  `json:"findings"`
+			}
+			if err := json.Unmarshal([]byte(out), &payload); err != nil {
+				t.Fatalf("check %s (%s) invalid JSON %q: %v", tc.mode, jsonFlag, out, err)
+			}
+			if !payload.OK || payload.Reviewed != tc.wantReviewed || payload.Stale != tc.wantStale || payload.Findings != tc.wantFindings {
+				t.Fatalf("check %s (%s) unexpected payload: %+v", tc.mode, jsonFlag, payload)
+			}
+			if strings.Contains(out+errOut, tok) {
+				t.Fatalf("check %s leaked token", tc.mode)
+			}
+		}
+
+		code, out, errOut := runCmd("check", "acme/api", "7", "--vps-secrets", "--config", cfgPath, "--json=false")
+		if code != tc.wantExit {
+			t.Fatalf("check %s (--json=false) exit = %d, want %d (out=%q err=%q)", tc.mode, code, tc.wantExit, out, errOut)
+		}
+		if strings.TrimSpace(out) == "" || strings.HasPrefix(strings.TrimSpace(out), "{") {
+			t.Fatalf("check %s (--json=false) expected text output, got %q", tc.mode, out)
+		}
+	}
+
+	mode.Store("error")
+	code, out, errOut := runCmd("check", "acme/api", "7", "--vps-secrets", "--config", cfgPath, "--json")
+	if code != 1 {
+		t.Fatalf("check error exit = %d, want 1 (out=%q err=%q)", code, out, errOut)
+	}
+	var errPayload map[string]any
+	if err := json.Unmarshal([]byte(out), &errPayload); err != nil {
+		t.Fatalf("check error invalid JSON %q: %v", out, err)
+	}
+	if ok, exists := errPayload["ok"].(bool); !exists || ok {
+		t.Fatalf("check error expected ok=false, got %v", errPayload)
+	}
+	if strings.Contains(out+errOut, tok) {
+		t.Fatal("check error leaked token")
+	}
+
+	// Subprocess health probes configured Forge profiles.
+	userStatus.Store(http.StatusOK)
+	code, out, errOut = runCmd("health", "--vps-secrets", "--config", cfgPath, "--json")
+	if code != 0 {
+		t.Fatalf("health --json exit = %d, want 0 (out=%q err=%q)", code, out, errOut)
+	}
+	var hp struct {
+		OK     bool `json:"ok"`
+		Forges []struct {
+			Profile string `json:"profile"`
+			Kind    string `json:"kind"`
+			OK      bool   `json:"ok"`
+			Login   string `json:"login"`
+			Error   string `json:"error"`
+		} `json:"forges"`
+	}
+	if err := json.Unmarshal([]byte(out), &hp); err != nil {
+		t.Fatalf("health invalid JSON %q: %v", out, err)
+	}
+	if !hp.OK || len(hp.Forges) != 1 || hp.Forges[0].Profile != "pat" || !hp.Forges[0].OK || hp.Forges[0].Login != "alice" {
+		t.Fatalf("unexpected health forge probe payload: %+v", hp)
+	}
+	if strings.Contains(out+errOut, tok) {
+		t.Fatal("health leaked token")
+	}
+
+	userStatus.Store(http.StatusUnauthorized)
+	code, out, errOut = runCmd("health", "--vps-secrets", "--config", cfgPath, "--json")
+	if code != 0 {
+		t.Fatalf("health --json on upstream 401 exit = %d, want 0 (out=%q err=%q)", code, out, errOut)
+	}
+	if err := json.Unmarshal([]byte(out), &hp); err != nil {
+		t.Fatalf("health failing invalid JSON %q: %v", out, err)
+	}
+	if len(hp.Forges) != 1 || hp.Forges[0].OK || strings.TrimSpace(hp.Forges[0].Error) == "" {
+		t.Fatalf("expected failing forge probe with error: %+v", hp)
+	}
+	if strings.Contains(out+errOut, tok) {
+		t.Fatal("health failing probe leaked token")
 	}
 }

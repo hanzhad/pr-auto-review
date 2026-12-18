@@ -654,3 +654,268 @@ func TestScrubberRedactionAndNoLeakage(t *testing.T) {
 	standalone := secret.NewScrubber().Scrub(fmt.Sprintf("err: %s %s https://%s@example.com/r", ghpTok, skAntTok, urlUserInfo))
 	assertNoLeak(t, standalone, ghpTok, skAntTok, urlUserInfo, "urlPassSecret42")
 }
+
+var (
+	_ secret.Store = (*secret.MemoryStore)(nil)
+	_ secret.Store = (*secret.TmpfsStore)(nil)
+	_ secret.Store = (*secret.VPSStore)(nil)
+)
+
+func TestMemoryStoreResolveAndGeneration(t *testing.T) {
+	ctx := context.Background()
+	store := secret.NewMemoryStore()
+
+	if val, ok := store.Resolve(ctx, "gh-pat"); ok || len(val) != 0 {
+		t.Fatalf("Resolve missing key = (%q, %v), want (empty, false)", string(val), ok)
+	}
+	if val, ok := store.Resolve(ctx, "../bad"); ok || len(val) != 0 {
+		t.Fatalf("Resolve invalid key = (%q, %v), want (empty, false)", string(val), ok)
+	}
+	if g := store.Generation("gh-pat"); g != 0 {
+		t.Fatalf("initial Generation = %d, want 0", g)
+	}
+
+	if err := store.Set(ctx, "gh-pat", []byte("pat-alpha-1\r\n")); err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	val, ok := store.Resolve(ctx, "gh-pat")
+	if !ok || string(val) != "pat-alpha-1" {
+		t.Fatalf("Resolve after Set = (%q, %v), want (%q, true)", string(val), ok, "pat-alpha-1")
+	}
+	gen1 := store.Generation("gh-pat")
+	if gen1 == 0 {
+		t.Fatal("Generation after first Set must be > 0")
+	}
+
+	// Mutating the returned slice must not mutate the stored secret.
+	val[0] = 'X'
+	val2, ok := store.Resolve(ctx, "gh-pat")
+	if !ok || string(val2) != "pat-alpha-1" {
+		t.Fatalf("Resolve after caller mutation = (%q, %v), want (%q, true)", string(val2), ok, "pat-alpha-1")
+	}
+
+	if err := store.Set(ctx, "gh-pat", []byte("pat-alpha-2")); err != nil {
+		t.Fatalf("second Set failed: %v", err)
+	}
+	val, ok = store.Resolve(ctx, "gh-pat")
+	if !ok || string(val) != "pat-alpha-2" {
+		t.Fatalf("Resolve after second Set = (%q, %v), want (%q, true)", string(val), ok, "pat-alpha-2")
+	}
+	gen2 := store.Generation("gh-pat")
+	if gen2 <= gen1 {
+		t.Fatalf("Generation did not increment on Set: gen1=%d gen2=%d", gen1, gen2)
+	}
+	if store.Generation("other-sec") != 0 {
+		t.Fatalf("unrelated key Generation = %d, want 0", store.Generation("other-sec"))
+	}
+
+	if err := store.Import(ctx, map[string][]byte{
+		"gh-pat":    []byte("pat-alpha-3"),
+		"other-sec": []byte("other-val-1"),
+	}); err != nil {
+		t.Fatalf("Import failed: %v", err)
+	}
+	val, ok = store.Resolve(ctx, "gh-pat")
+	if !ok || string(val) != "pat-alpha-3" {
+		t.Fatalf("Resolve gh-pat after Import = (%q, %v), want (%q, true)", string(val), ok, "pat-alpha-3")
+	}
+	otherVal, ok := store.Resolve(ctx, "other-sec")
+	if !ok || string(otherVal) != "other-val-1" {
+		t.Fatalf("Resolve other-sec after Import = (%q, %v), want (%q, true)", string(otherVal), ok, "other-val-1")
+	}
+	gen3 := store.Generation("gh-pat")
+	if gen3 <= gen2 {
+		t.Fatalf("Generation did not increment on Import: gen2=%d gen3=%d", gen2, gen3)
+	}
+	if store.Generation("other-sec") == 0 {
+		t.Fatal("other-sec Generation after Import must be > 0")
+	}
+
+	// Failed Set/Import must preserve value and generation.
+	if err := store.Set(ctx, "gh-pat", nil); err == nil {
+		t.Fatal("expected error for empty Set")
+	}
+	if store.Generation("gh-pat") != gen3 {
+		t.Fatalf("Generation changed after failed Set: got %d, want %d", store.Generation("gh-pat"), gen3)
+	}
+}
+
+func TestTmpfsStoreResolveAndGeneration(t *testing.T) {
+	if runtime.GOOS != "linux" || !secret.IsTmpfs("/dev/shm") {
+		return
+	}
+	ctx := context.Background()
+	shmRoot, err := os.MkdirTemp("/dev/shm", "auto-review-resolve-test-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shmRoot) })
+
+	rtDir := filepath.Join(shmRoot, "rt")
+	ts, err := secret.NewTmpfsStore(rtDir)
+	if err != nil {
+		t.Fatalf("NewTmpfsStore failed: %v", err)
+	}
+
+	if val, ok := ts.Resolve(ctx, "gh-pat"); ok || len(val) != 0 {
+		t.Fatalf("Resolve missing tmpfs key = (%q, %v), want (empty, false)", string(val), ok)
+	}
+	if g := ts.Generation("gh-pat"); g != 0 {
+		t.Fatalf("initial tmpfs Generation = %d, want 0", g)
+	}
+
+	if err := ts.Set(ctx, "gh-pat", []byte("tmpfs-alpha-1\r\n")); err != nil {
+		t.Fatalf("TmpfsStore.Set failed: %v", err)
+	}
+	val, ok := ts.Resolve(ctx, "gh-pat")
+	if !ok || string(val) != "tmpfs-alpha-1" {
+		t.Fatalf("Resolve after Set = (%q, %v), want (%q, true)", string(val), ok, "tmpfs-alpha-1")
+	}
+	gen1 := ts.Generation("gh-pat")
+	if gen1 == 0 {
+		t.Fatal("tmpfs Generation after Set must be > 0")
+	}
+
+	if err := ts.Set(ctx, "gh-pat", []byte("tmpfs-alpha-2")); err != nil {
+		t.Fatalf("second TmpfsStore.Set failed: %v", err)
+	}
+	val, ok = ts.Resolve(ctx, "gh-pat")
+	if !ok || string(val) != "tmpfs-alpha-2" {
+		t.Fatalf("Resolve after second Set = (%q, %v), want (%q, true)", string(val), ok, "tmpfs-alpha-2")
+	}
+	gen2 := ts.Generation("gh-pat")
+	if gen2 <= gen1 {
+		t.Fatalf("tmpfs Generation did not increment on Set: gen1=%d gen2=%d", gen1, gen2)
+	}
+
+	if err := ts.Import(ctx, map[string][]byte{
+		"gh-pat":    []byte("tmpfs-alpha-3"),
+		"batch-sec": []byte("tmpfs-batch-1"),
+	}); err != nil {
+		t.Fatalf("TmpfsStore.Import failed: %v", err)
+	}
+	gen3 := ts.Generation("gh-pat")
+	if gen3 <= gen2 || ts.Generation("batch-sec") == 0 {
+		t.Fatalf("tmpfs Generation did not increment on Import: gen2=%d gen3=%d batch=%d", gen2, gen3, ts.Generation("batch-sec"))
+	}
+
+	// Fresh TmpfsStore instance on the same tmpfs directory resolves persisted secrets.
+	reopened, err := secret.NewTmpfsStore(rtDir)
+	if err != nil {
+		t.Fatalf("reopen TmpfsStore failed: %v", err)
+	}
+	gotReopened, ok := reopened.Resolve(ctx, "gh-pat")
+	if !ok || string(gotReopened) != "tmpfs-alpha-3" {
+		t.Fatalf("reopened Resolve = (%q, %v), want (%q, true)", string(gotReopened), ok, "tmpfs-alpha-3")
+	}
+
+	// Bad file permissions or symlink must fail Resolve cleanly.
+	secretsDir := filepath.Join(rtDir, "secrets")
+	if err := os.WriteFile(filepath.Join(secretsDir, "bad-perm"), []byte("bad-perm-val"), 0o644); err != nil {
+		t.Fatalf("write bad-perm: %v", err)
+	}
+	if val, ok := reopened.Resolve(ctx, "bad-perm"); ok || len(val) != 0 {
+		t.Fatalf("Resolve bad-perm = (%q, %v), want (empty, false)", string(val), ok)
+	}
+	decoy := filepath.Join(shmRoot, "decoy")
+	if err := os.WriteFile(decoy, []byte("decoy-val"), 0o600); err != nil {
+		t.Fatalf("write decoy: %v", err)
+	}
+	if err := os.Symlink(decoy, filepath.Join(secretsDir, "sym-key")); err != nil {
+		t.Fatalf("symlink sym-key: %v", err)
+	}
+	if val, ok := reopened.Resolve(ctx, "sym-key"); ok || len(val) != 0 {
+		t.Fatalf("Resolve symlink = (%q, %v), want (empty, false)", string(val), ok)
+	}
+}
+
+func TestVPSStoreResolveAndGeneration(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	pemText := strings.TrimRight(generateTestRSAPEM(t, false), "\r\n")
+	keyFile := filepath.Join(dir, "app.pem")
+	if err := os.WriteFile(keyFile, []byte(pemText+"\n"), 0o600); err != nil {
+		t.Fatalf("write pem file: %v", err)
+	}
+	emptyFile := filepath.Join(dir, "empty.pem")
+	if err := os.WriteFile(emptyFile, nil, 0o600); err != nil {
+		t.Fatalf("write empty file: %v", err)
+	}
+	symFile := filepath.Join(dir, "sym.pem")
+	if err := os.Symlink(keyFile, symFile); err != nil {
+		t.Fatalf("symlink pem: %v", err)
+	}
+
+	envKey := "AUTO_REVIEW_TEST_VPS_RESOLVE_PAT"
+	t.Setenv(envKey, "vps-env-token-value")
+
+	var warnBuf bytes.Buffer
+	store := secret.NewVPSStore(model.VPSConfig{
+		Env: map[string]string{
+			"gh-pat":      envKey,
+			"missing-env": "AUTO_REVIEW_TEST_VPS_RESOLVE_UNSET",
+		},
+		Files: map[string]string{
+			"app-key":      keyFile,
+			"missing-file": filepath.Join(dir, "absent.pem"),
+			"empty-file":   emptyFile,
+			"sym-file":     symFile,
+		},
+	}, &warnBuf)
+
+	gotPat, ok := store.Resolve(ctx, "gh-pat")
+	if !ok || string(gotPat) != "vps-env-token-value" {
+		t.Fatalf("Resolve vps_env = (%q, %v), want (%q, true)", string(gotPat), ok, "vps-env-token-value")
+	}
+	gotKey, ok := store.Resolve(ctx, "app-key")
+	if !ok || strings.TrimRight(string(gotKey), "\r\n") != pemText {
+		t.Fatalf("Resolve vps_file = (%q, %v), want pemText, true", string(gotKey), ok)
+	}
+	for _, missing := range []string{"missing-env", "missing-file", "empty-file", "sym-file", "unmapped"} {
+		if v, ok := store.Resolve(ctx, missing); ok || len(v) != 0 {
+			t.Fatalf("Resolve(%q) = (%q, %v), want (empty, false)", missing, string(v), ok)
+		}
+	}
+
+	genPat0 := store.Generation("gh-pat")
+	genApp0 := store.Generation("app-key")
+
+	if err := store.Set(ctx, "gh-pat", []byte("overlay-token-1")); err != nil {
+		t.Fatalf("VPSStore.Set failed: %v", err)
+	}
+	gotPat, ok = store.Resolve(ctx, "gh-pat")
+	if !ok || string(gotPat) != "overlay-token-1" {
+		t.Fatalf("Resolve after VPS Set = (%q, %v), want (%q, true)", string(gotPat), ok, "overlay-token-1")
+	}
+	genPat1 := store.Generation("gh-pat")
+	if genPat1 <= genPat0 {
+		t.Fatalf("VPS Generation did not increment on Set: gen0=%d gen1=%d", genPat0, genPat1)
+	}
+
+	if err := store.Import(ctx, map[string][]byte{
+		"gh-pat":  []byte("overlay-token-2"),
+		"app-key": []byte("overlay-app-2"),
+	}); err != nil {
+		t.Fatalf("VPSStore.Import failed: %v", err)
+	}
+	gotPat, ok = store.Resolve(ctx, "gh-pat")
+	if !ok || string(gotPat) != "overlay-token-2" {
+		t.Fatalf("Resolve gh-pat after VPS Import = (%q, %v), want (%q, true)", string(gotPat), ok, "overlay-token-2")
+	}
+	gotKey, ok = store.Resolve(ctx, "app-key")
+	if !ok || string(gotKey) != "overlay-app-2" {
+		t.Fatalf("Resolve app-key after VPS Import = (%q, %v), want (%q, true)", string(gotKey), ok, "overlay-app-2")
+	}
+	genPat2 := store.Generation("gh-pat")
+	genApp2 := store.Generation("app-key")
+	if genPat2 <= genPat1 || genApp2 <= genApp0 {
+		t.Fatalf("VPS Generation did not increment on Import: pat %d->%d, app %d->%d", genPat1, genPat2, genApp0, genApp2)
+	}
+	if os.Getenv(envKey) != "vps-env-token-value" {
+		t.Fatalf("host env modified: %q", os.Getenv(envKey))
+	}
+	if rawFile, err := os.ReadFile(keyFile); err != nil || string(rawFile) != pemText+"\n" {
+		t.Fatalf("host file modified (err=%v)", err)
+	}
+}

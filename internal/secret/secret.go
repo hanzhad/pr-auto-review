@@ -39,6 +39,8 @@ type Store interface {
 	Import(ctx context.Context, items map[string][]byte) error
 	Status(ctx context.Context, names []string) ([]Status, error)
 	Scrubber() *Scrubber
+	Resolve(ctx context.Context, name string) ([]byte, bool)
+	Generation(name string) uint64
 }
 
 var (
@@ -208,11 +210,12 @@ func buildStatus(ctx context.Context, names []string, fn func(string) Status) ([
 type MemoryStore struct {
 	mu       sync.RWMutex
 	data     map[string][]byte
+	gen      map[string]uint64
 	scrubber *Scrubber
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{data: map[string][]byte{}, scrubber: NewScrubber()}
+	return &MemoryStore{data: map[string][]byte{}, gen: map[string]uint64{}, scrubber: NewScrubber()}
 }
 func (s *MemoryStore) Scrubber() *Scrubber { return s.scrubber }
 func (s *MemoryStore) Set(ctx context.Context, n string, v []byte) error {
@@ -226,10 +229,28 @@ func (s *MemoryStore) Import(ctx context.Context, items map[string][]byte) error
 	s.mu.Lock()
 	for k, v := range clean {
 		s.data[k] = v
+		s.gen[k]++
 		s.scrubber.Add(v)
 	}
 	s.mu.Unlock()
 	return nil
+}
+func (s *MemoryStore) Resolve(ctx context.Context, name string) ([]byte, bool) {
+	if (ctx != nil && ctx.Err() != nil) || ValidateName(name) != nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	v := s.data[name]
+	s.mu.RUnlock()
+	if len(v) == 0 {
+		return nil, false
+	}
+	return slices.Clone(v), true
+}
+func (s *MemoryStore) Generation(name string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gen[name]
 }
 func (s *MemoryStore) Status(ctx context.Context, names []string) ([]Status, error) {
 	s.mu.RLock()
@@ -248,6 +269,7 @@ func (s *MemoryStore) Status(ctx context.Context, names []string) ([]Status, err
 type TmpfsStore struct {
 	mu                     sync.RWMutex
 	runtimeDir, secretsDir string
+	gen                    map[string]uint64
 	scrubber               *Scrubber
 }
 
@@ -258,7 +280,7 @@ func NewTmpfsStore(runtimeDir string) (*TmpfsStore, error) {
 	if err := EnsureRuntimeDir(runtimeDir); err != nil {
 		return nil, err
 	}
-	return &TmpfsStore{runtimeDir: runtimeDir, secretsDir: filepath.Join(runtimeDir, "secrets"), scrubber: NewScrubber()}, nil
+	return &TmpfsStore{runtimeDir: runtimeDir, secretsDir: filepath.Join(runtimeDir, "secrets"), gen: map[string]uint64{}, scrubber: NewScrubber()}, nil
 }
 func (s *TmpfsStore) Scrubber() *Scrubber { return s.scrubber }
 func (s *TmpfsStore) Set(ctx context.Context, n string, v []byte) error {
@@ -300,7 +322,9 @@ func (s *TmpfsStore) Import(ctx context.Context, items map[string][]byte) error 
 		if err := os.Rename(f[0], f[1]); err != nil {
 			return err
 		}
-		s.scrubber.Add(clean[filepath.Base(f[1])])
+		name := filepath.Base(f[1])
+		s.gen[name]++
+		s.scrubber.Add(clean[name])
 	}
 	return nil
 }
@@ -321,6 +345,43 @@ func stageTmpfsFile(dir string, val []byte) (string, error) {
 	_ = tmp.Close()
 	_ = os.Remove(tmp.Name())
 	return "", err
+}
+func (s *TmpfsStore) Resolve(ctx context.Context, name string) ([]byte, bool) {
+	if (ctx != nil && ctx.Err() != nil) || ValidateName(name) != nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !IsTmpfs(s.runtimeDir) || !isSafeDir(s.runtimeDir) || !isSafeDir(s.secretsDir) {
+		return nil, false
+	}
+	target := filepath.Join(s.secretsDir, name)
+	info, err := os.Lstat(target)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() <= 0 || info.Size() > maxSecretBytes {
+		return nil, false
+	}
+	data, err := os.ReadFile(target)
+	if err != nil {
+		return nil, false
+	}
+	return normalizeAndScrub(s.scrubber, data)
+}
+func (s *TmpfsStore) Generation(name string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.gen[name]
+}
+func isSafeDir(dir string) bool {
+	info, err := os.Lstat(dir)
+	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() && info.Mode().Perm() == 0o700
+}
+func normalizeAndScrub(sc *Scrubber, raw []byte) ([]byte, bool) {
+	norm, err := NormalizeValue(raw)
+	if err != nil {
+		return nil, false
+	}
+	sc.Add(norm)
+	return norm, true
 }
 func (s *TmpfsStore) Status(ctx context.Context, names []string) ([]Status, error) {
 	s.mu.RLock()
@@ -365,6 +426,27 @@ func (s *VPSStore) Set(ctx context.Context, n string, v []byte) error {
 func (s *VPSStore) Import(ctx context.Context, items map[string][]byte) error {
 	return s.logWrite(s.mem.Import(ctx, items), "warning: vps overlay imported %d secret(s) only; host env and files unchanged\n", len(items))
 }
+func (s *VPSStore) Resolve(ctx context.Context, name string) ([]byte, bool) {
+	if (ctx != nil && ctx.Err() != nil) || ValidateName(name) != nil {
+		return nil, false
+	}
+	if v, ok := s.mem.Resolve(ctx, name); ok {
+		return v, true
+	}
+	if envKey, ok := s.cfg.Env[name]; ok {
+		if v, set := os.LookupEnv(envKey); set {
+			return normalizeAndScrub(s.mem.scrubber, []byte(v))
+		}
+		return nil, false
+	}
+	if filePath, ok := s.cfg.Files[name]; ok {
+		if data, ok := readSafeVPSFile(filePath); ok {
+			return normalizeAndScrub(s.mem.scrubber, data)
+		}
+	}
+	return nil, false
+}
+func (s *VPSStore) Generation(name string) uint64 { return s.mem.Generation(name) }
 func (s *VPSStore) logWrite(err error, msg string, arg any) error {
 	if err == nil {
 		_, _ = fmt.Fprintf(s.w, msg, arg)
