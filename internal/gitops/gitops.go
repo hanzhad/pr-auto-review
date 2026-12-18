@@ -2,6 +2,7 @@ package gitops
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -15,6 +16,152 @@ import (
 	"strings"
 	"sync"
 )
+
+type FetchPROptions struct {
+	RepoDir, BaseRef, Token string
+	PR                      int
+}
+
+type WorktreeAddOptions struct {
+	RepoDir, WorktreeDir, ExpectedHeadSHA string
+	PR                                    int
+}
+
+func validateRef(ref string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, "/") || strings.Contains(ref, "..") || strings.ContainsAny(ref, " \t\r\n\x00") {
+		return fmt.Errorf("invalid git ref %q", ref)
+	}
+	return nil
+}
+
+func FetchPR(ctx context.Context, opts FetchPROptions) error {
+	if opts.RepoDir == "" || opts.PR <= 0 {
+		return fmt.Errorf("invalid fetch options: pr=%d", opts.PR)
+	}
+	mu := repoMutex(opts.RepoDir)
+	mu.Lock()
+	defer mu.Unlock()
+	if err := cmp.Or(validateRef(opts.BaseRef), checkGitDir(opts.RepoDir), scrubCredentialsLocked(ctx, opts.RepoDir)); err != nil {
+		return err
+	}
+	return runGitWithAskPass(ctx, opts.RepoDir, opts.Token, "fetch", "--", "origin",
+		"+"+opts.BaseRef+":refs/remotes/origin/"+opts.BaseRef, fmt.Sprintf("+refs/pull/%d/head:refs/review/pr-%d", opts.PR, opts.PR))
+}
+
+func WorktreeAdd(ctx context.Context, opts WorktreeAddOptions) (string, error) {
+	if opts.RepoDir == "" || opts.WorktreeDir == "" || opts.PR <= 0 || strings.TrimSpace(opts.ExpectedHeadSHA) == "" {
+		return "", errors.New("invalid worktree add options")
+	}
+	mu := repoMutex(opts.RepoDir)
+	mu.Lock()
+	defer mu.Unlock()
+	wtDir := filepath.Clean(opts.WorktreeDir)
+	if err := cmp.Or(checkGitDir(opts.RepoDir), os.MkdirAll(filepath.Dir(wtDir), 0o700)); err != nil {
+		return "", err
+	}
+	if _, err := os.Lstat(wtDir); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("worktree %q unavailable", wtDir)
+	}
+	if _, err := runGit(ctx, opts.RepoDir, "worktree", "add", "--detach", "--", wtDir, fmt.Sprintf("refs/review/pr-%d", opts.PR)); err != nil {
+		cleanupWT(ctx, opts.RepoDir, wtDir)
+		return "", err
+	}
+	if head, err := runGit(ctx, wtDir, "rev-parse", "HEAD"); err != nil || strings.TrimSpace(head) != opts.ExpectedHeadSHA {
+		cleanupWT(ctx, opts.RepoDir, wtDir)
+		return "", cmp.Or(err, fmt.Errorf("worktree HEAD %q != %q", strings.TrimSpace(head), opts.ExpectedHeadSHA))
+	}
+	return wtDir, nil
+}
+
+func WorktreeRemove(ctx context.Context, repoDir, worktreeDir string) error {
+	if repoDir == "" || worktreeDir == "" {
+		return errors.New("invalid worktree remove arguments")
+	}
+	mu := repoMutex(repoDir)
+	mu.Lock()
+	defer mu.Unlock()
+	wtDir := filepath.Clean(worktreeDir)
+	if err := checkGitDir(repoDir); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(wtDir); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("worktree %q must not be a symlink", wtDir)
+	}
+	cleanupWT(ctx, repoDir, wtDir)
+	return nil
+}
+
+func cleanupWT(ctx context.Context, repoDir, wtDir string) {
+	_, _ = runGit(ctx, repoDir, "worktree", "remove", "--force", "--", wtDir)
+	if info, err := os.Lstat(wtDir); err == nil && info.Mode()&os.ModeSymlink == 0 {
+		_ = os.RemoveAll(wtDir)
+	}
+	_, _ = runGit(ctx, repoDir, "worktree", "prune")
+}
+
+func resolveBaseRef(ctx context.Context, dir, baseRef string) (string, error) {
+	if err := cmp.Or(checkGitDir(dir), validateRef(baseRef)); err != nil {
+		return "", err
+	}
+	for _, c := range []string{"refs/remotes/origin/" + baseRef, baseRef} {
+		if _, err := runGit(ctx, dir, "rev-parse", "--verify", "-q", c+"^{commit}"); err == nil {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("base ref %q not found", baseRef)
+}
+
+func PatchAgainst(ctx context.Context, wtDir, baseRef string) (string, error) {
+	return runBase(ctx, wtDir, baseRef, "-c", "diff.renames=true", "diff", "-M", "--no-color", "--no-ext-diff", "...HEAD")
+}
+
+func CommitsAgainst(ctx context.Context, wtDir, baseRef string) (string, error) {
+	out, err := runBase(ctx, wtDir, baseRef, "log", "--oneline", "--no-color", "..HEAD")
+	return strings.TrimRight(out, "\r\n"), err
+}
+
+func runBase(ctx context.Context, dir, baseRef string, args ...string) (string, error) {
+	base, err := resolveBaseRef(ctx, dir, baseRef)
+	if err != nil {
+		return "", err
+	}
+	args[len(args)-1] = base + args[len(args)-1]
+	return runGit(ctx, dir, args...)
+}
+
+func AttributesSet(ctx context.Context, repoDir, baseRef, attr string, paths []string) ([]string, error) {
+	mu := repoMutex(repoDir)
+	mu.Lock()
+	defer mu.Unlock()
+	base, err := resolveBaseRef(ctx, repoDir, baseRef)
+	if err = cmp.Or(validateRef(attr), err); err != nil || len(paths) == 0 {
+		return nil, err
+	}
+	tmpDir, err := os.MkdirTemp("", "auto-review-attr-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	runIdx := func(stdin string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Dir, cmd.Env, cmd.Stdin = repoDir, append(scrubbedGitEnv("", false), "GIT_INDEX_FILE="+filepath.Join(tmpDir, "index")), strings.NewReader(stdin)
+		return cmd.CombinedOutput()
+	}
+	if out, err := runIdx("", "read-tree", base); err != nil {
+		return nil, fmt.Errorf("git read-tree: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	out, err := runIdx(strings.Join(paths, "\x00")+"\x00", "check-attr", "--cached", "--stdin", "-z", attr)
+	if err != nil {
+		return nil, fmt.Errorf("git check-attr: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	var matched []string
+	for p := bytes.Split(out, []byte{0}); len(p) >= 3; p = p[3:] {
+		if v := string(p[2]); v == "set" || v == "true" {
+			matched = append(matched, string(p[0]))
+		}
+	}
+	return matched, nil
+}
 
 const askPassMaxTokenBytes = 1 << 20
 

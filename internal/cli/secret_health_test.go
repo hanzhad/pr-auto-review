@@ -322,6 +322,16 @@ auth:
 		Secrets []secret.Status `json:"secrets"`
 	}
 
+	assertNoLeak := func(rawOut string) {
+		t.Helper()
+		for _, sec := range []string{envSecret, pemText} {
+			if strings.Contains(rawOut, sec) {
+				t.Fatal("output leaked raw secret")
+			}
+		}
+		assertOutputNoSecretLeak(t, strings.ReplaceAll(rawOut, dir, "<tmpdir>"), envSecret, pemText)
+	}
+
 	// Default mode is ram: secrets.vps mappings MUST be ignored.
 	var stdout, stderr bytes.Buffer
 	code := cli.RunHealth([]string{"--config", cfgPath, "--json"}, &stdout, &stderr)
@@ -340,7 +350,7 @@ auth:
 			t.Fatalf("expected missing in ram mode when vps ignored, got %+v", st)
 		}
 	}
-	assertOutputNoSecretLeak(t, stdout.String()+stderr.String(), envSecret, pemText)
+	assertNoLeak(stdout.String() + stderr.String())
 
 	// --vps-secrets flag overrides secrets.mode to vps for this command.
 	stdout.Reset()
@@ -366,7 +376,7 @@ auth:
 	if byName["app-key"].Source != "vps_file" || byName["app-key"].Readiness != secret.ReadyPresent {
 		t.Fatalf("expected app-key present from vps_file, got %+v", byName["app-key"])
 	}
-	assertOutputNoSecretLeak(t, stdout.String()+stderr.String(), envSecret, pemText)
+	assertNoLeak(stdout.String() + stderr.String())
 
 	// Symlink runtime_dir must fail health with JSON error envelope.
 	symTarget := filepath.Join(dir, "real-rt")

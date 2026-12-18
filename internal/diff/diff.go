@@ -1,8 +1,11 @@
 package diff
 
 import (
+	"cmp"
+	"fmt"
 	"path"
 	"strings"
+	"time"
 )
 
 // GeneratedFile records a generated file removed from a patch by StripGenerated.
@@ -260,4 +263,76 @@ func makeStringSet(items []string) map[string]bool {
 		set[item] = true
 	}
 	return set
+}
+
+func ExtractReadingPlan(raw, sentinel string) string {
+	sentinel = cmp.Or(sentinel, "AUTO-REVIEW-BEGIN")
+	var buf strings.Builder
+	var inPlan, done, seen bool
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == sentinel {
+			seen = true
+			break
+		}
+		if !done && line == "READING-PLAN-BEGIN" && !inPlan {
+			inPlan = true
+		} else if inPlan && line == "READING-PLAN-END" {
+			inPlan, done = false, true
+		} else if inPlan && !strings.Contains(line, "<details") && !strings.Contains(line, "</details") {
+			buf.WriteString(line + "\n")
+		}
+	}
+	if !seen || !done || strings.TrimSpace(buf.String()) == "" {
+		return ""
+	}
+	return "<details><summary>Reading plan</summary>\n\n" + buf.String() + "</details>\n"
+}
+
+func ScopeCheck(review string, entries []FileEntry) (string, []string) {
+	if len(entries) == 0 {
+		return review, nil
+	}
+	s, e, block := strings.Index(review, "<details><summary>Read:"), -1, ""
+	if s >= 0 {
+		if rel := strings.Index(review[s:], "</details>"); rel >= 0 {
+			e = s + rel + len("</details>")
+			block = review[s:e]
+		}
+	}
+	baseCount := make(map[string]int, len(entries))
+	for _, x := range entries {
+		baseCount[path.Base(x.Path)]++
+	}
+	var missing, quoted []string
+	for _, x := range entries {
+		if b := path.Base(x.Path); block == "" || (!strings.Contains(block, "`"+x.Path+"`") && !(baseCount[b] == 1 && strings.Contains(block, "`"+b+"`"))) {
+			missing, quoted = append(missing, x.Path), append(quoted, "`"+x.Path+"`")
+		}
+	}
+	if len(missing) == 0 {
+		return review, nil
+	}
+	list := strings.Join(quoted, ", ")
+	if e >= 0 {
+		u := strings.Replace(block, "</summary>", fmt.Sprintf(" · %d not accounted for</summary>", len(missing)), 1)
+		return review[:s] + strings.Replace(u, "</details>", "| not accounted for | "+list+" |\n</details>", 1) + review[e:], missing
+	}
+	return strings.TrimRight(review, "\n") + "\n\n<details><summary>Read: scope block missing · not accounted for</summary>\n\n| how | files |\n|---|---|\n| not accounted for | " + list + " |\n</details>\n", missing
+}
+
+func ReviewerTimeout(lines int, needPlan bool, base time.Duration, planOver int) time.Duration {
+	if base <= 0 {
+		base = 900 * time.Second
+	}
+	if planOver <= 0 {
+		planOver = 1500
+	}
+	if lines > planOver {
+		needPlan = true
+	}
+	if !needPlan {
+		return base
+	}
+	return min(max(base*2, base+(base*time.Duration(max(0, lines)-planOver))/time.Duration(planOver*2)), base*4)
 }
