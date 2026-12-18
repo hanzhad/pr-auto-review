@@ -15,7 +15,7 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
-	"github.com/hanzhad/pr-auto-review/internal/tracker/githubissues"
+	trackerfactory "github.com/hanzhad/pr-auto-review/internal/tracker/factory"
 )
 
 type checkResult struct {
@@ -76,11 +76,11 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 				if reviews, err = fg.ListReviews(ctx, repo, prNum); err == nil {
 					res, code := evaluateCheck(repo, prObj, id.Login, reviews)
 					if bools["--briefing"] {
-						if trackerName != "github-issues" || trackerAuth == "" {
+						if trackerAuth == "" {
 							return emitCLIResult(args, stdout, stderr, nil, "", sc, fmt.Errorf("unsupported or unconfigured tracker %q", trackerName))
 						}
 						var tr tracker.Tracker
-						if tr, err = githubissues.New(cfg.Auth[trackerAuth], store, nil); err == nil {
+						if tr, err = trackerfactory.New(trackerName, cfg.Auth[trackerAuth], store, nil); err == nil {
 							var b tracker.TaskBriefing
 							if b, err = tr.ResolveIssues(ctx, tracker.TrackerRequest{
 								Repo: repo, PR: prNum, Title: prObj.Title, Body: prObj.Body, HeadRef: prObj.HeadRef,
