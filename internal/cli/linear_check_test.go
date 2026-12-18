@@ -20,7 +20,7 @@ import (
 
 func newLinearCheckGitHubServer(t *testing.T, expectedTok string) *httptest.Server {
 	t.Helper()
-	const headSHA = "4444444444444444444444444444444444444444"
+	const headSHA = "abcdef1234567890abcdef1234567890abcdef12"
 	cleanBody := makeReviewMarkBody(t, headSHA, model.VerdictClean, 0)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,9 +148,9 @@ func newLinearCLIMockServer(t *testing.T, expectedAuth string, hits *atomic.Int3
 }
 
 func TestRunCheckBriefingWithLinearTracker(t *testing.T) {
-	forgeTok := "gh" + "p_" + strings.Repeat("LinChkFg11", 4)
-	linAPIKey := "lin_" + "api_" + strings.Repeat("LinChkAp22", 3)
-	linOAuthTok := "lin_" + "oauth_" + strings.Repeat("LinChkOa33", 3)
+	forgeTok := "gh" + "p_" + strings.Repeat("LinChkFg", 5) + "XYZ"
+	linAPIKey := "lin_" + "api_" + strings.Repeat("LinChkAp", 4) + "QRS"
+	linOAuthTok := "lin_" + "oauth_" + strings.Repeat("LinChkOa", 4) + "WXY9"
 
 	t.Setenv("AUTO_REVIEW_LIN_CHK_FORGE", forgeTok)
 	t.Setenv("AUTO_REVIEW_LIN_CHK_API", linAPIKey)
@@ -340,9 +340,9 @@ repos:
 }
 
 func TestRunHealthProbesLinearTrackerProfiles(t *testing.T) {
-	forgeTok := "gh" + "p_" + strings.Repeat("LinHlthFg1", 4)
-	linAPIKey := "lin_" + "api_" + strings.Repeat("LinHlthAp2", 3)
-	linOAuthTok := "lin_" + "oauth_" + strings.Repeat("LinHlthOa3", 3)
+	forgeTok := "gh" + "p_" + strings.Repeat("LinHlthF", 5) + "XYZ"
+	linAPIKey := "lin_" + "api_" + strings.Repeat("LinHlthA", 4) + "QRS"
+	linOAuthTok := "lin_" + "oauth_" + strings.Repeat("LinHlthO", 4) + "WXY9"
 
 	t.Setenv("AUTO_REVIEW_LIN_HLTH_FORGE", forgeTok)
 	t.Setenv("AUTO_REVIEW_LIN_HLTH_API", linAPIKey)
