@@ -3,6 +3,8 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -140,6 +142,99 @@ func TestRunProbeJSONBoolValues(t *testing.T) {
 			if !strings.Contains(out, tok) {
 				t.Errorf("probe --json=false text output missing %q: %q", tok, out)
 			}
+		}
+	})
+}
+
+func TestRunProbeGitAndCloneRoot(t *testing.T) {
+	cloneRoot := filepath.Join(t.TempDir(), "clones")
+	t.Setenv("AUTO_REVIEW_CLONE_ROOT", cloneRoot)
+
+	t.Run("text", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe(nil, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("RunProbe exited %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		out := stdout.String()
+		for _, tok := range []string{"git=", "clone_root="} {
+			if !strings.Contains(out, tok) {
+				t.Errorf("probe text output missing %q: %q", tok, out)
+			}
+		}
+	})
+
+	t.Run("json", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe([]string{"--json"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("RunProbe --json exited %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		var payload struct {
+			OK        bool   `json:"ok"`
+			GitOK     bool   `json:"git_ok"`
+			CloneRoot string `json:"clone_root"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid JSON from probe --json: %v (raw=%q)", err, stdout.String())
+		}
+		if !payload.OK || !payload.GitOK || payload.CloneRoot != cloneRoot {
+			t.Fatalf("unexpected probe git/clone_root payload: %+v (want clone_root=%q)", payload, cloneRoot)
+		}
+		info, err := os.Lstat(cloneRoot)
+		if err != nil {
+			t.Fatalf("Lstat cloneRoot: %v", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("unexpected cloneRoot mode/type: %v", info.Mode())
+		}
+	})
+}
+
+func TestRunProbeCloneRootAndGitErrors(t *testing.T) {
+	t.Run("symlink_clone_root_rejected", func(t *testing.T) {
+		target := t.TempDir()
+		link := filepath.Join(t.TempDir(), "clone-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		t.Setenv("AUTO_REVIEW_CLONE_ROOT", link)
+
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe([]string{"--json"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when clone root is a symlink")
+		}
+		var payload struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid JSON error output: %v (raw=%q)", err, stdout.String())
+		}
+		if payload.OK || strings.TrimSpace(payload.Error) == "" {
+			t.Fatalf("expected ok=false with error, got %+v", payload)
+		}
+	})
+
+	t.Run("missing_git_binary_rejected", func(t *testing.T) {
+		t.Setenv("AUTO_REVIEW_CLONE_ROOT", filepath.Join(t.TempDir(), "clones"))
+		t.Setenv("PATH", t.TempDir())
+
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe([]string{"--json"}, &stdout, &stderr)
+		if code == 0 {
+			t.Fatalf("expected non-zero exit when git is missing from PATH")
+		}
+		var payload struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid JSON error output: %v (raw=%q)", err, stdout.String())
+		}
+		if payload.OK || strings.TrimSpace(payload.Error) == "" {
+			t.Fatalf("expected ok=false with error, got %+v", payload)
 		}
 	})
 }

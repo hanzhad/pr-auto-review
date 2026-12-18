@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -301,4 +302,111 @@ func TestRepoAddBoolFalseOverride(t *testing.T) {
 		cfg.Repos[0].SkipBots == nil || *cfg.Repos[0].SkipBots {
 		t.Fatalf("expected SelfReview=*false and SkipBots=*false, got %+v", cfg.Repos)
 	}
+}
+
+func runGitCLI(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestRepoAddGitOpsVerification(t *testing.T) {
+	t.Run("ensures_clone_root_scrubs_and_prunes_existing_clone", func(t *testing.T) {
+		cloneRoot := filepath.Join(t.TempDir(), "clones")
+		t.Setenv("AUTO_REVIEW_CLONE_ROOT", cloneRoot)
+
+		repoDir := filepath.Join(cloneRoot, "acme", "api")
+		runGitCLI(t, "", "init", "-b", "main", repoDir)
+		runGitCLI(t, repoDir, "config", "user.name", "Test Bot")
+		runGitCLI(t, repoDir, "config", "user.email", "bot@example.com")
+		if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hi\n"), 0o644); err != nil {
+			t.Fatalf("write README: %v", err)
+		}
+		runGitCLI(t, repoDir, "add", "README.md")
+		runGitCLI(t, repoDir, "commit", "-m", "initial")
+
+		// Add legacy userinfo remote URL and stale worktree.
+		legacyURL := "https://" + "legacyuser:legacypass" + "@example.com/acme/api.git"
+		runGitCLI(t, repoDir, "remote", "add", "origin", legacyURL)
+		staleWT := filepath.Join(t.TempDir(), "stale-wt")
+		runGitCLI(t, repoDir, "worktree", "add", staleWT, "-b", "stale-branch")
+		if err := os.RemoveAll(staleWT); err != nil {
+			t.Fatalf("RemoveAll staleWT: %v", err)
+		}
+
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		var stdout, stderr bytes.Buffer
+		code := cli.RunRepo([]string{
+			"add", "acme/api", "--config", cfgPath, "--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("repo add verification failed (code=%d stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		res := decodeJSONObject(t, stdout.String())
+		if ok, _ := res["ok"].(bool); !ok {
+			t.Fatalf("expected ok=true, got %v", res)
+		}
+
+		info, err := os.Lstat(cloneRoot)
+		if err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("expected cloneRoot 0700, got %v (err=%v)", info.Mode().Perm(), err)
+		}
+		if gotURL := runGitCLI(t, repoDir, "remote", "get-url", "origin"); gotURL != "https://example.com/acme/api.git" {
+			t.Fatalf("expected scrubbed origin URL, got %q", gotURL)
+		}
+		if entries, err := os.ReadDir(filepath.Join(repoDir, ".git", "worktrees")); err == nil && len(entries) != 0 {
+			t.Fatalf("expected stale worktrees pruned, found %v", entries)
+		}
+	})
+
+	t.Run("rejects_symlink_clone_root_unless_no_verify", func(t *testing.T) {
+		target := t.TempDir()
+		link := filepath.Join(t.TempDir(), "clone-link")
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+		t.Setenv("AUTO_REVIEW_CLONE_ROOT", link)
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+
+		var stdout, stderr bytes.Buffer
+		code := cli.RunRepo([]string{
+			"add", "acme/api", "--config", cfgPath, "--json",
+		}, &stdout, &stderr)
+		assertJSONErrorEnvelope(t, code, stdout.String())
+
+		stdout.Reset()
+		stderr.Reset()
+		code = cli.RunRepo([]string{
+			"add", "acme/api", "--no-verify", "--config", cfgPath, "--json",
+		}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected --no-verify to bypass clone root check, got code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+		}
+	})
+
+	t.Run("rejects_git_symlink_in_existing_clone", func(t *testing.T) {
+		cloneRoot := filepath.Join(t.TempDir(), "clones")
+		t.Setenv("AUTO_REVIEW_CLONE_ROOT", cloneRoot)
+		repoDir := filepath.Join(cloneRoot, "acme", "api")
+		if err := os.MkdirAll(repoDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll repoDir: %v", err)
+		}
+		if err := os.Symlink(t.TempDir(), filepath.Join(repoDir, ".git")); err != nil {
+			t.Fatalf("Symlink .git: %v", err)
+		}
+
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		var stdout, stderr bytes.Buffer
+		code := cli.RunRepo([]string{
+			"add", "acme/api", "--config", cfgPath, "--json",
+		}, &stdout, &stderr)
+		assertJSONErrorEnvelope(t, code, stdout.String())
+	})
 }

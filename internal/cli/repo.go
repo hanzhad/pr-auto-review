@@ -1,12 +1,17 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
 
@@ -71,6 +76,11 @@ func runRepoSub(args []string) (map[string]any, string, error) {
 	}
 	var cfg model.Config
 	if sub == "add" {
+		if !bools["--no-verify"] {
+			if err := verifyRepoGitOps(pos[0]); err != nil {
+				return nil, "", err
+			}
+		}
 		rc := model.RepoConfig{
 			Repo: pos[0], Forge: vals["--forge"], ForgeAuth: vals["--forge-auth"],
 			Tracker: vals["--tracker"], TrackerAuth: vals["--tracker-auth"],
@@ -101,6 +111,29 @@ func runRepoSub(args []string) (map[string]any, string, error) {
 		"ok": true, "config": cfgPath,
 		"repo": repoView{Repo: found.Repo, Paused: found.Paused, PausedReason: found.PausedReason, Model: found.Model},
 	}, fmt.Sprintf("%sd %s\n", sub, found.Repo), nil
+}
+
+func verifyRepoGitOps(slug string) error {
+	owner, name, err := gitops.ValidateRepoSlug(slug)
+	if err != nil {
+		return err
+	}
+	cloneRoot, err := gitops.EnsureCloneRoot("")
+	if err != nil {
+		return err
+	}
+	repoDir := filepath.Join(cloneRoot, owner, name)
+	_, err = os.Lstat(repoDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := gitops.ScrubCredentials(repoDir); err != nil {
+		return err
+	}
+	return gitops.WorktreePrune(context.Background(), repoDir)
 }
 
 func parseRepoCmd(args, valueFlags, boolFlags []string, wantPos int) (map[string]string, map[string]bool, []string, string, bool, error) {
