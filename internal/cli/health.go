@@ -11,7 +11,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
-	"github.com/hanzhad/pr-auto-review/internal/harness/claudecode"
+	"github.com/hanzhad/pr-auto-review/internal/harness/factory"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
@@ -65,7 +65,7 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 		if p.Kind == "github-pat" || p.Kind == "github-app" {
 			forgeNames = append(forgeNames, name)
 		}
-		if p.Kind == "claude-code" {
+		if isHarnessKind(p.Kind) {
 			harnessNames = append(harnessNames, name)
 		}
 	}
@@ -180,7 +180,7 @@ func probeHarnessHealth(cfg model.Config, harnessNames []string, store secret.St
 
 func evaluateHarnessHealth(runtimeDir, name string, prof model.AuthProfile, modelName string, store secret.Store, sc *secret.Scrubber) harnessHealth {
 	hh := harnessHealth{Profile: name, Kind: prof.Kind, Model: modelName}
-	h, err := claudecode.New(prof, store, "")
+	h, err := factory.New(prof, store, "")
 	if err != nil {
 		hh.Error = sc.Scrub(err.Error())
 		return hh
@@ -229,7 +229,20 @@ func modelsForHarnessProfile(cfg model.Config, profile string, prof model.AuthPr
 		}
 	}
 	if len(models) == 0 {
-		add(cfg.Defaults.Model)
+		if prof.Kind == cfg.Defaults.Harness || cfg.Defaults.Harness == "" {
+			add(cfg.Defaults.Model)
+		} else {
+			add("")
+		}
 	}
 	return models
+}
+
+func isHarnessKind(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "claude-code", "claude", "agy", "antigravity":
+		return true
+	default:
+		return false
+	}
 }
