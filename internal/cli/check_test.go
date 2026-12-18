@@ -313,6 +313,13 @@ func TestHealthProbesConfiguredForgeProfiles(t *testing.T) {
 	defer srv.Close()
 
 	cfgPath := writeCheckTestConfig(t, srv.URL, envName)
+	assertNoHealthLeak := func(rawOut string) {
+		t.Helper()
+		if strings.Contains(rawOut, tok) {
+			t.Fatal("output leaked raw secret")
+		}
+		assertOutputNoSecretLeak(t, strings.ReplaceAll(rawOut, filepath.Dir(cfgPath), "<tmpdir>"), tok)
+	}
 
 	type forgeHealth struct {
 		Profile string `json:"profile"`
@@ -342,7 +349,7 @@ func TestHealthProbesConfiguredForgeProfiles(t *testing.T) {
 	if hp.Forges[0].Profile != "pat" || hp.Forges[0].Kind != "github-pat" || !hp.Forges[0].OK || hp.Forges[0].Login != "alice" || hp.Forges[0].Error != "" {
 		t.Fatalf("unexpected healthy forge probe: %+v", hp.Forges[0])
 	}
-	assertOutputNoSecretLeak(t, stdout.String()+stderr.String(), tok)
+	assertNoHealthLeak(stdout.String() + stderr.String())
 
 	// Text output also includes forge profile probe outcome.
 	stdout.Reset()
@@ -351,7 +358,7 @@ func TestHealthProbesConfiguredForgeProfiles(t *testing.T) {
 	if code != 0 || !strings.Contains(stdout.String(), "pat") || !strings.Contains(stdout.String(), "alice") {
 		t.Fatalf("health text missing forge probe info: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 	}
-	assertOutputNoSecretLeak(t, stdout.String()+stderr.String(), tok)
+	assertNoHealthLeak(stdout.String() + stderr.String())
 
 	// Failing upstream reports ok=false with scrubbed error inside forges.
 	userStatus = http.StatusUnauthorized
@@ -368,5 +375,5 @@ func TestHealthProbesConfiguredForgeProfiles(t *testing.T) {
 	if len(hpFail.Forges) != 1 || hpFail.Forges[0].OK || strings.TrimSpace(hpFail.Forges[0].Error) == "" {
 		t.Fatalf("expected failing forge probe with error, got %+v", hpFail.Forges)
 	}
-	assertOutputNoSecretLeak(t, stdout.String()+stderr.String(), tok)
+	assertNoHealthLeak(stdout.String() + stderr.String())
 }
