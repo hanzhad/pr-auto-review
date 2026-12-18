@@ -2,14 +2,20 @@ package harness_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
+	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -249,5 +255,113 @@ func TestFaultInvalidInputs(t *testing.T) {
 	}
 	if err := harness.LatchFault("", "claude-code", "sonnet", "gen:1", "err", nil); err == nil {
 		t.Fatal("LatchFault with empty runtimeDir expected error")
+	}
+}
+
+func assertCredKeySafe(t *testing.T, credKey string, secrets ...string) {
+	t.Helper()
+	for _, sec := range secrets {
+		if sec == "" {
+			continue
+		}
+		if strings.Contains(credKey, sec) {
+			t.Fatal("CredKey leaked raw secret")
+		}
+		sum := sha256.Sum256([]byte(sec))
+		digest := hex.EncodeToString(sum[:])
+		if strings.Contains(credKey, digest[:16]) {
+			t.Fatal("CredKey leaked raw secret digest")
+		}
+	}
+}
+
+func TestCredKeyCrossProcessAndRotation(t *testing.T) {
+	ctx := context.Background()
+	sec1 := "cross-process-oauth-secret-one-len35"
+	sec2 := "cross-process-oauth-secret-two-len35"
+
+	t.Run("vps-file-cross-process-and-rotation", func(t *testing.T) {
+		tokPath := filepath.Join(t.TempDir(), "oauth.tok")
+		if err := os.WriteFile(tokPath, []byte(sec1+"\n"), 0o600); err != nil {
+			t.Fatalf("write tokPath: %v", err)
+		}
+		vpsCfg := model.VPSConfig{Files: map[string]string{"claude-oauth": tokPath}}
+
+		s1 := secret.NewVPSStore(vpsCfg, io.Discard)
+		k1 := harness.CredKey("claude-oauth", s1)
+		if k1 == "" {
+			t.Fatal("expected non-empty CredKey for present vps_file secret")
+		}
+		assertCredKeySafe(t, k1, sec1)
+
+		s2 := secret.NewVPSStore(vpsCfg, io.Discard)
+		k2 := harness.CredKey("claude-oauth", s2)
+		if k2 != k1 {
+			t.Fatalf("fresh VPSStore CredKey = %q, want %q", k2, k1)
+		}
+
+		if err := os.WriteFile(tokPath, []byte(sec2+"\n"), 0o600); err != nil {
+			t.Fatalf("rotate tokPath: %v", err)
+		}
+		future := time.Now().Add(2 * time.Second)
+		if err := os.Chtimes(tokPath, future, future); err != nil {
+			t.Fatalf("chtimes tokPath: %v", err)
+		}
+		s3 := secret.NewVPSStore(vpsCfg, io.Discard)
+		k3 := harness.CredKey("claude-oauth", s3)
+		if k3 == "" || k3 == k1 {
+			t.Fatalf("expected rotated vps_file CredKey to differ from %q, got %q", k1, k3)
+		}
+		assertCredKeySafe(t, k3, sec2)
+	})
+
+	if runtime.GOOS == "linux" && secret.IsTmpfs("/dev/shm") {
+		t.Run("tmpfs-cross-process-and-rotation", func(t *testing.T) {
+			shmDir, err := os.MkdirTemp("/dev/shm", "auto-review-credkey-*")
+			if err != nil {
+				t.Fatalf("MkdirTemp /dev/shm: %v", err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(shmDir) })
+			rtDir := filepath.Join(shmDir, "rt")
+
+			s1, err := secret.NewTmpfsStore(rtDir)
+			if err != nil {
+				t.Fatalf("NewTmpfsStore(1): %v", err)
+			}
+			if err := s1.Set(ctx, "claude-oauth", []byte(sec1)); err != nil {
+				t.Fatalf("s1.Set(1): %v", err)
+			}
+			if s1.Generation("claude-oauth") < 1 {
+				t.Fatalf("expected Generation >= 1, got %d", s1.Generation("claude-oauth"))
+			}
+			k1 := harness.CredKey("claude-oauth", s1)
+			if k1 == "" {
+				t.Fatal("expected non-empty CredKey for tmpfs secret")
+			}
+			assertCredKeySafe(t, k1, sec1)
+
+			// Fresh TmpfsStore simulates a new CLI process (Generation == 0 in memory).
+			s2, err := secret.NewTmpfsStore(rtDir)
+			if err != nil {
+				t.Fatalf("NewTmpfsStore(2): %v", err)
+			}
+			k2 := harness.CredKey("claude-oauth", s2)
+			if k2 != k1 {
+				t.Fatalf("fresh TmpfsStore CredKey = %q, want %q", k2, k1)
+			}
+
+			if err := s1.Set(ctx, "claude-oauth", []byte(sec2)); err != nil {
+				t.Fatalf("s1.Set(2): %v", err)
+			}
+			s3, err := secret.NewTmpfsStore(rtDir)
+			if err != nil {
+				t.Fatalf("NewTmpfsStore(3): %v", err)
+			}
+			k3 := harness.CredKey("claude-oauth", s3)
+			if k3 == "" || k3 == k1 {
+				t.Fatalf("expected rotated tmpfs CredKey to differ from %q, got %q", k1, k3)
+			}
+			assertCredKeySafe(t, k3, sec2)
+		})
 	}
 }

@@ -2,15 +2,20 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
+	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -273,6 +278,163 @@ defaults:
 		}
 		if len(resp.Harnesses) != 1 || resp.Harnesses[0].OK || strings.TrimSpace(resp.Harnesses[0].Error) == "" {
 			t.Fatalf("expected symlink fault check error in harnesses, got %+v", resp.Harnesses)
+		}
+	})
+
+	t.Run("latched-fault-with-token-secret", func(t *testing.T) {
+		installFakeClaudeInPATH(t, 0, "")
+		rotatedSecret := "health-claude-oauth-rotated-len39xxxx12"
+
+		t.Run("vps-file", func(t *testing.T) {
+			dir := t.TempDir()
+			rtDir := filepath.Join(dir, "rt")
+			tokPath := filepath.Join(dir, "oauth.tok")
+			if err := os.WriteFile(tokPath, []byte(oauthSecret+"\n"), 0o600); err != nil {
+				t.Fatalf("write oauth.tok: %v", err)
+			}
+			cfgPath := filepath.Join(dir, "config.yaml")
+			cfg := fmt.Sprintf(`version: 2
+secrets:
+  mode: ram
+  runtime_dir: %q
+  vps:
+    files:
+      claude-oauth: %q
+auth:
+  claude-main:
+    kind: claude-code
+    token_secret: claude-oauth
+defaults:
+  harness: claude-code
+  harness_auth: claude-main
+  model: sonnet
+`, rtDir, tokPath)
+			if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			vpsStore := secret.NewVPSStore(model.VPSConfig{Files: map[string]string{"claude-oauth": tokPath}}, io.Discard)
+			credKey := harness.CredKey("claude-oauth", vpsStore)
+			if err := harness.LatchFault(rtDir, "claude-code", "sonnet", credKey, "401 unauthorized: "+oauthSecret+" "+skTok, vpsStore.Scrubber()); err != nil {
+				t.Fatalf("LatchFault: %v", err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := cli.RunHealth([]string{"--vps-secrets", "--config", cfgPath, "--json"}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("health --json failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+			}
+			var resp runHealthHarnessesResp
+			if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+				t.Fatalf("decode health JSON: %v", err)
+			}
+			if len(resp.Harnesses) != 1 || resp.Harnesses[0].OK || !resp.Harnesses[0].Faulted {
+				t.Fatalf("expected faulted=true ok=false with vps_file token_secret, got %+v", resp.Harnesses)
+			}
+			assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, skTok)
+
+			// Rotating vps_file content/mtime changes CredKey so the stale fault clears automatically.
+			if err := os.WriteFile(tokPath, []byte(rotatedSecret+"\n"), 0o600); err != nil {
+				t.Fatalf("rotate oauth.tok: %v", err)
+			}
+			future := time.Now().Add(2 * time.Second)
+			if err := os.Chtimes(tokPath, future, future); err != nil {
+				t.Fatalf("chtimes oauth.tok: %v", err)
+			}
+			stdout.Reset()
+			stderr.Reset()
+			code = cli.RunHealth([]string{"--vps-secrets", "--config", cfgPath, "--json"}, &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("health --json after rotation failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+			}
+			var respAfter runHealthHarnessesResp
+			if err := json.Unmarshal(stdout.Bytes(), &respAfter); err != nil {
+				t.Fatalf("decode health JSON after rotation: %v", err)
+			}
+			if len(respAfter.Harnesses) != 1 || !respAfter.Harnesses[0].OK || respAfter.Harnesses[0].Faulted || respAfter.Harnesses[0].Error != "" {
+				t.Fatalf("expected stale fault cleared after vps_file rotation, got %+v", respAfter.Harnesses)
+			}
+			assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, rotatedSecret, skTok)
+		})
+
+		if runtime.GOOS == "linux" && secret.IsTmpfs("/dev/shm") {
+			t.Run("tmpfs", func(t *testing.T) {
+				shmDir, err := os.MkdirTemp("/dev/shm", "auto-review-health-fault-*")
+				if err != nil {
+					t.Fatalf("MkdirTemp /dev/shm: %v", err)
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(shmDir) })
+
+				dir := t.TempDir()
+				rtDir := filepath.Join(shmDir, "rt")
+				cfgPath := filepath.Join(dir, "config.yaml")
+				cfg := fmt.Sprintf(`version: 2
+secrets:
+  mode: ram
+  runtime_dir: %q
+auth:
+  claude-main:
+    kind: claude-code
+    token_secret: claude-oauth
+defaults:
+  harness: claude-code
+  harness_auth: claude-main
+  model: sonnet
+`, rtDir)
+				if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+
+				ctx := context.Background()
+				tmpStore, err := secret.NewTmpfsStore(rtDir)
+				if err != nil {
+					t.Fatalf("NewTmpfsStore: %v", err)
+				}
+				if err := tmpStore.Set(ctx, "claude-oauth", []byte(oauthSecret)); err != nil {
+					t.Fatalf("tmpStore.Set(1): %v", err)
+				}
+				if tmpStore.Generation("claude-oauth") < 1 {
+					t.Fatalf("expected Generation >= 1, got %d", tmpStore.Generation("claude-oauth"))
+				}
+
+				credKey := harness.CredKey("claude-oauth", tmpStore)
+				if err := harness.LatchFault(rtDir, "claude-code", "sonnet", credKey, "401 unauthorized: "+oauthSecret+" "+skTok, tmpStore.Scrubber()); err != nil {
+					t.Fatalf("LatchFault: %v", err)
+				}
+
+				var stdout, stderr bytes.Buffer
+				code := cli.RunHealth([]string{"--config", cfgPath, "--json"}, &stdout, &stderr)
+				if code != 0 {
+					t.Fatalf("health --json failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+				}
+				var resp runHealthHarnessesResp
+				if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+					t.Fatalf("decode health JSON: %v", err)
+				}
+				if len(resp.Harnesses) != 1 || resp.Harnesses[0].OK || !resp.Harnesses[0].Faulted {
+					t.Fatalf("expected faulted=true ok=false across fresh TmpfsStore, got %+v", resp.Harnesses)
+				}
+				assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, skTok)
+
+				// Rotating the tmpfs secret updates CredKey so RunHealth reports healthy again.
+				if err := tmpStore.Set(ctx, "claude-oauth", []byte(rotatedSecret)); err != nil {
+					t.Fatalf("tmpStore.Set(2): %v", err)
+				}
+				stdout.Reset()
+				stderr.Reset()
+				code = cli.RunHealth([]string{"--config", cfgPath, "--json"}, &stdout, &stderr)
+				if code != 0 {
+					t.Fatalf("health --json after rotation failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+				}
+				var respAfter runHealthHarnessesResp
+				if err := json.Unmarshal(stdout.Bytes(), &respAfter); err != nil {
+					t.Fatalf("decode health JSON after rotation: %v", err)
+				}
+				if len(respAfter.Harnesses) != 1 || !respAfter.Harnesses[0].OK || respAfter.Harnesses[0].Faulted || respAfter.Harnesses[0].Error != "" {
+					t.Fatalf("expected stale fault cleared after tmpfs rotation, got %+v", respAfter.Harnesses)
+				}
+				assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, rotatedSecret, skTok)
+			})
 		}
 	})
 }
