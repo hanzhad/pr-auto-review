@@ -1,0 +1,306 @@
+package review_test
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hanzhad/pr-auto-review/internal/diff"
+	"github.com/hanzhad/pr-auto-review/internal/forge/github"
+	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/prompt"
+	"github.com/hanzhad/pr-auto-review/internal/review"
+	"github.com/hanzhad/pr-auto-review/internal/secret"
+	"github.com/hanzhad/pr-auto-review/internal/tracker/githubissues"
+)
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initReviewBareFixture(t *testing.T) (bareDir, headSHA string) {
+	t.Helper()
+	seed := filepath.Join(t.TempDir(), "seed")
+	runGit(t, "", "init", "-b", "v2", seed)
+	runGit(t, seed, "config", "user.name", "Test Bot")
+	runGit(t, seed, "config", "user.email", "bot@example.com")
+
+	baseFiles := map[string]string{
+		".gitattributes": "gen/*.ts linguist-generated\n",
+		"src/app.go":     "package app\n\nfunc Hello() string { return \"v1\" }\n",
+		"pkg/a_test.go":  "package pkg\n",
+		"go.sum":         "example.com/dep v1.0.0 h1:aaa\n",
+		"gen/out.ts":     "// base\n",
+	}
+	for rel, body := range baseFiles {
+		full := filepath.Join(seed, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+	runGit(t, seed, "add", ".")
+	runGit(t, seed, "commit", "-m", "base commit")
+
+	bareDir = filepath.Join(t.TempDir(), "origin.git")
+	runGit(t, "", "clone", "--bare", seed, bareDir)
+
+	prDir := filepath.Join(t.TempDir(), "pr-branch")
+	runGit(t, "", "clone", bareDir, prDir)
+	runGit(t, prDir, "config", "user.name", "PR Author")
+	runGit(t, prDir, "config", "user.email", "author@example.org")
+	runGit(t, prDir, "checkout", "-b", "feat/m7a-prep")
+
+	updates := map[string]string{
+		"src/app.go":    "package app\n\nfunc Hello() string { return \"v2\" }\n",
+		"pkg/a_test.go": "package pkg\n\nimport \"testing\"\n\nfunc TestOK(t *testing.T) {}\n",
+		"go.sum":        "example.com/dep v1.1.0 h1:bbb\n",
+		"gen/out.ts":    "// regenerated\n",
+	}
+	for rel, body := range updates {
+		if err := os.WriteFile(filepath.Join(prDir, rel), []byte(body), 0o644); err != nil {
+			t.Fatalf("write pr %s: %v", rel, err)
+		}
+	}
+	runGit(t, prDir, "add", ".")
+	runGit(t, prDir, "commit", "-m", "implement review prep")
+	headSHA = runGit(t, prDir, "rev-parse", "HEAD")
+	runGit(t, prDir, "push", "origin", "HEAD:refs/pull/7/head")
+	return bareDir, headSHA
+}
+
+func newReviewMockServer(t *testing.T, tok, headSHA string, withHistory *atomic.Bool, failIssueComments *atomic.Bool) *httptest.Server {
+	t.Helper()
+	autoBody, err := prompt.FormatReviewWithMark("**No findings.** — prior commit ok.", "0000000000000000000000000000000000000000", model.Verdict{Kind: model.VerdictClean}, 1700000000)
+	if err != nil {
+		t.Fatalf("FormatReviewWithMark: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"reviewer-bot","type":"User"}`))
+		case "/repos/acme/api/pulls/7":
+			_, _ = w.Write([]byte(fmt.Sprintf(`{
+				"number":7,"title":"Review prep PR","body":"Closes #12","draft":false,
+				"updated_at":"2026-03-01T12:00:00Z",
+				"user":{"login":"pr-author","type":"User"},
+				"head":{"sha":%q,"ref":"feat/m7a-prep"},"base":{"ref":"v2"},
+				"labels":[],"assignees":[]
+			}`, headSHA)))
+		case "/repos/acme/api/pulls/7/reviews":
+			if !withHistory.Load() {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(fmt.Sprintf(`[{"id":1,"user":{"login":"reviewer-bot"},"commit_id":"0000000","state":"APPROVED","body":%q,"submitted_at":"2026-03-01T10:00:00Z"}]`, autoBody)))
+		case "/repos/acme/api/pulls/7/comments":
+			if !withHistory.Load() {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":2,"user":{"login":"alice"},"path":"src/app.go","body":"inline note","created_at":"2026-03-01T10:30:00Z"}]`))
+		case "/repos/acme/api/issues/7/comments":
+			if failIssueComments.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = fmt.Fprintf(w, `{"message":"comments failure %s"}`, tok)
+				return
+			}
+			if !withHistory.Load() {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[{"id":3,"user":{"login":"pr-author"},"body":"addressed","created_at":"2026-03-01T11:00:00Z"}]`))
+		case "/repos/acme/api/actions/runs":
+			_, _ = w.Write([]byte(`{"workflow_runs":[{"name":"CI","status":"completed","conclusion":"success"}]}`))
+		case "/repos/acme/api/commits/" + headSHA + "/check-runs":
+			_, _ = w.Write([]byte(`{"check_runs":[]}`))
+		case "/repos/acme/api/commits/" + headSHA + "/status":
+			_, _ = w.Write([]byte(`{"state":"success","statuses":[]}`))
+		case "/graphql":
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), "closingIssuesReferences") {
+				_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"login":"reviewer-bot"}}}`))
+		case "/repos/acme/api/issues/12":
+			_, _ = w.Write([]byte(`{"number":12,"title":"Review prep issue","body":"Deliver M7a review preparation.","state":"open","html_url":"https://github.com/acme/api/issues/12"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestPrepareEndToEndAndCleanup(t *testing.T) {
+	bareDir, headSHA := initReviewBareFixture(t)
+	tok := "gh" + "p_" + strings.Repeat("PrepTest88", 4)
+	var withHistory, failComments atomic.Bool
+	withHistory.Store(true)
+	srv := newReviewMockServer(t, tok, headSHA, &withHistory, &failComments)
+
+	st := secret.NewMemoryStore()
+	if err := st.Set(context.Background(), "gh-pat", []byte(tok)); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	prof := model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}
+	fg, err := github.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+	tr, err := githubissues.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("githubissues.New: %v", err)
+	}
+
+	cloneRoot := filepath.Join(t.TempDir(), "clones")
+	cfg := model.Config{
+		Version: 2,
+		Defaults: model.DefaultsConfig{
+			Model:         "sonnet",
+			SmallModel:    "haiku",
+			SmallUnder:    500,
+			PlanOver:      1500,
+			PlanOverFiles: 40,
+			ReadBudget:    150000,
+			Timeout:       "600s",
+		},
+	}
+
+	prep, err := review.Prepare(context.Background(), review.PrepareRequest{
+		Repo:      "acme/api",
+		PR:        7,
+		CloneRoot: cloneRoot,
+		RemoteURL: bareDir,
+		Config:    cfg,
+		Forge:     fg,
+		Tracker:   tr,
+	})
+	if err != nil {
+		t.Fatalf("review.Prepare: %v", err)
+	}
+	if prep.Cleanup == nil {
+		t.Fatal("PreparedReview.Cleanup is nil")
+	}
+
+	if prep.PR.HeadSHA != headSHA || prep.Model != "haiku" || prep.Timeout != 600*time.Second {
+		t.Fatalf("unexpected PreparedReview summary: sha=%s model=%s timeout=%v", prep.PR.HeadSHA, prep.Model, prep.Timeout)
+	}
+	if prep.ReadingPlan || prep.OverBudget || prep.Briefing.Fetched != 1 {
+		t.Fatalf("unexpected plan/budget/briefing: plan=%v over=%v fetched=%d", prep.ReadingPlan, prep.OverBudget, prep.Briefing.Fetched)
+	}
+	if got := runGit(t, prep.WorktreeDir, "rev-parse", "HEAD"); got != headSHA {
+		t.Fatalf("worktree HEAD = %q, want %q", got, headSHA)
+	}
+	if !strings.Contains(prep.DiffPatch, "src/app.go") || strings.Contains(prep.DiffPatch, "go.sum") || strings.Contains(prep.DiffPatch, "gen/out.ts") {
+		t.Fatalf("DiffPatch generated stripping failed:\n%s", prep.DiffPatch)
+	}
+	if len(prep.DroppedGenerated) != 2 {
+		t.Fatalf("DroppedGenerated = %+v, want 2 entries", prep.DroppedGenerated)
+	}
+	kinds := map[string]diff.FileKind{}
+	for _, f := range prep.Files {
+		kinds[f.Path] = f.Kind
+	}
+	if kinds["src/app.go"] != diff.KindSource || kinds["pkg/a_test.go"] != diff.KindTests ||
+		kinds["go.sum"] != diff.KindGenerated || kinds["gen/out.ts"] != diff.KindGenerated {
+		t.Fatalf("unexpected classified file kinds: %+v", kinds)
+	}
+	for _, want := range []string{"#12", "Review prep issue", "## files in the patch", "## left out of the patch", "src/app.go"} {
+		if !strings.Contains(prep.Metadata, want) {
+			t.Fatalf("Metadata missing %q:\n%s", want, prep.Metadata)
+		}
+	}
+	for _, want := range []string{"[AUTO-REVIEW]", "[HUMAN]", "inline note", "addressed"} {
+		if !strings.Contains(prep.History, want) {
+			t.Fatalf("History missing %q:\n%s", want, prep.History)
+		}
+	}
+	if !strings.Contains(prep.Guidance, prompt.Sentinel) || !strings.Contains(prep.Guidance, ".auto-review-history.md") {
+		t.Fatalf("Guidance missing sentinel or history section:\n%s", prep.Guidance)
+	}
+	if !strings.Contains(prep.Task, "#7") || !strings.Contains(prep.Task, ".auto-review-diff.patch") {
+		t.Fatalf("Task missing PR or diff path:\n%s", prep.Task)
+	}
+
+	if err := prep.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if _, err := os.Stat(prep.WorktreeDir); !os.IsNotExist(err) {
+		t.Fatalf("WorktreeDir still exists after Cleanup: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(prep.RepoDir, ".git", "worktrees")); err == nil && len(entries) != 0 {
+		t.Fatalf("stale worktree metadata remains after Cleanup: %v", entries)
+	}
+	if err := prep.Cleanup(); err != nil {
+		t.Fatalf("second Cleanup call failed: %v", err)
+	}
+
+	// Plan/budget escalation, primary model selection, and empty history behavior.
+	withHistory.Store(false)
+	smallUnder := 1
+	cfg.Defaults.PlanOver = 5
+	cfg.Defaults.ReadBudget = 10
+	cfg.Repos = []model.RepoConfig{{Repo: "acme/api", Model: "opus", SmallModel: "haiku", SmallUnder: &smallUnder}}
+
+	prepLarge, err := review.Prepare(context.Background(), review.PrepareRequest{
+		Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir,
+		Config: cfg, Forge: fg, Tracker: tr,
+	})
+	if err != nil {
+		t.Fatalf("review.Prepare(large): %v", err)
+	}
+	defer func() { _ = prepLarge.Cleanup() }()
+	if prepLarge.Model != "opus" || !prepLarge.ReadingPlan || !prepLarge.OverBudget || prepLarge.Timeout < 1200*time.Second {
+		t.Fatalf("unexpected large/override prep: model=%s plan=%v over=%v timeout=%v",
+			prepLarge.Model, prepLarge.ReadingPlan, prepLarge.OverBudget, prepLarge.Timeout)
+	}
+	if prepLarge.History != "" || strings.Contains(prepLarge.Guidance, ".auto-review-history.md") {
+		t.Fatalf("expected empty history to omit history section, got history=%q", prepLarge.History)
+	}
+	if !strings.Contains(prepLarge.Guidance, "READING-PLAN-BEGIN") || !strings.Contains(prepLarge.Guidance, "over the read budget") {
+		t.Fatalf("Guidance missing plan/budget sections:\n%s", prepLarge.Guidance)
+	}
+
+	// History source failure must fail Prepare (never partial history), scrub secret, and remove worktree.
+	failComments.Store(true)
+	_, err = review.Prepare(context.Background(), review.PrepareRequest{
+		Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir,
+		Config: cfg, Forge: fg, Tracker: tr,
+	})
+	if err == nil {
+		t.Fatal("expected Prepare error when issue comments endpoint fails")
+	}
+	if strings.Contains(err.Error(), tok) {
+		t.Fatalf("Prepare error leaked token: %v", err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(prep.RepoDir, ".git", "worktrees")); err == nil && len(entries) != 0 {
+		t.Fatalf("Prepare leaked worktree on failure: %v", entries)
+	}
+}
