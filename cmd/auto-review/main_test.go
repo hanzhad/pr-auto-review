@@ -370,3 +370,104 @@ auth:
 		}
 	}
 }
+
+func TestAskPassEarlyDispatch(t *testing.T) {
+	badConfig := filepath.Join(t.TempDir(), "missing", "config.yaml")
+	badRuntime := filepath.Join(t.TempDir(), "missing", "runtime")
+
+	runAskPass := func(fdEnv string, token string, args ...string) (int, string, string) {
+		t.Helper()
+		cmd := exec.Command(testBinary, args...)
+		cmd.Env = append(os.Environ(),
+			"AUTO_REVIEW_ASKPASS_FD="+fdEnv,
+			"AUTO_REVIEW_CONFIG="+badConfig,
+			"AUTO_REVIEW_RUNTIME_DIR="+badRuntime,
+		)
+		if token != "" {
+			r, w, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("os.Pipe: %v", err)
+			}
+			if _, err := w.WriteString(token); err != nil {
+				t.Fatalf("write askpass pipe: %v", err)
+			}
+			_ = w.Close()
+			defer func() { _ = r.Close() }()
+			cmd.ExtraFiles = []*os.File{r}
+		}
+		var stdoutBuf, stderrBuf strings.Builder
+		cmd.Stdout = &stdoutBuf
+		cmd.Stderr = &stderrBuf
+		err := cmd.Run()
+		if err == nil {
+			return 0, stdoutBuf.String(), stderrBuf.String()
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("exec askpass failed: %v", err)
+		}
+		return exitErr.ExitCode(), stdoutBuf.String(), stderrBuf.String()
+	}
+
+	cases := []struct {
+		name     string
+		fdEnv    string
+		token    string
+		args     []string
+		wantExit int
+		wantOut  string
+	}{
+		{
+			name:     "username-prompt-skips-config-and-fd",
+			fdEnv:    "3",
+			token:    "tok-early-dispatch-secret\n",
+			args:     []string{"Username for 'https://example.com': "},
+			wantExit: 0,
+			wantOut:  "x-access-token\n",
+		},
+		{
+			name:     "password-prompt-reads-fd3",
+			fdEnv:    "3",
+			token:    "tok-early-dispatch-secret\n",
+			args:     []string{"Password for 'https://x-access-token@example.com': "},
+			wantExit: 0,
+			wantOut:  "tok-early-dispatch-secret\n",
+		},
+		{
+			name:     "invalid-fd-number",
+			fdEnv:    "not-a-fd",
+			token:    "",
+			args:     []string{"Password for 'https://example.com': "},
+			wantExit: 1,
+		},
+		{
+			name:     "reserved-fd-rejected",
+			fdEnv:    "1",
+			token:    "",
+			args:     []string{"Password for 'https://example.com': "},
+			wantExit: 1,
+		},
+		{
+			name:     "missing-prompt-arg",
+			fdEnv:    "3",
+			token:    "tok-early-dispatch-secret\n",
+			args:     nil,
+			wantExit: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, out, errOut := runAskPass(tc.fdEnv, tc.token, tc.args...)
+			if tc.wantExit == 0 && code != 0 {
+				t.Fatalf("expected exit 0, got %d (stdout=%q stderr=%q)", code, out, errOut)
+			}
+			if tc.wantExit != 0 && code == 0 {
+				t.Fatalf("expected non-zero exit, got 0 (stdout=%q)", out)
+			}
+			if tc.wantOut != "" && out != tc.wantOut {
+				t.Fatalf("stdout = %q, want %q", out, tc.wantOut)
+			}
+		})
+	}
+}
