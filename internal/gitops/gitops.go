@@ -105,6 +105,7 @@ func EnsureCloneRoot(root string) (string, error) {
 	if root == "" {
 		root = DefaultCloneRoot()
 	}
+	root = filepath.Clean(root)
 	info, err := os.Lstat(root)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -161,6 +162,7 @@ func Clone(ctx context.Context, opts CloneOptions) (string, error) {
 		return "", err
 	}
 
+	dest = filepath.Clean(dest)
 	info, statErr := os.Lstat(dest)
 	if statErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -287,6 +289,7 @@ func WorktreePrune(ctx context.Context, repoDir string) error {
 }
 
 func checkGitDir(repoDir string) error {
+	repoDir = filepath.Clean(repoDir)
 	info, err := os.Lstat(repoDir)
 	if err != nil {
 		return err
@@ -294,7 +297,7 @@ func checkGitDir(repoDir string) error {
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return fmt.Errorf("repo %q must be a directory", repoDir)
 	}
-	gitPath := filepath.Join(repoDir, ".git")
+	gitPath := filepath.Clean(filepath.Join(repoDir, ".git"))
 	gInfo, err := os.Lstat(gitPath)
 	if err != nil {
 		return err
