@@ -14,26 +14,29 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
+	"github.com/hanzhad/pr-auto-review/internal/tracker"
+	"github.com/hanzhad/pr-auto-review/internal/tracker/githubissues"
 )
 
 type checkResult struct {
-	OK        bool   `json:"ok"`
-	Repo      string `json:"repo"`
-	PR        int    `json:"pr"`
-	HeadSHA   string `json:"head_sha"`
-	Reviewed  bool   `json:"reviewed"`
-	Verdict   string `json:"verdict"`
-	Findings  int    `json:"findings"`
-	Stale     bool   `json:"stale"`
-	ReviewSHA string `json:"review_sha"`
+	OK        bool                  `json:"ok"`
+	Repo      string                `json:"repo"`
+	PR        int                   `json:"pr"`
+	HeadSHA   string                `json:"head_sha"`
+	Reviewed  bool                  `json:"reviewed"`
+	Verdict   string                `json:"verdict"`
+	Findings  int                   `json:"findings"`
+	Stale     bool                  `json:"stale"`
+	ReviewSHA string                `json:"review_sha"`
+	Briefing  *tracker.TaskBriefing `json:"briefing,omitempty"`
 }
 
 func RunCheck(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
-		_, _ = io.WriteString(stdout, "Usage: auto-review check <owner/repo> <pr> [--config <path>] [--vps-secrets] [--json]\n")
+		_, _ = io.WriteString(stdout, "Usage: auto-review check <owner/repo> <pr> [--briefing] [--config <path>] [--vps-secrets] [--json]\n")
 		return 0
 	}
-	_, bools, pos, cfgPath, explicit, err := parseRepoCmd(args, []string{"--config"}, []string{"--json", "--vps-secrets"}, 2)
+	_, bools, pos, cfgPath, explicit, err := parseRepoCmd(args, []string{"--config"}, []string{"--json", "--vps-secrets", "--briefing"}, 2)
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
 	}
@@ -47,11 +50,16 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
 	}
 	sc, forgeName, forgeAuth := store.Scrubber(), cfg.Defaults.Forge, cfg.Defaults.ForgeAuth
+	trackerName, trackerAuth := cfg.Defaults.Tracker, cfg.Defaults.TrackerAuth
 	for _, r := range cfg.Repos {
 		if strings.EqualFold(r.Repo, repo) {
 			forgeName, forgeAuth = cmp.Or(r.Forge, forgeName), cmp.Or(r.ForgeAuth, forgeAuth)
+			trackerName, trackerAuth = cmp.Or(r.Tracker, trackerName), cmp.Or(r.TrackerAuth, trackerAuth)
 			break
 		}
+	}
+	if trackerAuth == "" && trackerName == "github-issues" {
+		trackerAuth = forgeAuth
 	}
 	if forgeName != "github" || forgeAuth == "" {
 		return emitCLIResult(args, stdout, stderr, nil, "", sc, errors.New("no github forge_auth profile configured"))
@@ -67,11 +75,31 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 			if prObj, err = fg.GetPR(ctx, repo, prNum); err == nil {
 				if reviews, err = fg.ListReviews(ctx, repo, prNum); err == nil {
 					res, code := evaluateCheck(repo, prObj, id.Login, reviews)
+					if bools["--briefing"] {
+						if trackerName != "github-issues" || trackerAuth == "" {
+							return emitCLIResult(args, stdout, stderr, nil, "", sc, fmt.Errorf("unsupported or unconfigured tracker %q", trackerName))
+						}
+						var tr tracker.Tracker
+						if tr, err = githubissues.New(cfg.Auth[trackerAuth], store, nil); err == nil {
+							var b tracker.TaskBriefing
+							if b, err = tr.ResolveIssues(ctx, tracker.TrackerRequest{
+								Repo: repo, PR: prNum, Title: prObj.Title, Body: prObj.Body, HeadRef: prObj.HeadRef,
+							}); err == nil {
+								res.Briefing = &b
+							}
+						}
+						if err != nil {
+							return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
+						}
+					}
 					if HasJSONFlag(args) {
 						WriteJSON(stdout, res)
 					} else {
 						fmt.Fprintf(stdout, "repo=%s pr=%d head=%s reviewed=%v verdict=%s findings=%d stale=%v review_sha=%s\n",
 							res.Repo, res.PR, res.HeadSHA, res.Reviewed, res.Verdict, res.Findings, res.Stale, res.ReviewSHA)
+						if res.Briefing != nil && res.Briefing.Markdown != "" {
+							fmt.Fprintf(stdout, "\n%s\n", res.Briefing.Markdown)
+						}
 					}
 					return code
 				}
