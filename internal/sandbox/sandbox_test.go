@@ -399,6 +399,14 @@ func TestBuildBwrapArgs(t *testing.T) {
 		Args:        []string{"-p", "review"},
 	})
 
+	maskedDirs := []string{
+		runtimeDir,
+		filepath.Join(userHome, ".ssh"),
+		filepath.Join(userHome, ".aws"),
+		filepath.Join(userHome, ".config", "gh"),
+		filepath.Join(userHome, ".gemini"),
+		filepath.Join(userHome, ".claude"),
+	}
 	requiredSeqs := [][]string{
 		{"--ro-bind", "/", "/"},
 		{"--dev", "/dev"},
@@ -406,21 +414,21 @@ func TestBuildBwrapArgs(t *testing.T) {
 		{"--tmpfs", "/tmp"},
 		{"--bind", homeDir, homeDir},
 		{"--ro-bind", materialDir, materialDir},
-		{"--tmpfs", runtimeDir, "--chmod", "0000"},
-		{"--tmpfs", filepath.Join(userHome, ".ssh"), "--chmod", "0000"},
-		{"--tmpfs", filepath.Join(userHome, ".aws"), "--chmod", "0000"},
-		{"--tmpfs", filepath.Join(userHome, ".config", "gh"), "--chmod", "0000"},
-		{"--tmpfs", filepath.Join(userHome, ".gemini"), "--chmod", "0000"},
-		{"--tmpfs", filepath.Join(userHome, ".claude"), "--chmod", "0000"},
 		{"--unshare-pid"},
 		{"--die-with-parent"},
 		{"--new-session"},
-		{"/usr/local/bin/claude", "-p", "review"},
+		{"--", "/usr/local/bin/claude", "-p", "review"},
+	}
+	for _, dir := range maskedDirs {
+		requiredSeqs = append(requiredSeqs, []string{"--tmpfs", dir, "--chmod", "0000", dir})
 	}
 	for _, seq := range requiredSeqs {
 		if !hasSeq(args, seq...) {
 			t.Errorf("BuildBwrapArgs missing %v in %v", seq, args)
 		}
+	}
+	if len(args) < 4 || !slices.Equal(args[len(args)-4:], []string{"--", "/usr/local/bin/claude", "-p", "review"}) {
+		t.Errorf("BuildBwrapArgs tail = %v, want [-- /usr/local/bin/claude -p review]", args)
 	}
 }
 
