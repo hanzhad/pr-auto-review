@@ -4,11 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"strings"
 
-	assets "github.com/hanzhad/pr-auto-review"
 	"github.com/hanzhad/pr-auto-review/internal/cli"
 )
 
@@ -63,49 +60,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	case "probe":
-		if err := ensureOnlyJSONFlag(rest); err != nil {
-			return fail(wantJSON, stdout, stderr, err.Error())
-		}
-		promptCount, profileBytes, err := runProbe()
-		if err != nil {
-			return fail(wantJSON, stdout, stderr, err.Error())
-		}
-		if wantJSON {
-			writeJSON(stdout, map[string]any{
-				"ok":                    true,
-				"prompts":               promptCount,
-				"sandbox_profile_bytes": profileBytes,
-			})
-		} else {
-			fmt.Fprintf(stdout, "probe ok: prompts=%d sandbox_profile_bytes=%d\n", promptCount, profileBytes)
-		}
-		return 0
+		return cli.RunProbe(rest, stdout, stderr)
 	default:
 		return fail(wantJSON, stdout, stderr, fmt.Sprintf("unknown command: %s", cmd))
 	}
-}
-
-func runProbe() (int, int, error) {
-	matches, err := fs.Glob(assets.PromptFS, "prompt/*.md")
-	if err != nil {
-		return 0, 0, fmt.Errorf("glob embedded prompts: %w", err)
-	}
-	if len(matches) == 0 {
-		return 0, 0, fmt.Errorf("no embedded prompt templates found")
-	}
-	for _, name := range matches {
-		data, err := fs.ReadFile(assets.PromptFS, name)
-		if err != nil {
-			return 0, 0, fmt.Errorf("read embedded %s: %w", name, err)
-		}
-		if len(strings.TrimSpace(string(data))) == 0 {
-			return 0, 0, fmt.Errorf("embedded %s is empty", name)
-		}
-	}
-	if len(strings.TrimSpace(string(assets.SandboxProfile))) == 0 {
-		return 0, 0, fmt.Errorf("embedded sandbox profile is empty")
-	}
-	return len(matches), len(assets.SandboxProfile), nil
 }
 
 func hasJSONFlag(args []string) bool {
