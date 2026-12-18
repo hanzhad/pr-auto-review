@@ -12,7 +12,7 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
-	"github.com/hanzhad/pr-auto-review/internal/tracker/githubissues"
+	trackerfactory "github.com/hanzhad/pr-auto-review/internal/tracker/factory"
 )
 
 type forgeHealth struct {
@@ -88,13 +88,17 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 	var trackerTargets []trackerTarget
 	seenTracker := map[string]bool{}
 	addTracker := func(kind, profName string) {
-		if kind == "github-issues" && profName != "" && !seenTracker[profName+":"+kind] {
+		if (kind == "github-issues" || kind == "linear") && profName != "" && !seenTracker[profName+":"+kind] {
 			seenTracker[profName+":"+kind] = true
 			trackerTargets = append(trackerTargets, trackerTarget{profile: profName, kind: kind})
 		}
 	}
 	if len(cfg.Repos) == 0 {
-		addTracker(cfg.Defaults.Tracker, cmp.Or(cfg.Defaults.TrackerAuth, cfg.Defaults.ForgeAuth))
+		tAuth := cfg.Defaults.TrackerAuth
+		if tAuth == "" && cfg.Defaults.Tracker == "github-issues" {
+			tAuth = cfg.Defaults.ForgeAuth
+		}
+		addTracker(cfg.Defaults.Tracker, tAuth)
 	} else {
 		if cfg.Defaults.TrackerAuth != "" {
 			addTracker(cfg.Defaults.Tracker, cfg.Defaults.TrackerAuth)
@@ -116,7 +120,7 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 		th := trackerHealth{Profile: tgt.profile, Kind: tgt.kind}
 		var tr tracker.Tracker
 		var tErr error
-		tr, tErr = githubissues.New(cfg.Auth[tgt.profile], store, nil)
+		tr, tErr = trackerfactory.New(tgt.kind, cfg.Auth[tgt.profile], store, nil)
 		if tErr == nil {
 			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			tErr = tr.Health(tCtx)
