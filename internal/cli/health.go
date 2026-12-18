@@ -14,6 +14,8 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/harness/claudecode"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
+	"github.com/hanzhad/pr-auto-review/internal/tracker"
+	"github.com/hanzhad/pr-auto-review/internal/tracker/githubissues"
 )
 
 type forgeHealth struct {
@@ -21,6 +23,13 @@ type forgeHealth struct {
 	Kind    string `json:"kind"`
 	OK      bool   `json:"ok"`
 	Login   string `json:"login"`
+	Error   string `json:"error"`
+}
+
+type trackerHealth struct {
+	Profile string `json:"profile"`
+	Kind    string `json:"kind"`
+	OK      bool   `json:"ok"`
 	Error   string `json:"error"`
 }
 
@@ -53,7 +62,7 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 				names = append(names, s)
 			}
 		}
-		if p.Kind == "github-pat" {
+		if p.Kind == "github-pat" || p.Kind == "github-app" {
 			forgeNames = append(forgeNames, name)
 		}
 		if p.Kind == "claude-code" {
@@ -90,6 +99,7 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 		forges = append(forges, fh)
 		fmt.Fprintf(&b, "forge=%s\tkind=%s\tok=%v\tlogin=%s\terror=%s\n", fh.Profile, fh.Kind, fh.OK, fh.Login, fh.Error)
 	}
+	trackers := probeTrackerHealth(cfg, store, sc, &b)
 	harnesses := probeHarnessHealth(cfg, harnessNames, store, sc, &b)
 	return emitCLIResult(args, stdout, stderr, map[string]any{
 		"ok":          true,
@@ -97,8 +107,57 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 		"runtime_dir": cfg.Secrets.RuntimeDir,
 		"secrets":     statuses,
 		"forges":      forges,
+		"trackers":    trackers,
 		"harnesses":   harnesses,
 	}, b.String(), sc, err)
+}
+
+func probeTrackerHealth(cfg model.Config, store secret.Store, sc *secret.Scrubber, b *strings.Builder) []trackerHealth {
+	type trackerTarget struct{ profile, kind string }
+	var trackerTargets []trackerTarget
+	seenTracker := map[string]bool{}
+	addTracker := func(kind, profName string) {
+		if kind == "github-issues" && profName != "" && !seenTracker[profName+":"+kind] {
+			seenTracker[profName+":"+kind] = true
+			trackerTargets = append(trackerTargets, trackerTarget{profile: profName, kind: kind})
+		}
+	}
+	if len(cfg.Repos) == 0 {
+		addTracker(cfg.Defaults.Tracker, cmp.Or(cfg.Defaults.TrackerAuth, cfg.Defaults.ForgeAuth))
+	} else {
+		if cfg.Defaults.TrackerAuth != "" {
+			addTracker(cfg.Defaults.Tracker, cfg.Defaults.TrackerAuth)
+		}
+		for _, r := range cfg.Repos {
+			tKind := cmp.Or(r.Tracker, cfg.Defaults.Tracker)
+			tAuth := cmp.Or(r.TrackerAuth, cfg.Defaults.TrackerAuth)
+			if tAuth == "" && tKind == "github-issues" {
+				tAuth = cmp.Or(r.ForgeAuth, cfg.Defaults.ForgeAuth)
+			}
+			addTracker(tKind, tAuth)
+		}
+	}
+	slices.SortFunc(trackerTargets, func(a, b trackerTarget) int {
+		return cmp.Compare(a.profile, b.profile)
+	})
+	trackers := make([]trackerHealth, 0, len(trackerTargets))
+	for _, tgt := range trackerTargets {
+		th := trackerHealth{Profile: tgt.profile, Kind: tgt.kind}
+		var tr tracker.Tracker
+		var tErr error
+		tr, tErr = githubissues.New(cfg.Auth[tgt.profile], store, nil)
+		if tErr == nil {
+			tCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			tErr = tr.Health(tCtx)
+			cancel()
+		}
+		if th.OK = tErr == nil; !th.OK {
+			th.Error = sc.Scrub(tErr.Error())
+		}
+		trackers = append(trackers, th)
+		fmt.Fprintf(b, "tracker=%s\tkind=%s\tok=%v\terror=%s\n", th.Profile, th.Kind, th.OK, th.Error)
+	}
+	return trackers
 }
 
 func probeHarnessHealth(cfg model.Config, harnessNames []string, store secret.Store, sc *secret.Scrubber, b *strings.Builder) []harnessHealth {
