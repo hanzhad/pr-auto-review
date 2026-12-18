@@ -252,6 +252,17 @@ func (s *MemoryStore) Generation(name string) uint64 {
 	defer s.mu.RUnlock()
 	return s.gen[name]
 }
+func (s *MemoryStore) CredentialKey(name string) string {
+	if ValidateName(name) != nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.data[name]) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("mem:%d", s.gen[name])
+}
 func (s *MemoryStore) Status(ctx context.Context, names []string) ([]Status, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -371,6 +382,23 @@ func (s *TmpfsStore) Generation(name string) uint64 {
 	defer s.mu.RUnlock()
 	return s.gen[name]
 }
+func (s *TmpfsStore) CredentialKey(name string) string {
+	if ValidateName(name) != nil {
+		return ""
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !IsTmpfs(s.runtimeDir) || !isSafeDir(s.runtimeDir) || !isSafeDir(s.secretsDir) {
+		return ""
+	}
+	target := filepath.Join(s.secretsDir, name)
+	info, err := os.Lstat(target)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() <= 0 || info.Size() > maxSecretBytes {
+		return ""
+	}
+	key, _ := fileIdentityKey("tmpfs", target, info)
+	return key
+}
 func isSafeDir(dir string) bool {
 	info, err := os.Lstat(dir)
 	return err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() && info.Mode().Perm() == 0o700
@@ -447,6 +475,31 @@ func (s *VPSStore) Resolve(ctx context.Context, name string) ([]byte, bool) {
 	return nil, false
 }
 func (s *VPSStore) Generation(name string) uint64 { return s.mem.Generation(name) }
+func (s *VPSStore) CredentialKey(name string) string {
+	if ValidateName(name) != nil {
+		return ""
+	}
+	s.mem.mu.RLock()
+	hasOverlay, gen := len(s.mem.data[name]) > 0, s.mem.gen[name]
+	s.mem.mu.RUnlock()
+	if hasOverlay {
+		return fmt.Sprintf("overlay:%d", gen)
+	}
+	if envKey, ok := s.cfg.Env[name]; ok {
+		if v, set := os.LookupEnv(envKey); set && strings.TrimRight(v, "\r\n") != "" {
+			return "env:" + envKey
+		}
+		return ""
+	}
+	if filePath, ok := s.cfg.Files[name]; ok {
+		if info, err := os.Lstat(filePath); err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= maxSecretBytes {
+			if key, ok := fileIdentityKey("vps_file", filePath, info); ok {
+				return key
+			}
+		}
+	}
+	return ""
+}
 func (s *VPSStore) logWrite(err error, msg string, arg any) error {
 	if err == nil {
 		_, _ = fmt.Fprintf(s.w, msg, arg)

@@ -22,10 +22,17 @@ type Fault struct {
 	LatchedAt time.Time `json:"latched_at"`
 }
 
-// CredKey computes a credential generation key for fault matching without exposing secrets.
+type credentialKeyer interface {
+	CredentialKey(name string) string
+}
+
+// CredKey computes a persistent credential key for fault matching without exposing secrets.
 func CredKey(secretName string, store secret.Store) string {
 	if secretName == "" || store == nil {
 		return ""
+	}
+	if ck, ok := store.(credentialKeyer); ok {
+		return ck.CredentialKey(secretName)
 	}
 	return fmt.Sprintf("gen:%d", store.Generation(secretName))
 }
