@@ -101,3 +101,45 @@ func TestRunProbeErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestRunProbeJSONBoolValues(t *testing.T) {
+	t.Run("json_true", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe([]string{"--json=true"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("RunProbe --json=true exited %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+		var payload struct {
+			OK                  bool `json:"ok"`
+			Prompts             int  `json:"prompts"`
+			SandboxProfileBytes int  `json:"sandbox_profile_bytes"`
+			DiffOK              bool `json:"diff_ok"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &payload); err != nil {
+			t.Fatalf("invalid JSON from probe --json=true: %v (raw=%q)", err, stdout.String())
+		}
+		if !payload.OK || payload.Prompts < 6 || payload.SandboxProfileBytes <= 0 || !payload.DiffOK {
+			t.Fatalf("unexpected probe --json=true payload: %+v", payload)
+		}
+	})
+
+	t.Run("json_false", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := cli.RunProbe([]string{"--json=false"}, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("RunProbe --json=false exited %d (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+		out := stdout.String()
+		for _, tok := range []string{"probe ok", "prompts=", "sandbox_profile_bytes=", "diff"} {
+			if !strings.Contains(out, tok) {
+				t.Errorf("probe --json=false text output missing %q: %q", tok, out)
+			}
+		}
+	})
+}
