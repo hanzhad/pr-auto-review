@@ -62,14 +62,23 @@ func setupDryTickRepoFixture(t *testing.T, cloneRoot string) (headSHA, repoDir s
 	return headSHA, repoDir
 }
 
-func assertTickNoSecretLeak(t *testing.T, rawOut, tmpRoot string, secrets ...string) {
+func assertNoTickLeak(t *testing.T, rawOut, headSHA string, stripPaths []string, secrets ...string) {
 	t.Helper()
 	for _, sec := range secrets {
 		if sec != "" && strings.Contains(rawOut, sec) {
 			t.Fatal("output leaked raw secret")
 		}
 	}
-	assertOutputNoSecretLeak(t, strings.ReplaceAll(rawOut, tmpRoot, "<tmpdir>"), secrets...)
+	scrubbed := rawOut
+	if headSHA != "" {
+		scrubbed = strings.ReplaceAll(scrubbed, headSHA, "<head_sha>")
+	}
+	for _, p := range stripPaths {
+		if p != "" {
+			scrubbed = strings.ReplaceAll(scrubbed, p, "<tmpdir>")
+		}
+	}
+	assertOutputNoSecretLeak(t, scrubbed, secrets...)
 }
 
 func TestRunTickDryRunAndSingleRepoAutoSelect(t *testing.T) {
@@ -204,7 +213,7 @@ repos:
 			payload.HeadSHA != headSHA || payload.Model != "haiku" || payload.Lines <= 0 || payload.Files <= 0 || payload.TimeoutS != 600 {
 			t.Fatalf("unexpected dry-run payload for %v: %+v", args, payload)
 		}
-		assertTickNoSecretLeak(t, stdout.String()+stderr.String(), tmpRoot, tok)
+		assertNoTickLeak(t, stdout.String()+stderr.String(), headSHA, []string{filepath.Dir(cfgPath), cloneRoot, tmpRoot}, tok)
 	}
 
 	// Text mode without --json.
@@ -247,7 +256,7 @@ repos:
 	var errOut, errStderr bytes.Buffer
 	code := cli.RunTick([]string{"acme/api", "--pr", "7", "--dry-run", "--vps-secrets", "--config", cfgPath, "--json"}, &errOut, &errStderr)
 	assertJSONErrorEnvelope(t, code, errOut.String())
-	assertTickNoSecretLeak(t, errOut.String()+errStderr.String(), tmpRoot, tok)
+	assertNoTickLeak(t, errOut.String()+errStderr.String(), headSHA, []string{filepath.Dir(cfgPath), cloneRoot, tmpRoot}, tok)
 	if entries, err := os.ReadDir(filepath.Join(repoDir, ".git", "worktrees")); err == nil && len(entries) != 0 {
 		t.Fatalf("worktree leaked after failing tick: %v", entries)
 	}
