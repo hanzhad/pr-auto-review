@@ -17,7 +17,6 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO_ROOT / "plugin"
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install.py"
-MCP_SERVER_PATH = REPO_ROOT / "mcp" / "auto_review_mcp.py"
 README_PATH = REPO_ROOT / "README.md"
 SCAN_PATH = REPO_ROOT / "scripts" / "scan.py"
 
@@ -94,13 +93,8 @@ class PluginBundleTests(unittest.TestCase):
 
         mcp_cfg = json.loads(_read_clean_text(PLUGIN_DIR / "mcp_config.json"))
         entry = _server_entry(mcp_cfg)
-        command = entry.get("command")
-        args = entry.get("args")
-        self.assertIsInstance(command, str)
-        self.assertTrue(command)
-        self.assertNotEqual(Path(command).name, "ssh")
-        self.assertIsInstance(args, list)
-        self.assertTrue(any("mcp" in str(a) for a in args), f"unexpected args: {args!r}")
+        self.assertEqual(entry.get("command"), "auto-review")
+        self.assertEqual(entry.get("args"), ["mcp"])
 
     def test_skill_markdown_frontmatter_and_boundaries(self) -> None:
         skill_text = _read_clean_text(PLUGIN_DIR / "skills/pr-auto-review/SKILL.md")
@@ -155,12 +149,10 @@ class InstallScriptTests(unittest.TestCase):
 
             installed_mcp = json.loads(_read_clean_text(install_root / "mcp_config.json"))
             entry = _server_entry(installed_mcp)
-            self.assertNotEqual(Path(str(entry["command"])).name, "ssh")
-            joined = " ".join([str(entry["command"]), *[str(a) for a in entry["args"]]])
-            self.assertTrue(
-                "auto-review" in joined or "auto_review_mcp.py" in joined,
-                f"unexpected local command: {joined}",
-            )
+            self.assertEqual(entry.get("command"), "auto-review")
+            self.assertEqual(entry.get("args"), ["mcp"])
+            plugin_mcp = json.loads(_read_clean_text(PLUGIN_DIR / "mcp_config.json"))
+            self.assertEqual(installed_mcp, plugin_mcp)
 
             self.assertEqual(config_json.read_text(encoding="utf-8"), sentinel)
 
@@ -191,12 +183,7 @@ class InstallScriptTests(unittest.TestCase):
             )
             self.assertEqual(check_clean.returncode, 0, check_clean.stderr or check_clean.stdout)
 
-    def test_ssh_install_renders_batchmode_ssh_and_no_ssh_in_mcp_server(self) -> None:
-        mcp_src = _read_clean_text(MCP_SERVER_PATH)
-        self.assertNotIn("BatchMode=yes", mcp_src)
-        self.assertNotIn('["ssh"', mcp_src)
-        self.assertNotIn("['ssh'", mcp_src)
-
+    def test_ssh_install_renders_batchmode_ssh(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             target = Path(tmpdir) / "gemini"
             proc = _run_install(

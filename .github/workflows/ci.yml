@@ -3,7 +3,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v2]
   workflow_dispatch:
 
 concurrency:
@@ -14,42 +14,33 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.24'
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+      - name: Cross-compile
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./...
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build ./...
+
+  python:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Lint
+      - name: Compile and test Python scripts
         run: |
-          shellcheck -S error bin/auto-review lib/*.sh auto-review.sh entrypoint.sh sync-tokens.sh unlock-token.sh tests/*.sh
-          python3 scripts/scan.py --tree .
-          python3 -m compileall -q scripts mcp tests
-
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
-      - name: Run diff-budget tests
-        run: bash tests/test-auto-review-diff-budget.sh
-      - name: Run registry-settings tests
-        run: bash tests/test-auto-review-registry-settings.sh
-      - name: Run harness-models tests
-        run: bash tests/test-auto-review-harness-models.sh
-      - name: Run credentials-isolation tests
-        run: bash tests/test-auto-review-credentials-isolation.sh
-      - name: Run daemon-tick tests
-        run: bash tests/test-auto-review-daemon-tick.sh
-
-  docker-isolation:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run reviewer isolation docker tests
-        run: RUN_DOCKER_TESTS=1 bash tests/test-auto-review-reviewer-isolation-docker.sh
+          python3 -m compileall -q scripts tests
+          python3 -m unittest discover -s tests -v
 
   scan:
     runs-on: ubuntu-latest
