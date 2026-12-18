@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
@@ -35,8 +38,33 @@ func main() {
 	if fdStr := os.Getenv("AUTO_REVIEW_ASKPASS_FD"); fdStr != "" {
 		os.Exit(runAskPass(fdStr, os.Args[1:], os.Stdout, os.Stderr))
 	}
+	err := CheckDockerSocket(filepath.Join("/var", "run", "docker.sock"))
+	if err == nil {
+		err = dropContainerPrivileges()
+	}
+	if err != nil {
+		os.Exit(cli.Fail(cli.HasJSONFlag(os.Args[1:]), os.Stdout, os.Stderr, err.Error()))
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
+
+func CheckDockerSocket(path string) error {
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("security perimeter violation: %s (%v)", path, err)
+	}
+	return nil
+}
+
+func ParseCapEff(status string) (uint64, error) {
+	for _, line := range strings.Split(status, "\n") {
+		if k, v, ok := strings.Cut(line, "CapEff:"); ok && k == "" {
+			return strconv.ParseUint(strings.TrimSpace(v), 16, 64)
+		}
+	}
+	return 0, errors.New("CapEff missing")
+}
+
+func HasCapSetUID(capEff uint64) bool { return (capEff & 0xc0) == 0xc0 }
 
 func runAskPass(fdStr string, args []string, stdout, stderr io.Writer) int {
 	fd, err := strconv.Atoi(fdStr)

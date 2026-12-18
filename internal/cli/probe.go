@@ -14,9 +14,10 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
+	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 )
 
-// RunProbe verifies prompt rendering, sandbox profile availability, diff classification, and gitops.
+// RunProbe verifies prompt rendering, sandbox profile availability, diff classification, gitops, and sandbox isolation.
 func RunProbe(args []string, stdout, stderr io.Writer) int {
 	wantJSON := HasJSONFlag(args)
 	if err := EnsureOnlyJSONFlag(args); err != nil {
@@ -38,19 +39,37 @@ func RunProbe(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return Fail(wantJSON, stdout, stderr, err.Error())
 	}
+	sandboxRes, err := probeSandbox()
+	if err != nil {
+		return Fail(wantJSON, stdout, stderr, err.Error())
+	}
 	if wantJSON {
 		WriteJSON(stdout, map[string]any{
-			"ok":                    true,
-			"prompts":               promptCount,
-			"sandbox_profile_bytes": profileBytes,
-			"diff_ok":               diffOK,
-			"git_ok":                gitOK,
-			"clone_root":            cloneRoot,
+			"ok": true, "prompts": promptCount, "sandbox_profile_bytes": profileBytes,
+			"diff_ok": diffOK, "git_ok": gitOK, "clone_root": cloneRoot,
+			"material_root": sandboxRes.MaterialRoot, "sandbox_ok": sandboxRes.SandboxOK, "sandbox_mode": sandboxRes.Mode,
 		})
 	} else {
-		fmt.Fprintf(stdout, "probe ok: prompts=%d sandbox_profile_bytes=%d diff=ok git=ok clone_root=%s\n", promptCount, profileBytes, cloneRoot)
+		fmt.Fprintf(stdout, "probe ok: prompts=%d sandbox_profile_bytes=%d diff=ok git=ok clone_root=%s material_root=%s sandbox=%v (%s)\n",
+			promptCount, profileBytes, cloneRoot, sandboxRes.MaterialRoot, sandboxRes.SandboxOK, sandboxRes.Mode)
 	}
 	return 0
+}
+
+func probeSandbox() (sandbox.ProbeResult, error) {
+	if mr, err := sandbox.EnsureMaterialRoot(""); err != nil {
+		return sandbox.ProbeResult{}, err
+	} else if src, err := os.MkdirTemp("", "auto-review-probe-mat-*"); err != nil {
+		return sandbox.ProbeResult{}, err
+	} else {
+		defer func() { _ = os.RemoveAll(src) }()
+		if _, cl, err := sandbox.PrepareMaterial(src, mr); err != nil {
+			return sandbox.ProbeResult{}, err
+		} else {
+			_ = cl()
+		}
+	}
+	return sandbox.Probe(context.Background())
 }
 
 func probeGit() (string, bool, error) {
