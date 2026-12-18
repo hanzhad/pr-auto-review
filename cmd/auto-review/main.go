@@ -21,7 +21,8 @@ Usage:
 Commands:
   repo      Manage configured repositories (add, pause, resume, list)
   secret    Store write-only secrets (set, import)
-  health    Check runtime directory and secret readiness
+  health    Check runtime directory, secret readiness, and forge profiles
+  check     Check PR review status for a repository
   version   Print binary version
   probe     Verify embedded prompts, sandbox profile, and git ops
   help      Show this help text
@@ -76,6 +77,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cli.RunSecret(rest, os.Stdin, stdout, stderr)
 	case "health":
 		return cli.RunHealth(rest, stdout, stderr)
+	case "check":
+		return cli.RunCheck(rest, stdout, stderr)
 	case "version":
 		if err := cli.EnsureOnlyJSONFlag(rest); err != nil {
 			return cli.Fail(wantJSON, stdout, stderr, err.Error())
