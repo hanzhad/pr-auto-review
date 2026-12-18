@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
@@ -82,6 +83,11 @@ func (c *patClient) WhoAmI(ctx context.Context) (model.Identity, error) {
 }
 
 func (c *patClient) Health(ctx context.Context, repo string) error {
+	if repo != "" {
+		if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+			return err
+		}
+	}
 	tok, gen, mac, err := c.tokenAndMAC(ctx)
 	if err != nil {
 		return err
@@ -93,9 +99,6 @@ func (c *patClient) Health(ctx context.Context, repo string) error {
 	c.setCachedID(id, gen, mac)
 	if repo == "" {
 		return nil
-	}
-	if err := validateRepo(repo); err != nil {
-		return err
 	}
 	_, _, err = c.getJSON(ctx, c.baseURL+"/repos/"+repo, tok, nil)
 	return err
@@ -136,8 +139,11 @@ func (c *patClient) GetPR(ctx context.Context, repo string, pr int) (model.PullR
 }
 
 func (c *patClient) GetCIStatus(ctx context.Context, repo, headSHA string) (model.CIStatus, error) {
-	if err := validateRepo(repo); err != nil || strings.TrimSpace(headSHA) == "" {
-		return model.CIStatus{}, cmp.Or(err, errors.New("headSHA is empty"))
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return model.CIStatus{}, err
+	}
+	if strings.TrimSpace(headSHA) == "" {
+		return model.CIStatus{}, errors.New("headSHA is empty")
 	}
 	var out model.CIStatus
 	var readable int
@@ -303,16 +309,12 @@ func (c *patClient) scrubErr(err error) error {
 func isFailedConclusion(c string) bool {
 	return c == "failure" || c == "timed_out" || c == "cancelled" || c == "action_required" || c == "startup_failure"
 }
-func validateRepo(repo string) error {
-	o, n, ok := strings.Cut(repo, "/")
-	if !ok || o == "" || n == "" || o == "." || o == ".." || n == "." || n == ".." || strings.Contains(n, "/") {
-		return fmt.Errorf("invalid repo slug %q", repo)
-	}
-	return nil
-}
 func validateRepoPR(repo string, pr int) error {
-	if err := validateRepo(repo); err != nil || pr <= 0 {
-		return cmp.Or(err, fmt.Errorf("invalid PR number %d", pr))
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return err
+	}
+	if pr <= 0 {
+		return fmt.Errorf("invalid PR number %d", pr)
 	}
 	return nil
 }

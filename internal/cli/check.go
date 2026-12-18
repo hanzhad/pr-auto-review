@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 )
@@ -38,7 +39,7 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 	}
 	repo := pos[0]
 	prNum, prErr := strconv.Atoi(pos[1])
-	if o, n, ok := strings.Cut(repo, "/"); !ok || o == "" || n == "" || o == "." || o == ".." || n == "." || n == ".." || strings.Contains(n, "/") || prErr != nil || prNum <= 0 {
+	if _, _, repoErr := gitops.ValidateRepoSlug(repo); repoErr != nil || prErr != nil || prNum <= 0 {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, fmt.Errorf("invalid repo %q or PR %q", repo, pos[1]))
 	}
 	cfg, _, store, err := openStoreForCLI(cfgPath, explicit, bools["--vps-secrets"], true, stderr)
