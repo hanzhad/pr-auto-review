@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
+	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
 var version = "2.0.0-dev"
@@ -17,6 +18,8 @@ Usage:
 
 Commands:
   repo      Manage configured repositories (add, pause, resume, list)
+  secret    Store write-only secrets (set, import)
+  health    Check runtime directory and secret readiness
   version   Print binary version
   probe     Verify embedded prompts and sandbox profile
   help      Show this help text
@@ -45,6 +48,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "repo":
 		return cli.RunRepo(rest, stdout, stderr)
+	case "secret":
+		return cli.RunSecret(rest, os.Stdin, stdout, stderr)
+	case "health":
+		return cli.RunHealth(rest, stdout, stderr)
 	case "version":
 		if err := cli.EnsureOnlyJSONFlag(rest); err != nil {
 			return cli.Fail(wantJSON, stdout, stderr, err.Error())
@@ -61,6 +68,6 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "probe":
 		return cli.RunProbe(rest, stdout, stderr)
 	default:
-		return cli.Fail(wantJSON, stdout, stderr, fmt.Sprintf("unknown command: %s", cmd))
+		return cli.Fail(wantJSON, stdout, stderr, secret.NewScrubber().Scrub(fmt.Sprintf("unknown command: %s", cmd)))
 	}
 }
