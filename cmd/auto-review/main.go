@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -21,7 +23,7 @@ Commands:
   secret    Store write-only secrets (set, import)
   health    Check runtime directory and secret readiness
   version   Print binary version
-  probe     Verify embedded prompts and sandbox profile
+  probe     Verify embedded prompts, sandbox profile, and git ops
   help      Show this help text
 
 Flags:
@@ -30,7 +32,29 @@ Flags:
 `
 
 func main() {
+	if fdStr := os.Getenv("AUTO_REVIEW_ASKPASS_FD"); fdStr != "" {
+		os.Exit(runAskPass(fdStr, os.Args[1:], os.Stdout, os.Stderr))
+	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func runAskPass(fdStr string, args []string, stdout, stderr io.Writer) int {
+	fd, err := strconv.Atoi(fdStr)
+	if err != nil || fd < 3 {
+		fmt.Fprintf(stderr, "error: invalid askpass file descriptor %q\n", fdStr)
+		return 1
+	}
+	f := os.NewFile(uintptr(fd), "askpass-fd")
+	if f == nil {
+		fmt.Fprintf(stderr, "error: unable to open askpass file descriptor %d\n", fd)
+		return 1
+	}
+	defer func() { _ = f.Close() }()
+	if err := gitops.HandleAskPass(args, f, stdout); err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func run(args []string, stdout, stderr io.Writer) int {

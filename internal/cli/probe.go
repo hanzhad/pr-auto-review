@@ -1,17 +1,22 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 
 	assets "github.com/hanzhad/pr-auto-review"
 	"github.com/hanzhad/pr-auto-review/internal/diff"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 )
 
-// RunProbe verifies prompt rendering, sandbox profile availability, and diff classification.
+// RunProbe verifies prompt rendering, sandbox profile availability, diff classification, and gitops.
 func RunProbe(args []string, stdout, stderr io.Writer) int {
 	wantJSON := HasJSONFlag(args)
 	if err := EnsureOnlyJSONFlag(args); err != nil {
@@ -29,12 +34,54 @@ func RunProbe(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return Fail(wantJSON, stdout, stderr, err.Error())
 	}
+	cloneRoot, gitOK, err := probeGit()
+	if err != nil {
+		return Fail(wantJSON, stdout, stderr, err.Error())
+	}
 	if wantJSON {
-		WriteJSON(stdout, map[string]any{"ok": true, "prompts": promptCount, "sandbox_profile_bytes": profileBytes, "diff_ok": diffOK})
+		WriteJSON(stdout, map[string]any{
+			"ok":                    true,
+			"prompts":               promptCount,
+			"sandbox_profile_bytes": profileBytes,
+			"diff_ok":               diffOK,
+			"git_ok":                gitOK,
+			"clone_root":            cloneRoot,
+		})
 	} else {
-		fmt.Fprintf(stdout, "probe ok: prompts=%d sandbox_profile_bytes=%d diff=ok\n", promptCount, profileBytes)
+		fmt.Fprintf(stdout, "probe ok: prompts=%d sandbox_profile_bytes=%d diff=ok git=ok clone_root=%s\n", promptCount, profileBytes, cloneRoot)
 	}
 	return 0
+}
+
+func probeGit() (string, bool, error) {
+	cloneRoot, err := gitops.EnsureCloneRoot(gitops.DefaultCloneRoot())
+	if err != nil {
+		return "", false, err
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		return "", false, fmt.Errorf("git binary unavailable: %w", err)
+	}
+	if out, err := exec.Command("git", "--version").CombinedOutput(); err != nil {
+		return "", false, fmt.Errorf("git --version failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	tmpDir, err := os.MkdirTemp("", "auto-review-probe-git-*")
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	bareDir := filepath.Join(tmpDir, "remote.git")
+	if out, err := exec.Command("git", "init", "--bare", bareDir).CombinedOutput(); err != nil {
+		return "", false, fmt.Errorf("git init --bare probe failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if _, err := gitops.Clone(context.Background(), gitops.CloneOptions{
+		CloneRoot: filepath.Join(tmpDir, "clones"),
+		Repo:      "acme/probe",
+		RemoteURL: bareDir,
+		Token:     "probe-check",
+	}); err != nil {
+		return "", false, fmt.Errorf("git clone probe failed: %w", err)
+	}
+	return cloneRoot, true, nil
 }
 
 func probePrompts() (int, error) {
