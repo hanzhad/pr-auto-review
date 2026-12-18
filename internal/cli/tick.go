@@ -1,0 +1,105 @@
+package cli
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hanzhad/pr-auto-review/internal/config"
+	"github.com/hanzhad/pr-auto-review/internal/forge/github"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
+	"github.com/hanzhad/pr-auto-review/internal/review"
+	"github.com/hanzhad/pr-auto-review/internal/tracker"
+	trackerfactory "github.com/hanzhad/pr-auto-review/internal/tracker/factory"
+)
+
+func RunTick(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+		_, _ = io.WriteString(stdout, "Usage: auto-review tick [<owner/repo>] --pr <N> --dry-run [--config <path>] [--vps-secrets] [--json]\n")
+		return 0
+	}
+	vals, bools, pos, err := map[string]string{}, map[string]bool{}, []string{}, error(nil)
+	for i := 0; i < len(args) && err == nil; i++ {
+		if !strings.HasPrefix(args[i], "-") || args[i] == "-" {
+			pos = append(pos, args[i])
+		} else if name, eq, hasEq := strings.Cut(args[i], "="); name == "--json" || name == "--vps-secrets" || name == "--dry-run" {
+			bools[name] = !hasEq || eq == "true"
+			if hasEq && eq != "true" && eq != "false" {
+				err = fmt.Errorf("invalid bool %s", name)
+			}
+		} else if name == "--config" || name == "--pr" {
+			if !hasEq && i+1 < len(args) {
+				i, eq, hasEq = i+1, args[i+1], true
+			}
+			vals[name] = eq
+			if !hasEq {
+				err = fmt.Errorf("missing value for %s", name)
+			}
+		} else {
+			err = fmt.Errorf("unknown flag: %s", name)
+		}
+	}
+	prNum, prErr := strconv.Atoi(vals["--pr"])
+	if err == nil && (len(pos) > 1 || prErr != nil || prNum <= 0 || !bools["--dry-run"]) {
+		err = fmt.Errorf("invalid tick args (pr=%q)", vals["--pr"])
+	}
+	cfgPath, explicit, rErr := config.ResolvePath(vals["--config"])
+	if err = cmp.Or(err, rErr); err != nil {
+		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
+	}
+	cfg, _, store, err := openStoreForCLI(cfgPath, explicit, bools["--vps-secrets"], true, stderr)
+	if err != nil {
+		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
+	}
+	sc, repo := store.Scrubber(), ""
+	if len(pos) == 1 {
+		repo = pos[0]
+		_, _, err = gitops.ValidateRepoSlug(repo)
+	} else if len(cfg.Repos) == 1 {
+		repo = cfg.Repos[0].Repo
+	} else {
+		err = fmt.Errorf("expected <owner/repo> when config has %d repos", len(cfg.Repos))
+	}
+	fName, fAuth, tName, tAuth := cfg.Defaults.Forge, cfg.Defaults.ForgeAuth, cfg.Defaults.Tracker, cfg.Defaults.TrackerAuth
+	for _, r := range cfg.Repos {
+		if strings.EqualFold(r.Repo, repo) {
+			fName, fAuth, tName, tAuth = cmp.Or(r.Forge, fName), cmp.Or(r.ForgeAuth, fAuth), cmp.Or(r.Tracker, tName), cmp.Or(r.TrackerAuth, tAuth)
+		}
+	}
+	if tAuth == "" && tName == "github-issues" {
+		tAuth = fAuth
+	}
+	if err == nil && (fName != "github" || fAuth == "") {
+		err = errors.New("no github forge_auth")
+	}
+	var tr tracker.Tracker
+	var prep review.PreparedReview
+	if fg, fgErr := github.New(cfg.Auth[fAuth], store, nil); cmp.Or(err, fgErr) == nil {
+		if tAuth != "" {
+			tr, err = trackerfactory.New(tName, cfg.Auth[tAuth], store, nil)
+		}
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			prep, err = review.Prepare(ctx, review.PrepareRequest{Repo: repo, PR: prNum, Config: cfg, Forge: fg, Tracker: tr})
+		}
+	} else {
+		err = cmp.Or(err, fgErr)
+	}
+	if err != nil {
+		return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
+	}
+	defer func() { _ = prep.Cleanup() }()
+	toS := int(prep.Timeout / time.Second)
+	return emitCLIResult(args, stdout, stderr, map[string]any{
+		"ok": true, "repo": repo, "pr": prNum, "dry_run": true, "head_sha": prep.PR.HeadSHA,
+		"model": prep.Model, "lines": prep.PatchLines, "files": len(prep.Files),
+		"reading_plan": prep.ReadingPlan, "over_budget": prep.OverBudget, "timeout_s": toS,
+	}, fmt.Sprintf("repo=%s pr=%d dry_run=true head=%s model=%s lines=%d files=%d timeout_s=%d\n",
+		repo, prNum, prep.PR.HeadSHA, prep.Model, prep.PatchLines, len(prep.Files), toS), sc, nil)
+}

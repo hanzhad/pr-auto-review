@@ -291,6 +291,40 @@ func (b *baseClient) ListReviews(ctx context.Context, repo string, pr int) ([]mo
 	return out, nil
 }
 
+func (b *baseClient) ListReviewComments(ctx context.Context, repo string, pr int) ([]model.Comment, error) {
+	return b.listComments(ctx, repo, pr, "pulls")
+}
+
+func (b *baseClient) ListIssueComments(ctx context.Context, repo string, pr int) ([]model.Comment, error) {
+	return b.listComments(ctx, repo, pr, "issues")
+}
+
+func (b *baseClient) listComments(ctx context.Context, repo string, pr int, resource string) ([]model.Comment, error) {
+	if err := validateRepoPR(repo, pr); err != nil {
+		return nil, err
+	}
+	nextURL := fmt.Sprintf("%s/repos/%s/%s/%d/comments?per_page=100", b.baseURL, repo, resource, pr)
+	var out []model.Comment
+	for page := 0; nextURL != "" && page < 100; page++ {
+		var raw []struct {
+			ID        int64                  `json:"id"`
+			User      struct{ Login string } `json:"user"`
+			Path      string                 `json:"path"`
+			Body      string                 `json:"body"`
+			CreatedAt time.Time              `json:"created_at"`
+		}
+		_, hdr, err := b.doJSON(ctx, http.MethodGet, nextURL, nil, "", &raw)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range raw {
+			out = append(out, model.Comment{ID: c.ID, Author: c.User.Login, Path: c.Path, Body: c.Body, CreatedAt: c.CreatedAt})
+		}
+		nextURL = b.resolveNextLink(hdr.Get("Link"))
+	}
+	return out, nil
+}
+
 func (b *baseClient) doJSON(ctx context.Context, method, rawURL string, reqBody io.Reader, tok string, dst any) (int, http.Header, error) {
 	if tok == "" {
 		var err error
