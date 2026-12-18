@@ -19,21 +19,42 @@ type repoView struct {
 }
 
 func RunRepo(args []string, stdout, stderr io.Writer) int {
-	wantJSON := slices.Contains(args, "--json")
-	if len(args) == 0 || (strings.HasPrefix(args[0], "-") && args[0] != "--help" && args[0] != "-h") {
-		return failRepo(wantJSON, stdout, stderr, "missing repo subcommand")
+	var wantJSON bool
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--json" || a == "--json=true" {
+			wantJSON = true
+		} else if a == "--json=false" {
+			wantJSON = false
+		}
 	}
-	if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
-		_, _ = io.WriteString(stdout, "Usage: auto-review repo <add|pause|resume|list> [flags]\n")
-		return 0
+	payload, text, err := runRepoSub(args)
+	if err != nil {
+		if wantJSON {
+			_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": err.Error()})
+		} else {
+			fmt.Fprintf(stderr, "error: %s\n", err)
+		}
+		return 1
 	}
-	if err := dispatchRepo(args[0], args[1:], wantJSON, stdout); err != nil {
-		return failRepo(wantJSON, stdout, stderr, err.Error())
+	if payload == nil || !wantJSON {
+		_, _ = io.WriteString(stdout, text)
+	} else {
+		_ = json.NewEncoder(stdout).Encode(payload)
 	}
 	return 0
 }
 
-func dispatchRepo(sub string, args []string, wantJSON bool, stdout io.Writer) error {
+func runRepoSub(args []string) (map[string]any, string, error) {
+	if len(args) == 0 || (strings.HasPrefix(args[0], "-") && args[0] != "--help" && args[0] != "-h") {
+		return nil, "", fmt.Errorf("missing repo subcommand")
+	}
+	sub := args[0]
+	if sub == "--help" || sub == "-h" || sub == "help" {
+		return nil, "Usage: auto-review repo <add|pause|resume|list> [flags]\n", nil
+	}
 	valFlags, boolFlags, wantPos := []string{"--config"}, []string{"--json"}, 1
 	switch sub {
 	case "add":
@@ -45,28 +66,24 @@ func dispatchRepo(sub string, args []string, wantJSON bool, stdout io.Writer) er
 	case "list":
 		wantPos = 0
 	default:
-		return fmt.Errorf("unknown repo subcommand: %s", sub)
+		return nil, "", fmt.Errorf("unknown repo subcommand: %s", sub)
 	}
-	vals, bools, pos, cfgPath, explicit, err := parseRepoCmd(args, valFlags, boolFlags, wantPos)
+	vals, bools, pos, cfgPath, explicit, err := parseRepoCmd(args[1:], valFlags, boolFlags, wantPos)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	if sub == "list" {
 		repos, err := config.RepoList(cfgPath, explicit)
 		if err != nil {
-			return err
+			return nil, "", err
 		}
-		if wantJSON {
-			views := make([]repoView, 0, len(repos))
-			for _, r := range repos {
-				views = append(views, repoView{Repo: r.Repo, Paused: r.Paused, PausedReason: r.PausedReason, Model: r.Model})
-			}
-			return json.NewEncoder(stdout).Encode(map[string]any{"ok": true, "config": cfgPath, "repos": views})
-		}
+		views := make([]repoView, 0, len(repos))
+		var b strings.Builder
 		for _, r := range repos {
-			fmt.Fprintf(stdout, "%s\tpaused=%v\t%s\n", r.Repo, r.Paused, r.PausedReason)
+			views = append(views, repoView{Repo: r.Repo, Paused: r.Paused, PausedReason: r.PausedReason, Model: r.Model})
+			fmt.Fprintf(&b, "%s\tpaused=%v\t%s\n", r.Repo, r.Paused, r.PausedReason)
 		}
-		return nil
+		return map[string]any{"ok": true, "config": cfgPath, "repos": views}, b.String(), nil
 	}
 	var cfg model.Config
 	if sub == "add" {
@@ -76,8 +93,7 @@ func dispatchRepo(sub string, args []string, wantJSON bool, stdout io.Writer) er
 			Harness: vals["--harness"], HarnessAuth: vals["--harness-auth"], Model: vals["--model"],
 		}
 		for dst, flag := range map[**bool]string{&rc.ReviewAll: "--all", &rc.SelfReview: "--self-review", &rc.SkipBots: "--skip-bots"} {
-			if bools[flag] {
-				v := true
+			if v, ok := bools[flag]; ok {
 				*dst = &v
 			}
 		}
@@ -88,7 +104,7 @@ func dispatchRepo(sub string, args []string, wantJSON bool, stdout io.Writer) er
 		cfg, err = config.RepoResume(cfgPath, pos[0])
 	}
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	var found model.RepoConfig
 	for _, r := range cfg.Repos {
@@ -97,14 +113,10 @@ func dispatchRepo(sub string, args []string, wantJSON bool, stdout io.Writer) er
 			break
 		}
 	}
-	if wantJSON {
-		return json.NewEncoder(stdout).Encode(map[string]any{
-			"ok": true, "config": cfgPath,
-			"repo": repoView{Repo: found.Repo, Paused: found.Paused, PausedReason: found.PausedReason, Model: found.Model},
-		})
-	}
-	_, err = fmt.Fprintf(stdout, "%sd %s\n", sub, found.Repo)
-	return err
+	return map[string]any{
+		"ok": true, "config": cfgPath,
+		"repo": repoView{Repo: found.Repo, Paused: found.Paused, PausedReason: found.PausedReason, Model: found.Model},
+	}, fmt.Sprintf("%sd %s\n", sub, found.Repo), nil
 }
 
 func parseRepoCmd(args, valueFlags, boolFlags []string, wantPos int) (map[string]string, map[string]bool, []string, string, bool, error) {
@@ -121,22 +133,21 @@ func parseRepoCmd(args, valueFlags, boolFlags []string, wantPos int) (map[string
 			continue
 		}
 		name, eqVal, hasEq := strings.Cut(arg, "=")
-		switch {
-		case slices.Contains(boolFlags, name):
+		if slices.Contains(boolFlags, name) {
 			if hasEq && eqVal != "true" && eqVal != "false" {
 				return nil, nil, nil, "", false, fmt.Errorf("invalid boolean for %s: %q", name, eqVal)
 			}
 			bools[name] = !hasEq || eqVal == "true"
-		case slices.Contains(valueFlags, name):
-			if hasEq {
-				vals[name] = eqVal
-			} else if i+1 >= len(args) {
-				return nil, nil, nil, "", false, fmt.Errorf("flag %s requires a value", name)
-			} else {
+		} else if slices.Contains(valueFlags, name) {
+			if !hasEq {
+				if i+1 >= len(args) {
+					return nil, nil, nil, "", false, fmt.Errorf("flag %s requires a value", name)
+				}
 				i++
-				vals[name] = args[i]
+				eqVal = args[i]
 			}
-		default:
+			vals[name] = eqVal
+		} else {
 			return nil, nil, nil, "", false, fmt.Errorf("unknown flag: %s", name)
 		}
 	}
@@ -145,13 +156,4 @@ func parseRepoCmd(args, valueFlags, boolFlags []string, wantPos int) (map[string
 	}
 	cfgPath, explicit, err := config.ResolvePath(vals["--config"])
 	return vals, bools, pos, cfgPath, explicit, err
-}
-
-func failRepo(wantJSON bool, stdout, stderr io.Writer, msg string) int {
-	if wantJSON {
-		_ = json.NewEncoder(stdout).Encode(map[string]any{"ok": false, "error": msg})
-	} else {
-		fmt.Fprintf(stderr, "error: %s\n", msg)
-	}
-	return 1
 }

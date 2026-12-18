@@ -35,7 +35,7 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
-	wantJSON := hasFlag(args, "--json")
+	wantJSON := hasJSONFlag(args)
 	if len(args) == 0 {
 		return fail(wantJSON, stdout, stderr, "missing subcommand")
 	}
@@ -108,18 +108,24 @@ func runProbe() (int, int, error) {
 	return len(matches), len(assets.SandboxProfile), nil
 }
 
-func hasFlag(args []string, flag string) bool {
+func hasJSONFlag(args []string) bool {
+	res := false
 	for _, arg := range args {
-		if arg == flag {
-			return true
+		switch arg {
+		case "--":
+			return res
+		case "--json", "--json=true":
+			res = true
+		case "--json=false":
+			res = false
 		}
 	}
-	return false
+	return res
 }
 
 func ensureOnlyJSONFlag(args []string) error {
 	for _, arg := range args {
-		if arg != "--json" {
+		if arg != "--json" && arg != "--json=true" && arg != "--json=false" {
 			return fmt.Errorf("unexpected argument: %s", arg)
 		}
 	}
