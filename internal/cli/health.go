@@ -10,7 +10,10 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
+	"github.com/hanzhad/pr-auto-review/internal/harness"
+	"github.com/hanzhad/pr-auto-review/internal/harness/claudecode"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/secret"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
 	"github.com/hanzhad/pr-auto-review/internal/tracker/githubissues"
 )
@@ -30,6 +33,15 @@ type trackerHealth struct {
 	Error   string `json:"error"`
 }
 
+type harnessHealth struct {
+	Profile string `json:"profile"`
+	Kind    string `json:"kind"`
+	Model   string `json:"model"`
+	OK      bool   `json:"ok"`
+	Faulted bool   `json:"faulted"`
+	Error   string `json:"error"`
+}
+
 func RunHealth(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		_, _ = io.WriteString(stdout, "Usage: auto-review health [flags]\n")
@@ -43,7 +55,7 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
 	}
-	var names, forgeNames []string
+	var names, forgeNames, harnessNames []string
 	for name, p := range cfg.Auth {
 		for _, s := range []string{p.PrivateKeySecret, p.TokenSecret} {
 			if s != "" && !slices.Contains(names, s) {
@@ -53,9 +65,13 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 		if p.Kind == "github-pat" || p.Kind == "github-app" {
 			forgeNames = append(forgeNames, name)
 		}
+		if p.Kind == "claude-code" {
+			harnessNames = append(harnessNames, name)
+		}
 	}
 	slices.Sort(names)
 	slices.Sort(forgeNames)
+	slices.Sort(harnessNames)
 	statuses, err := store.Status(context.Background(), names)
 	var b strings.Builder
 	fmt.Fprintf(&b, "mode=%s runtime_dir=%s\n", mode, cfg.Secrets.RuntimeDir)
@@ -83,7 +99,20 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 		forges = append(forges, fh)
 		fmt.Fprintf(&b, "forge=%s\tkind=%s\tok=%v\tlogin=%s\terror=%s\n", fh.Profile, fh.Kind, fh.OK, fh.Login, fh.Error)
 	}
+	trackers := probeTrackerHealth(cfg, store, sc, &b)
+	harnesses := probeHarnessHealth(cfg, harnessNames, store, sc, &b)
+	return emitCLIResult(args, stdout, stderr, map[string]any{
+		"ok":          true,
+		"mode":        mode,
+		"runtime_dir": cfg.Secrets.RuntimeDir,
+		"secrets":     statuses,
+		"forges":      forges,
+		"trackers":    trackers,
+		"harnesses":   harnesses,
+	}, b.String(), sc, err)
+}
 
+func probeTrackerHealth(cfg model.Config, store secret.Store, sc *secret.Scrubber, b *strings.Builder) []trackerHealth {
 	type trackerTarget struct{ profile, kind string }
 	var trackerTargets []trackerTarget
 	seenTracker := map[string]bool{}
@@ -126,8 +155,77 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 			th.Error = sc.Scrub(tErr.Error())
 		}
 		trackers = append(trackers, th)
-		fmt.Fprintf(&b, "tracker=%s\tkind=%s\tok=%v\terror=%s\n", th.Profile, th.Kind, th.OK, th.Error)
+		fmt.Fprintf(b, "tracker=%s\tkind=%s\tok=%v\terror=%s\n", th.Profile, th.Kind, th.OK, th.Error)
 	}
+	return trackers
+}
 
-	return emitCLIResult(args, stdout, stderr, map[string]any{"ok": true, "mode": mode, "runtime_dir": cfg.Secrets.RuntimeDir, "secrets": statuses, "forges": forges, "trackers": trackers}, b.String(), sc, err)
+func probeHarnessHealth(cfg model.Config, harnessNames []string, store secret.Store, sc *secret.Scrubber, b *strings.Builder) []harnessHealth {
+	harnesses := make([]harnessHealth, 0, len(harnessNames))
+	for _, name := range harnessNames {
+		prof := cfg.Auth[name]
+		for _, modelName := range modelsForHarnessProfile(cfg, name, prof) {
+			hh := evaluateHarnessHealth(cfg.Secrets.RuntimeDir, name, prof, modelName, store, sc)
+			harnesses = append(harnesses, hh)
+			fmt.Fprintf(b, "harness=%s\tkind=%s\tmodel=%s\tok=%v\tfaulted=%v\terror=%s\n",
+				hh.Profile, hh.Kind, hh.Model, hh.OK, hh.Faulted, hh.Error)
+		}
+	}
+	return harnesses
+}
+
+func evaluateHarnessHealth(runtimeDir, name string, prof model.AuthProfile, modelName string, store secret.Store, sc *secret.Scrubber) harnessHealth {
+	hh := harnessHealth{Profile: name, Kind: prof.Kind, Model: modelName}
+	h, err := claudecode.New(prof, store, "")
+	if err != nil {
+		hh.Error = sc.Scrub(err.Error())
+		return hh
+	}
+	hh.Model = cmp.Or(modelName, h.DefaultModel())
+	rm, err := h.ResolveModel(hh.Model)
+	if err != nil {
+		hh.Error = sc.Scrub(err.Error())
+		return hh
+	}
+	hh.Model = rm.Alias
+	credKey := harness.CredKey(prof.TokenSecret, store)
+	fault, faulted, fErr := harness.ActiveFault(runtimeDir, h.Name(), rm.ID, credKey)
+	if fErr != nil {
+		hh.Error = sc.Scrub(fErr.Error())
+		return hh
+	}
+	if faulted {
+		hh.Faulted = true
+		hh.Error = cmp.Or(sc.Scrub(fault.Reason), "latched authentication fault")
+		return hh
+	}
+	pCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := h.Probe(pCtx); err != nil {
+		hh.Error = sc.Scrub(err.Error())
+		return hh
+	}
+	hh.OK = true
+	return hh
+}
+
+func modelsForHarnessProfile(cfg model.Config, profile string, prof model.AuthProfile) []string {
+	var models []string
+	add := func(m string) {
+		if !slices.Contains(models, m) {
+			models = append(models, m)
+		}
+	}
+	if cfg.Defaults.HarnessAuth == profile {
+		add(cfg.Defaults.Model)
+	}
+	for _, r := range cfg.Repos {
+		if cmp.Or(r.Harness, cfg.Defaults.Harness) == prof.Kind && cmp.Or(r.HarnessAuth, cfg.Defaults.HarnessAuth) == profile {
+			add(cmp.Or(r.Model, cfg.Defaults.Model))
+		}
+	}
+	if len(models) == 0 {
+		add(cfg.Defaults.Model)
+	}
+	return models
 }
