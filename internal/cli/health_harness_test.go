@@ -45,14 +45,19 @@ func installFakeClaudeInPATH(t *testing.T, exitCode int, stderrMsg string) {
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
-func assertNoHarnessHealthLeak(t *testing.T, cfgPath, rawOut string, secrets ...string) {
+func assertNoHarnessHealthLeak(t *testing.T, rawOut string, stripPaths []string, secrets ...string) {
 	t.Helper()
 	for _, sec := range secrets {
 		if sec != "" && strings.Contains(rawOut, sec) {
 			t.Fatalf("output leaked raw secret")
 		}
 	}
-	sanitized := strings.ReplaceAll(rawOut, filepath.Dir(cfgPath), "<tmpdir>")
+	sanitized := rawOut
+	for _, p := range stripPaths {
+		if p != "" {
+			sanitized = strings.ReplaceAll(sanitized, p, "<tmpdir>")
+		}
+	}
 	assertOutputNoSecretLeak(t, sanitized, secrets...)
 }
 
@@ -103,7 +108,7 @@ defaults:
 		if got.Profile != "claude-main" || got.Kind != "claude-code" || got.Model != "sonnet" || !got.OK || got.Faulted || got.Error != "" {
 			t.Fatalf("unexpected healthy harness entry: %+v", got)
 		}
-		assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret)
+		assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir}, oauthSecret)
 
 		stdout.Reset()
 		stderr.Reset()
@@ -111,7 +116,7 @@ defaults:
 		if code != 0 || !strings.Contains(stdout.String(), "claude-main") || !strings.Contains(stdout.String(), "sonnet") {
 			t.Fatalf("health text output missing harness info: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
 		}
-		assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret)
+		assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir}, oauthSecret)
 	})
 
 	t.Run("invalid-model-rejected", func(t *testing.T) {
@@ -186,7 +191,7 @@ defaults:
 		if len(resp.Harnesses) != 1 || resp.Harnesses[0].OK || strings.TrimSpace(resp.Harnesses[0].Error) == "" {
 			t.Fatalf("expected probe failure in harnesses, got %+v", resp.Harnesses)
 		}
-		assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, skTok)
+		assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir}, oauthSecret, skTok)
 	})
 
 	t.Run("latched-fault-reported-and-scrubbed", func(t *testing.T) {
@@ -232,7 +237,7 @@ defaults:
 		if got.OK || !got.Faulted || strings.TrimSpace(got.Error) == "" {
 			t.Fatalf("expected latched fault reported as ok=false faulted=true, got %+v", got)
 		}
-		assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, skTok)
+		assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir}, oauthSecret, skTok)
 	})
 
 	t.Run("symlink-fault-file-fails-safely", func(t *testing.T) {
@@ -331,7 +336,7 @@ defaults:
 			if len(resp.Harnesses) != 1 || resp.Harnesses[0].OK || !resp.Harnesses[0].Faulted {
 				t.Fatalf("expected faulted=true ok=false with vps_file token_secret, got %+v", resp.Harnesses)
 			}
-			assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, skTok)
+			assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir}, oauthSecret, skTok)
 
 			// Rotating vps_file content/mtime changes CredKey so the stale fault clears automatically.
 			if err := os.WriteFile(tokPath, []byte(rotatedSecret+"\n"), 0o600); err != nil {
@@ -354,7 +359,7 @@ defaults:
 			if len(respAfter.Harnesses) != 1 || !respAfter.Harnesses[0].OK || respAfter.Harnesses[0].Faulted || respAfter.Harnesses[0].Error != "" {
 				t.Fatalf("expected stale fault cleared after vps_file rotation, got %+v", respAfter.Harnesses)
 			}
-			assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, rotatedSecret, skTok)
+			assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir}, oauthSecret, rotatedSecret, skTok)
 		})
 
 		if runtime.GOOS == "linux" && secret.IsTmpfs("/dev/shm") {
@@ -414,7 +419,7 @@ defaults:
 				if len(resp.Harnesses) != 1 || resp.Harnesses[0].OK || !resp.Harnesses[0].Faulted {
 					t.Fatalf("expected faulted=true ok=false across fresh TmpfsStore, got %+v", resp.Harnesses)
 				}
-				assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, skTok)
+				assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir, shmDir}, oauthSecret, skTok)
 
 				// Rotating the tmpfs secret updates CredKey so RunHealth reports healthy again.
 				if err := tmpStore.Set(ctx, "claude-oauth", []byte(rotatedSecret)); err != nil {
@@ -433,7 +438,7 @@ defaults:
 				if len(respAfter.Harnesses) != 1 || !respAfter.Harnesses[0].OK || respAfter.Harnesses[0].Faulted || respAfter.Harnesses[0].Error != "" {
 					t.Fatalf("expected stale fault cleared after tmpfs rotation, got %+v", respAfter.Harnesses)
 				}
-				assertNoHarnessHealthLeak(t, cfgPath, stdout.String()+stderr.String(), oauthSecret, rotatedSecret, skTok)
+				assertNoHarnessHealthLeak(t, stdout.String()+stderr.String(), []string{filepath.Dir(cfgPath), rtDir, shmDir}, oauthSecret, rotatedSecret, skTok)
 			})
 		}
 	})
