@@ -73,8 +73,7 @@ func DefaultMaterialRootWith(opts MaterialRootOptions) string {
 	}
 	if dir, err := cache(); err == nil && dir != "" {
 		return filepath.Join(dir, "auto-review", "material")
-	}
-	if dir, err := os.MkdirTemp("", "auto-review-material-*"); err == nil {
+	} else if dir, err := os.MkdirTemp("", "auto-review-material-*"); err == nil {
 		return dir
 	}
 	return filepath.Join(os.TempDir(), "auto-review", "material")
@@ -84,19 +83,12 @@ func EnsureMaterialRoot(root string) (string, error) {
 	if root == "" {
 		root = DefaultMaterialRoot()
 	}
-	if t := strings.TrimRight(root, string(os.PathSeparator)); t != "" {
-		root = filepath.Clean(t)
-	} else {
-		root = string(os.PathSeparator)
-	}
-	info, err := os.Lstat(root)
-	if errors.Is(err, os.ErrNotExist) {
+	root = filepath.Clean(root)
+	if info, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
 		return root, errors.Join(os.MkdirAll(root, 0o755), os.Chmod(root, 0o755))
-	}
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	} else if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return "", fmt.Errorf("invalid material root %q: %v", root, err)
-	}
-	if info.Mode().Perm() != 0o755 {
+	} else if info.Mode().Perm() != 0o755 {
 		return root, os.Chmod(root, 0o755)
 	}
 	return root, nil
@@ -134,8 +126,7 @@ func PrepareMaterial(worktreeDir, materialRoot string) (string, func() error, er
 			dst := filepath.Join(dest, rel)
 			if info.IsDir() {
 				return errors.Join(os.MkdirAll(dst, 0o755), os.Chmod(dst, 0o755))
-			}
-			if info.Mode().IsRegular() {
+			} else if info.Mode().IsRegular() {
 				if data, rErr := os.ReadFile(p); rErr != nil {
 					return rErr
 				} else {
@@ -148,15 +139,12 @@ func PrepareMaterial(worktreeDir, materialRoot string) (string, func() error, er
 	if err == nil {
 		if _, gErr := os.Lstat(filepath.Join(dest, ".git")); !errors.Is(gErr, os.ErrNotExist) {
 			err = errors.New("material directory contains .git")
+		} else {
+			return dest, sync.OnceValue(func() error { return os.RemoveAll(dest) }), nil
 		}
 	}
-	if err != nil {
-		_ = os.RemoveAll(dest)
-		return "", nil, err
-	}
-	var once sync.Once
-	var cleanErr error
-	return dest, func() error { once.Do(func() { cleanErr = os.RemoveAll(dest) }); return cleanErr }, nil
+	_ = os.RemoveAll(dest)
+	return "", nil, err
 }
 
 func BuildBwrapArgs(opts BwrapOptions) []string {
@@ -172,7 +160,7 @@ func BuildBwrapArgs(opts BwrapOptions) []string {
 	}
 	mask := func(dir string) {
 		if info, err := os.Lstat(dir); dir != "" && err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
-			args = append(args, "--tmpfs", dir, "--chmod", "0000")
+			args = append(args, "--tmpfs", dir, "--chmod", "0000", dir)
 		}
 	}
 	mask(opts.RuntimeDir)
@@ -188,47 +176,42 @@ func BuildSandboxExecArgs(opts SandboxExecOptions) ([]string, error) {
 	if strings.TrimSpace(opts.Binary) == "" {
 		return nil, errors.New("sandbox-exec binary is required")
 	}
-	profile, err := canonicalPath(opts.ProfilePath)
-	if err != nil {
+	if profile, err := canonicalPath(opts.ProfilePath); err != nil {
 		return nil, err
-	}
-	uh, err := canonicalPath(opts.UserHome)
-	if err != nil {
+	} else if uh, err := canonicalPath(opts.UserHome); err != nil {
 		return nil, err
-	}
-	args := []string{"-f", profile}
-	for _, kv := range [][2]string{
-		{"SESSIONS", opts.HomeDir}, {"TMPDIR", opts.TmpDir}, {"TOKENS", opts.RuntimeDir},
-		{"SSH", filepath.Join(uh, ".ssh")}, {"AWS", filepath.Join(uh, ".aws")},
-		{"GH_CONFIG", filepath.Join(uh, ".config", "gh")}, {"GEMINI", filepath.Join(uh, ".gemini")}, {"CLAUDE", filepath.Join(uh, ".claude")},
-	} {
-		p, err := canonicalPath(kv[1])
-		if err != nil {
-			return nil, err
+	} else {
+		args := []string{"-f", profile}
+		for _, kv := range [][2]string{
+			{"SESSIONS", opts.HomeDir}, {"TMPDIR", opts.TmpDir}, {"TOKENS", opts.RuntimeDir},
+			{"SSH", filepath.Join(uh, ".ssh")}, {"AWS", filepath.Join(uh, ".aws")},
+			{"GH_CONFIG", filepath.Join(uh, ".config", "gh")}, {"GEMINI", filepath.Join(uh, ".gemini")}, {"CLAUDE", filepath.Join(uh, ".claude")},
+		} {
+			if p, err := canonicalPath(kv[1]); err != nil {
+				return nil, err
+			} else {
+				args = append(args, "-D", kv[0]+"="+p)
+			}
 		}
-		args = append(args, "-D", kv[0]+"="+p)
+		return append(append(args, opts.Binary), opts.Args...), nil
 	}
-	return append(append(args, opts.Binary), opts.Args...), nil
 }
 
 func canonicalPath(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return "", errors.New("path is empty")
 	}
-	p, err := filepath.Abs(filepath.Clean(raw))
-	if err != nil {
+	if p, err := filepath.Abs(filepath.Clean(raw)); err != nil {
 		return "", err
-	}
-	if r, err := filepath.EvalSymlinks(p); err == nil {
+	} else if r, err := filepath.EvalSymlinks(p); err == nil {
 		return filepath.Clean(r), nil
 	} else if !errors.Is(err, os.ErrNotExist) || filepath.Dir(p) == p {
 		return p, err
-	}
-	parent, err := canonicalPath(filepath.Dir(p))
-	if err != nil {
+	} else if parent, err := canonicalPath(filepath.Dir(p)); err != nil {
 		return "", err
+	} else {
+		return filepath.Join(parent, filepath.Base(p)), nil
 	}
-	return filepath.Join(parent, filepath.Base(p)), nil
 }
 
 func Probe(ctx context.Context) (ProbeResult, error) { return ProbeWith(ctx, ProbeOptions{}) }

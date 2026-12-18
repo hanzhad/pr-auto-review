@@ -64,21 +64,19 @@ func probeContainer(ctx context.Context, materialRoot string) (ProbeResult, erro
 }
 
 func probeHost(ctx context.Context, materialRoot string, lookPath func(string) (string, error)) (ProbeResult, error) {
-	bwrapPath, err := lookPath("bwrap")
-	if err != nil {
+	if bwrapPath, err := lookPath("bwrap"); err != nil {
 		return ProbeResult{MaterialRoot: materialRoot, SandboxOK: false, Mode: "unverified", Detail: "bwrap not found"}, nil
-	}
-	env, err := prepareHostProbe(materialRoot)
-	if err != nil {
+	} else if env, err := prepareHostProbe(materialRoot); err != nil {
 		return ProbeResult{}, err
+	} else {
+		defer env.cleanup()
+		args := BuildBwrapArgs(BwrapOptions{
+			HomeDir: env.home, MaterialDir: env.mat, RuntimeDir: env.rt, UserHome: env.userHome,
+			Binary: "/bin/sh", Args: []string{"-c", `test ! -e "$1" && ! touch "$2/.probe-write" 2>/dev/null`, "bwrap-probe", env.secret, env.mat},
+		})
+		if out, err := exec.CommandContext(ctx, bwrapPath, args...).CombinedOutput(); err != nil {
+			return ProbeResult{MaterialRoot: materialRoot, SandboxOK: false, Mode: "bwrap", Detail: strings.TrimSpace(string(out))}, nil
+		}
+		return ProbeResult{MaterialRoot: materialRoot, SandboxOK: true, CapsZero: true, UID: os.Geteuid(), Mode: "bwrap"}, nil
 	}
-	defer env.cleanup()
-	args := BuildBwrapArgs(BwrapOptions{
-		HomeDir: env.home, MaterialDir: env.mat, RuntimeDir: env.rt, UserHome: env.userHome,
-		Binary: "/bin/sh", Args: []string{"-c", `test ! -e "$1" && ! touch "$2/.probe-write" 2>/dev/null`, "bwrap-probe", env.secret, env.mat},
-	})
-	if out, err := exec.CommandContext(ctx, bwrapPath, args...).CombinedOutput(); err != nil {
-		return ProbeResult{MaterialRoot: materialRoot, SandboxOK: false, Mode: "bwrap", Detail: strings.TrimSpace(string(out))}, nil
-	}
-	return ProbeResult{MaterialRoot: materialRoot, SandboxOK: true, CapsZero: true, UID: os.Geteuid(), Mode: "bwrap"}, nil
 }
