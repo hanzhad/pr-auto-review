@@ -48,6 +48,58 @@ func TestCheckDockerSocket(t *testing.T) {
 	}
 }
 
+func TestCheckContainerDockerSocket(t *testing.T) {
+	dir := t.TempDir()
+
+	missing := filepath.Join(dir, "missing.sock")
+	regFile := filepath.Join(dir, "present.sock")
+	if err := os.WriteFile(regFile, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	subDir := filepath.Join(dir, "dir.sock")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	link := filepath.Join(dir, "link.sock")
+	if err := os.Symlink(regFile, link); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	dangling := filepath.Join(dir, "dangling.sock")
+	if err := os.Symlink(filepath.Join(dir, "nope"), dangling); err != nil {
+		t.Fatalf("Symlink dangling: %v", err)
+	}
+
+	cases := []struct {
+		name            string
+		path            string
+		insideContainer bool
+		wantErr         bool
+	}{
+		{name: "host-missing", path: missing, insideContainer: false, wantErr: false},
+		{name: "host-file-allowed", path: regFile, insideContainer: false, wantErr: false},
+		{name: "host-dir-allowed", path: subDir, insideContainer: false, wantErr: false},
+		{name: "host-symlink-allowed", path: link, insideContainer: false, wantErr: false},
+		{name: "host-dangling-allowed", path: dangling, insideContainer: false, wantErr: false},
+		{name: "container-missing", path: missing, insideContainer: true, wantErr: false},
+		{name: "container-file-rejected", path: regFile, insideContainer: true, wantErr: true},
+		{name: "container-dir-rejected", path: subDir, insideContainer: true, wantErr: true},
+		{name: "container-symlink-rejected", path: link, insideContainer: true, wantErr: true},
+		{name: "container-dangling-rejected", path: dangling, insideContainer: true, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckContainerDockerSocket(tc.path, tc.insideContainer)
+			if tc.wantErr && err == nil {
+				t.Fatalf("CheckContainerDockerSocket(%q, %v) = nil, want error", tc.path, tc.insideContainer)
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatalf("CheckContainerDockerSocket(%q, %v) = %v, want nil", tc.path, tc.insideContainer, err)
+			}
+		})
+	}
+}
+
 func TestParseCapEffAndHasCapSetUID(t *testing.T) {
 	parseCases := []struct {
 		name    string
