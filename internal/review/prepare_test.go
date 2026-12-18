@@ -287,6 +287,9 @@ func TestPrepareEndToEndAndCleanup(t *testing.T) {
 	if !strings.Contains(prepLarge.Guidance, "READING-PLAN-BEGIN") || !strings.Contains(prepLarge.Guidance, "over the read budget") {
 		t.Fatalf("Guidance missing plan/budget sections:\n%s", prepLarge.Guidance)
 	}
+	if err := prepLarge.Cleanup(); err != nil {
+		t.Fatalf("prepLarge.Cleanup: %v", err)
+	}
 
 	// History source failure must fail Prepare (never partial history), scrub secret, and remove worktree.
 	failComments.Store(true)
