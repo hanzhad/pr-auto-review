@@ -16,14 +16,23 @@ import (
 
 const gateUID, gateGID = 10001, 10001
 
-func dropContainerPrivileges() error {
-	if os.Geteuid() != 0 {
-		return nil
+func insideContainer() bool {
+	if _, e1 := os.Stat("/.dockerenv"); e1 == nil {
+		return true
+	} else if _, e2 := os.Stat("/run/.containerenv"); e2 == nil {
+		return true
 	}
-	if _, e1 := os.Stat("/.dockerenv"); e1 != nil {
-		if _, e2 := os.Stat("/run/.containerenv"); e2 != nil {
-			return nil
+	for _, p := range []string{"/proc/1/cgroup", "/proc/self/cgroup"} {
+		if raw, _ := os.ReadFile(p); strings.Contains(strings.ToLower(string(raw)), "/docker/") || strings.Contains(strings.ToLower(string(raw)), "/docker-") || strings.Contains(strings.ToLower(string(raw)), "/kubepods") || strings.Contains(strings.ToLower(string(raw)), "/containerd") || strings.Contains(strings.ToLower(string(raw)), "/libpod") || strings.Contains(strings.ToLower(string(raw)), "/lxc/") || strings.Contains(strings.ToLower(string(raw)), "/podman") || strings.Contains(strings.ToLower(string(raw)), "/crio") {
+			return true
 		}
+	}
+	return false
+}
+
+func dropContainerPrivileges() error {
+	if os.Geteuid() != 0 || !insideContainer() {
+		return nil
 	}
 	if raw, err := os.ReadFile("/etc/passwd"); err == nil {
 		for _, line := range strings.Split(string(raw), "\n") {
@@ -43,12 +52,12 @@ func dropContainerPrivileges() error {
 }
 
 func dropToGateUID() error {
-	raw, err := os.ReadFile("/proc/self/status")
-	if err != nil {
+	if raw, err := os.ReadFile("/proc/self/status"); err != nil {
 		return err
-	}
-	if capEff, err := ParseCapEff(string(raw)); err != nil || !HasCapSetUID(capEff) {
+	} else if capEff, err := ParseCapEff(string(raw)); err != nil {
 		return fmt.Errorf("missing CAP_SETUID|CAP_SETGID (%v)", err)
+	} else if !HasCapSetUID(capEff) {
+		return fmt.Errorf("missing CAP_SETUID|CAP_SETGID (%#x)", capEff)
 	}
 	for _, sc := range [][4]uintptr{
 		{unix.SYS_PRCTL, unix.PR_SET_KEEPCAPS, 1, 0}, {unix.SYS_SETGROUPS, 0, 0, 0},

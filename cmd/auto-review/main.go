@@ -38,18 +38,24 @@ func main() {
 	if fdStr := os.Getenv("AUTO_REVIEW_ASKPASS_FD"); fdStr != "" {
 		os.Exit(runAskPass(fdStr, os.Args[1:], os.Stdout, os.Stderr))
 	}
-	err := CheckDockerSocket(filepath.Join("/var", "run", "docker.sock"))
-	if err == nil {
-		err = dropContainerPrivileges()
+	if err := CheckContainerDockerSocket(filepath.Join("/var", "run", "docker.sock"), insideContainer()); err != nil {
+		os.Exit(cli.Fail(cli.HasJSONFlag(os.Args[1:]), os.Stdout, os.Stderr, err.Error()))
 	}
-	if err != nil {
+	if err := dropContainerPrivileges(); err != nil {
 		os.Exit(cli.Fail(cli.HasJSONFlag(os.Args[1:]), os.Stdout, os.Stderr, err.Error()))
 	}
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func CheckDockerSocket(path string) error {
-	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+func CheckDockerSocket(path string) error { return CheckContainerDockerSocket(path, true) }
+
+func CheckContainerDockerSocket(path string, inside bool) error {
+	if !inside {
+		return nil
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("security perimeter violation: %s exists", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("security perimeter violation: %s (%v)", path, err)
 	}
 	return nil
