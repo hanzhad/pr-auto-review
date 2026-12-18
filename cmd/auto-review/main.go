@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	assets "github.com/hanzhad/pr-auto-review"
+	"github.com/hanzhad/pr-auto-review/internal/cli"
 )
 
 var version = "2.0.0-dev"
@@ -19,6 +20,7 @@ Usage:
   auto-review <command> [flags]
 
 Commands:
+  repo      Manage configured repositories (add, pause, resume, list)
   version   Print binary version
   probe     Verify embedded prompts and sandbox profile
   help      Show this help text
@@ -45,6 +47,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "--help", "-h", "help":
 		_, _ = io.WriteString(stdout, usageText)
 		return 0
+	case "repo":
+		return cli.RunRepo(rest, stdout, stderr)
 	case "version":
 		if err := ensureOnlyJSONFlag(rest); err != nil {
 			return fail(wantJSON, stdout, stderr, err.Error())
