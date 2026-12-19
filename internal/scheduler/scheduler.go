@@ -95,6 +95,15 @@ func ReadStatus(rtDir string) (model.StatusSnapshot, error) {
 	out.Phase, out.Active = "stopped", []model.ActiveReview{}
 	return out, nil
 }
+func (s *Scheduler) InvalidateETags() {
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
+	for _, rc := range s.repos {
+		if rc != nil {
+			rc.etag = ""
+		}
+	}
+}
 func (s *Scheduler) Tick(ctx context.Context, cfg model.Config) (model.StatusSnapshot, error) {
 	ctx = cmp.Or(ctx, context.Background())
 	s.tickMu.Lock()
@@ -229,7 +238,7 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		}
 		cached, hasCached := rc.prCache[pr.Number]
 		sameSnap := hasCached && cached.sha == pr.HeadSHA && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
-		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable && rr.Result != "error")) {
+		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable)) {
 			continue
 		}
 		revs := cached.revs
@@ -276,7 +285,7 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 				err = fmt.Errorf("worker panic: %v", r)
 			}
 		}()
-		runCtx, cancel := context.WithTimeout(ctx, to)
+		runCtx, cancel := context.WithTimeout(ctx, 4*to)
 		defer cancel()
 		req := review.RunRequest{Repo: job.r.Repo, PR: job.pr.Number, Config: cfg, Store: s.opts.Store, Forge: job.fg}
 		if s.opts.ReviewFunc != nil {
@@ -302,7 +311,7 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 		rr.Attempts = prev.Attempts + 1
 	}
 	if err != nil {
-		rr.Result, rr.Reason, rr.ErrorKind = "error", sc.Scrub(err.Error()), "review_failed"
+		rr.Result, rr.Reason, rr.ErrorKind, rr.Retryable = "error", sc.Scrub(err.Error()), "review_failed", true
 		if subErr := (*forge.SubmitError)(nil); errors.Is(err, review.ErrMalformedVerdict) {
 			rr.Result, rr.ErrorKind, rr.Retryable = "malformed_verdict", "malformed_verdict", rr.Attempts < 2
 		} else if errors.As(err, &subErr) {

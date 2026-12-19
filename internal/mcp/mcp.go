@@ -121,6 +121,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	return nil
 }
 
+const maxFrameBytes = 10 << 20
+
 func readFrame(br *bufio.Reader) ([]byte, string, error) {
 	for {
 		line, err := br.ReadString('\n')
@@ -139,20 +141,26 @@ func readFrame(br *bufio.Reader) ([]byte, string, error) {
 		if !ok || (!strings.EqualFold(key, "Content-Length") && !strings.EqualFold(key, "Content-Type")) {
 			return []byte(trimmed), "ndjson", nil
 		}
-		n := -1
+		n, hdrErr := -1, error(nil)
 		for h := trimmed; h != ""; {
 			if hk, hv, hOK := strings.Cut(h, ":"); hOK && strings.EqualFold(strings.TrimSpace(hk), "Content-Length") {
 				p, cErr := strconv.Atoi(strings.TrimSpace(hv))
 				if cErr != nil || p <= 0 {
-					return nil, "lsp", errors.New("invalid Content-Length")
+					hdrErr = cmp.Or(hdrErr, errors.New("invalid Content-Length"))
+				} else if p > maxFrameBytes {
+					hdrErr = cmp.Or(hdrErr, fmt.Errorf("Content-Length %d exceeds %d byte limit", p, maxFrameBytes))
+				} else {
+					n = p
 				}
-				n = p
 			}
 			hdr, rErr := br.ReadString('\n')
 			if rErr != nil {
 				return nil, "", rErr
 			}
 			h = strings.TrimRight(hdr, "\r\n")
+		}
+		if hdrErr != nil {
+			return nil, "lsp", hdrErr
 		}
 		if n <= 0 {
 			return nil, "lsp", errors.New("missing Content-Length")
@@ -362,13 +370,20 @@ func toolLogs(ctx context.Context, rtDir string, sc *secret.Scrubber, lines int)
 		}
 		return resOut(sc, false, fmt.Sprintf("tailed up to %d log line(s)", lines), res)
 	}
+	out := []string{}
 	_, err := os.Lstat(filepath.Join(rtDir, "daemon.log"))
-	var out []string
+	if errors.Is(err, os.ErrNotExist) {
+		return resOut(sc, false, "tailed 0 log line(s)", map[string]any{"lines": out})
+	}
 	if err == nil {
 		var lg *daemon.RotatingLog
 		if lg, err = daemon.NewRotatingLog(rtDir, daemon.DefaultMaxLogBytes); err == nil {
 			defer func() { _ = lg.Close() }()
-			out, err = lg.Tail(lines)
+			if tailed, tErr := lg.Tail(lines); tErr != nil {
+				err = tErr
+			} else if tailed != nil {
+				out = tailed
+			}
 		}
 	}
 	if err != nil {
@@ -407,16 +422,10 @@ func (s *Server) toolTick(ctx context.Context, cfg model.Config, st secret.Store
 	rtDir := cfg.Secrets.RuntimeDir
 	if daemon.IsRunning(rtDir) {
 		if !wait {
-			c, err := daemon.Dial(ctx, rtDir)
-			if err != nil {
+			var res map[string]any
+			if err := callDaemon(ctx, rtDir, min(s.opts.TickWaitMax, 15*time.Second), "tick.run", map[string]any{"wait": false}, &res); err != nil {
 				return errRes(sc, err)
 			}
-			go func() {
-				defer func() { _ = c.Close() }()
-				bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-				defer cancel()
-				_ = c.Call(bgCtx, "tick.run", nil, nil)
-			}()
 			return resOut(sc, false, "tick triggered", map[string]any{"ok": true, "triggered": true, "wait": false})
 		}
 		var snap model.StatusSnapshot
