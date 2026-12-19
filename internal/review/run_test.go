@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
@@ -19,58 +19,11 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
-type fakeForge struct {
-	pr        model.PullRequest
-	submitted []forge.SubmitReviewRequest
-	checkRuns []forge.CheckRunRequest
-	submitErr error
-	checkErr  error
-}
-
-func (f *fakeForge) Name() string { return "github-app" }
-func (f *fakeForge) WhoAmI(context.Context) (model.Identity, error) {
-	return model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true}, nil
-}
-func (f *fakeForge) GitToken(context.Context) (string, error) { return "fake-git-tok", nil }
-func (f *fakeForge) GetPR(context.Context, string, int) (model.PullRequest, error) {
-	return f.pr, nil
-}
-func (f *fakeForge) GetCIStatus(context.Context, string, string) (model.CIStatus, error) {
-	return model.CIStatus{State: model.CISettled}, nil
-}
-func (f *fakeForge) ListReviews(context.Context, string, int) ([]model.Review, error) {
-	return nil, nil
-}
-func (f *fakeForge) ListReviewComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-func (f *fakeForge) ListIssueComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-func (f *fakeForge) Health(context.Context, string) error { return nil }
-func (f *fakeForge) SubmitReview(_ context.Context, _ string, _ int, req forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
-	f.submitted = append(f.submitted, req)
-	if f.submitErr != nil {
-		return forge.SubmitReviewResult{}, f.submitErr
-	}
-	ev := "COMMENT"
-	switch req.Verdict.Kind {
-	case model.VerdictClean:
-		ev = "APPROVE"
-	case model.VerdictFindings:
-		ev = "REQUEST_CHANGES"
-	}
-	return forge.SubmitReviewResult{EventPosted: ev, HTTPStatus: 200}, nil
-}
-func (f *fakeForge) PublishCheckRun(_ context.Context, _ string, req forge.CheckRunRequest) error {
-	f.checkRuns = append(f.checkRuns, req)
-	return f.checkErr
-}
-func (f *fakeForge) ListOpenPRs(context.Context, string, forge.ListOptions, string) (forge.PRListResult, error) {
-	return forge.PRListResult{}, nil
-}
-func (f *fakeForge) OnlyBaseMergesSince(context.Context, string, string, string, string) (bool, error) {
-	return false, nil
+func newReviewFakeForge(pr model.PullRequest) *forgetest.FakeForge {
+	fg := forgetest.NewFakeForge(model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true})
+	fg.DefaultCI = model.CISettled
+	fg.PR = pr
+	return fg
 }
 
 func initCustomBareFixture(t *testing.T, baseFiles, prFiles map[string]string) (bareDir, headSHA string) {
@@ -149,9 +102,9 @@ func TestRunFindingsReadingPlanScopeFooterAndCheckRun(t *testing.T) {
 	tmp := t.TempDir()
 	cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
 
-	fg := &fakeForge{pr: model.PullRequest{
+	fg := newReviewFakeForge(model.PullRequest{
 		Number: 7, Title: "Test PR", Author: "pr-author", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
-	}}
+	})
 	rawReview := strings.Join([]string{
 		"Preamble prose that must be discarded.",
 		"READING-PLAN-BEGIN",
@@ -205,11 +158,11 @@ func TestRunFindingsReadingPlanScopeFooterAndCheckRun(t *testing.T) {
 		!res.CheckRunPosted || res.CheckConclusion != "failure" {
 		t.Fatalf("unexpected RunResult: %+v", res)
 	}
-	if len(fg.submitted) != 1 || len(fg.checkRuns) != 1 {
-		t.Fatalf("submitted=%d checkRuns=%d, want 1/1", len(fg.submitted), len(fg.checkRuns))
+	if len(fg.Submitted) != 1 || len(fg.CheckRuns) != 1 {
+		t.Fatalf("submitted=%d checkRuns=%d, want 1/1", len(fg.Submitted), len(fg.CheckRuns))
 	}
 
-	body := fg.submitted[0].Body
+	body := fg.Submitted[0].Body
 	for _, forbidden := range []string{"Preamble prose", "READING-PLAN-BEGIN", "AUTO-REVIEW-BEGIN"} {
 		if strings.Contains(body, forbidden) {
 			t.Fatalf("posted body retained %q:\n%s", forbidden, body)
@@ -230,7 +183,7 @@ func TestRunFindingsReadingPlanScopeFooterAndCheckRun(t *testing.T) {
 	if err != nil || mark.Version != 1 || mark.Tool != "auto-review" || mark.SHA != headSHA || mark.Verdict != "findings" || mark.Findings != 1 {
 		t.Fatalf("unexpected MachineMark: %+v (err=%v)", mark, err)
 	}
-	cr := fg.checkRuns[0]
+	cr := fg.CheckRuns[0]
 	if cr.HeadSHA != headSHA || cr.Status != "completed" || cr.Conclusion != "failure" || cr.Name != "auto-review" {
 		t.Fatalf("unexpected CheckRunRequest: %+v", cr)
 	}
@@ -243,9 +196,9 @@ func TestRunCleanAndCheckRunToggle(t *testing.T) {
 		t.Run(fmt.Sprintf("publish_check_run=%v", pub), func(t *testing.T) {
 			tmp := t.TempDir()
 			cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
-			fg := &fakeForge{pr: model.PullRequest{
+			fg := newReviewFakeForge(model.PullRequest{
 				Number: 7, Title: "Clean PR", Author: "dev", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
-			}}
+			})
 			h := &harnesstest.FakeHarness{Out: harness.ReviewOutput{
 				RawResult: "thinking...\nAUTO-REVIEW-BEGIN\n**No findings.** — looks clean.\n", OutputTokens: 15,
 			}}
@@ -256,19 +209,19 @@ func TestRunCleanAndCheckRunToggle(t *testing.T) {
 			if err != nil {
 				t.Fatalf("review.Run: %v", err)
 			}
-			if res.Verdict.Kind != model.VerdictClean || res.CheckRunPosted != pub || len(fg.submitted) != 1 {
-				t.Fatalf("unexpected result: %+v submitted=%d", res, len(fg.submitted))
+			if res.Verdict.Kind != model.VerdictClean || res.CheckRunPosted != pub || len(fg.Submitted) != 1 {
+				t.Fatalf("unexpected result: %+v submitted=%d", res, len(fg.Submitted))
 			}
-			mark, err := prompt.ParseMachineMark(fg.submitted[0].Body)
+			mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
 			if err != nil || mark.Verdict != "clean" || mark.Findings != 0 || mark.SHA != headSHA {
 				t.Fatalf("unexpected MachineMark: %+v (err=%v)", mark, err)
 			}
 			if pub {
-				if len(fg.checkRuns) != 1 || fg.checkRuns[0].Conclusion != "success" || fg.checkRuns[0].HeadSHA != headSHA {
-					t.Fatalf("unexpected CheckRuns: %+v", fg.checkRuns)
+				if len(fg.CheckRuns) != 1 || fg.CheckRuns[0].Conclusion != "success" || fg.CheckRuns[0].HeadSHA != headSHA {
+					t.Fatalf("unexpected CheckRuns: %+v", fg.CheckRuns)
 				}
-			} else if len(fg.checkRuns) != 0 {
-				t.Fatalf("expected 0 check runs when publish_check_run=false, got %+v", fg.checkRuns)
+			} else if len(fg.CheckRuns) != 0 {
+				t.Fatalf("expected 0 check runs when publish_check_run=false, got %+v", fg.CheckRuns)
 			}
 			assertRunCleanup(t, matRoot, cloneRoot)
 		})
@@ -288,9 +241,9 @@ func TestRunMalformedVerdictNeverPosts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
 			cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
-			fg := &fakeForge{pr: model.PullRequest{
+			fg := newReviewFakeForge(model.PullRequest{
 				Number: 7, Title: "Malformed", Author: "dev", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
-			}}
+			})
 			h := &harnesstest.FakeHarness{Out: harness.ReviewOutput{RawResult: tc.raw, OutputTokens: 10}}
 
 			res, err := review.Run(context.Background(), review.RunRequest{
@@ -303,8 +256,8 @@ func TestRunMalformedVerdictNeverPosts(t *testing.T) {
 			if res.Verdict.Kind != model.VerdictMalformed {
 				t.Fatalf("Verdict.Kind = %q, want malformed", res.Verdict.Kind)
 			}
-			if len(fg.submitted) != 0 || len(fg.checkRuns) != 0 {
-				t.Fatalf("malformed verdict must not submit review or check run (sub=%d chk=%d)", len(fg.submitted), len(fg.checkRuns))
+			if len(fg.Submitted) != 0 || len(fg.CheckRuns) != 0 {
+				t.Fatalf("malformed verdict must not submit review or check run (sub=%d chk=%d)", len(fg.Submitted), len(fg.CheckRuns))
 			}
 			assertRunCleanup(t, matRoot, cloneRoot)
 		})
@@ -342,9 +295,9 @@ func TestRunSkipIfOnlyAndGeneratedOnly(t *testing.T) {
 			cfg := baseRunConfig(rtDir, true)
 			cfg.Defaults.SkipIfOnly = tc.skipIfOnly
 
-			fg := &fakeForge{pr: model.PullRequest{
+			fg := newReviewFakeForge(model.PullRequest{
 				Number: 7, Title: tc.name, Author: "dev", HeadSHA: headSHA, HeadRef: "feat/run-test", BaseRef: "v2",
-			}}
+			})
 			h := &harnesstest.FakeHarness{}
 			res, err := review.Run(context.Background(), review.RunRequest{
 				Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
@@ -359,15 +312,15 @@ func TestRunSkipIfOnlyAndGeneratedOnly(t *testing.T) {
 			if res.Verdict.Kind != tc.wantKind {
 				t.Fatalf("Verdict.Kind = %q, want %q", res.Verdict.Kind, tc.wantKind)
 			}
-			if len(fg.submitted) != 1 || fg.submitted[0].Verdict.Kind != tc.wantKind {
-				t.Fatalf("expected SubmitReview with %q, got %+v", tc.wantKind, fg.submitted)
+			if len(fg.Submitted) != 1 || fg.Submitted[0].Verdict.Kind != tc.wantKind {
+				t.Fatalf("expected SubmitReview with %q, got %+v", tc.wantKind, fg.Submitted)
 			}
-			mark, err := prompt.ParseMachineMark(fg.submitted[0].Body)
+			mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
 			if err != nil || mark.Verdict != "clean" || mark.Findings != 0 || mark.SHA != headSHA {
 				t.Fatalf("unexpected skipped MachineMark: %+v (err=%v)", mark, err)
 			}
-			if len(fg.checkRuns) != 1 || fg.checkRuns[0].Conclusion != "neutral" || fg.checkRuns[0].HeadSHA != headSHA {
-				t.Fatalf("expected neutral check run, got %+v", fg.checkRuns)
+			if len(fg.CheckRuns) != 1 || fg.CheckRuns[0].Conclusion != "neutral" || fg.CheckRuns[0].HeadSHA != headSHA {
+				t.Fatalf("expected neutral check run, got %+v", fg.CheckRuns)
 			}
 			assertRunCleanup(t, matRoot, cloneRoot)
 		})
@@ -391,9 +344,9 @@ func TestRunLatchesAuthFaultAndScrubs(t *testing.T) {
 		"claude": {Kind: "claude-code", TokenSecret: "claude-oauth"},
 	}
 
-	fg := &fakeForge{pr: model.PullRequest{
+	fg := newReviewFakeForge(model.PullRequest{
 		Number: 7, Title: "Auth fault", Author: "dev", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
-	}}
+	})
 	h := &harnesstest.FakeHarness{
 		Store: store,
 		Err:   fmt.Errorf("%w: status 401 unauthorized token=%s", model.ErrAuthFault, oauthTok),
@@ -409,7 +362,7 @@ func TestRunLatchesAuthFaultAndScrubs(t *testing.T) {
 	if strings.Contains(err.Error(), oauthTok) {
 		t.Fatalf("Run error leaked secret: %q", err.Error())
 	}
-	if len(fg.submitted) != 0 || len(fg.checkRuns) != 0 {
+	if len(fg.Submitted) != 0 || len(fg.CheckRuns) != 0 {
 		t.Fatalf("auth fault must not submit review or check run")
 	}
 

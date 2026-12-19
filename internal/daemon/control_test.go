@@ -19,6 +19,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
@@ -78,8 +79,8 @@ func TestControlSockPermissionsAllowlistAndClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FormatReviewWithMark: %v", err)
 	}
-	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
-	fg.reviewsByPR[1] = []model.Review{{ID: 11, Author: "bot[bot]", CommitID: "sha1", State: "APPROVED", Body: mark}}
+	fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+	fg.ReviewsByPR[1] = []model.Review{{ID: 11, Author: "bot[bot]", CommitID: "sha1", State: "APPROVED", Body: mark}}
 
 	evCh := make(chan daemon.Event, 32)
 	opts := daemon.Options{
@@ -270,9 +271,9 @@ func TestControlSockSecretSyncETagAndNoLeak(t *testing.T) {
 		}
 
 		fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-		fg.etag = `"etag-ctl"`
-		fg.notModified = true
-		fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+		fg.ETag = `"etag-ctl"`
+		fg.NotModified = true
+		fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
 
 		evCh := make(chan daemon.Event, 16)
 		d, err := daemon.New(daemon.Options{
@@ -313,9 +314,9 @@ func TestControlSockSecretSyncETagAndNoLeak(t *testing.T) {
 		if err := client.Call(dCtx, "tick.run", nil, &snap); err != nil {
 			t.Fatalf("tick.run 2: %v", err)
 		}
-		fg.mu.Lock()
-		was304, inm := fg.lastWas304, fg.lastIfNoneMatch
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		was304, inm := fg.LastWas304, fg.LastIfNoneMatch
+		fg.Mu.Unlock()
 		if !was304 || inm != `"etag-ctl"` {
 			t.Fatalf("expected 304 before rotation, got was304=%v inm=%q", was304, inm)
 		}
@@ -326,9 +327,9 @@ func TestControlSockSecretSyncETagAndNoLeak(t *testing.T) {
 		if err := client.Call(dCtx, "tick.run", nil, &snap); err != nil {
 			t.Fatalf("tick.run after secret.set: %v", err)
 		}
-		fg.mu.Lock()
-		was304, inm = fg.lastWas304, fg.lastIfNoneMatch
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		was304, inm = fg.LastWas304, fg.LastIfNoneMatch
+		fg.Mu.Unlock()
 		if was304 || inm != "" {
 			t.Fatalf("secret.set over control.sock must invalidate ETag: got was304=%v inm=%q", was304, inm)
 		}
@@ -447,8 +448,8 @@ func TestControlSockTickMuSerialization(t *testing.T) {
 	}
 
 	fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
-	fg.onListOpen = func() {
+	fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+	fg.OnListOpen = func() {
 		track()
 		defer inFlight.Add(-1)
 		firstOnce.Do(func() {
@@ -456,7 +457,7 @@ func TestControlSockTickMuSerialization(t *testing.T) {
 			<-release
 		})
 	}
-	fg.onGetPR = func() {
+	fg.OnGetPR = func() {
 		track()
 		defer inFlight.Add(-1)
 	}
@@ -702,7 +703,7 @@ func TestClientCloseReadErrRace(t *testing.T) {
 	t.Cleanup(unblock)
 
 	fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.onListOpen = func() {
+	fg.OnListOpen = func() {
 		if blockRPC.Load() {
 			enteredOnce.Do(func() { close(entered) })
 			<-release
@@ -770,83 +771,10 @@ func TestClientCloseReadErrRace(t *testing.T) {
 	<-runDone
 }
 
-type controlFakeForge struct {
-	mu              sync.Mutex
-	identity        model.Identity
-	prs             []model.PullRequest
-	etag            string
-	notModified     bool
-	reviewsByPR     map[int][]model.Review
-	listOpenCalls   int
-	lastIfNoneMatch string
-	lastWas304      bool
-	onListOpen      func()
-	onGetPR         func()
-}
-
-func newControlFakeForge(id model.Identity) *controlFakeForge {
-	return &controlFakeForge{identity: id, reviewsByPR: map[int][]model.Review{}}
-}
-
-func (f *controlFakeForge) Name() string                                   { return "github-app" }
-func (f *controlFakeForge) WhoAmI(context.Context) (model.Identity, error) { return f.identity, nil }
-func (f *controlFakeForge) GitToken(context.Context) (string, error)       { return "tok", nil }
-func (f *controlFakeForge) Health(context.Context, string) error           { return nil }
-func (f *controlFakeForge) GetCIStatus(context.Context, string, string) (model.CIStatus, error) {
-	return model.CIStatus{State: model.CISettled}, nil
-}
-func (f *controlFakeForge) ListReviewComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-func (f *controlFakeForge) ListIssueComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-func (f *controlFakeForge) SubmitReview(context.Context, string, int, forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
-	return forge.SubmitReviewResult{EventPosted: "APPROVE", HTTPStatus: 200}, nil
-}
-func (f *controlFakeForge) PublishCheckRun(context.Context, string, forge.CheckRunRequest) error {
-	return nil
-}
-func (f *controlFakeForge) OnlyBaseMergesSince(context.Context, string, string, string, string) (bool, error) {
-	return false, nil
-}
-func (f *controlFakeForge) GetPR(_ context.Context, _ string, pr int) (model.PullRequest, error) {
-	f.mu.Lock()
-	cb := f.onGetPR
-	prs := append([]model.PullRequest(nil), f.prs...)
-	f.mu.Unlock()
-	if cb != nil {
-		cb()
-	}
-	for _, p := range prs {
-		if p.Number == pr {
-			return p, nil
-		}
-	}
-	return model.PullRequest{}, fmt.Errorf("pr %d not found", pr)
-}
-func (f *controlFakeForge) ListReviews(_ context.Context, _ string, pr int) ([]model.Review, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]model.Review(nil), f.reviewsByPR[pr]...), nil
-}
-func (f *controlFakeForge) ListOpenPRs(_ context.Context, _ string, _ forge.ListOptions, etag string) (forge.PRListResult, error) {
-	f.mu.Lock()
-	cb := f.onListOpen
-	f.listOpenCalls++
-	f.lastIfNoneMatch = etag
-	hit304 := f.notModified && etag != "" && etag == f.etag
-	f.lastWas304 = hit304
-	curETag := f.etag
-	prs := append([]model.PullRequest(nil), f.prs...)
-	f.mu.Unlock()
-	if cb != nil {
-		cb()
-	}
-	if hit304 {
-		return forge.PRListResult{ETag: curETag, NotModified: true}, nil
-	}
-	return forge.PRListResult{PRs: prs, ETag: curETag}, nil
+func newControlFakeForge(id model.Identity) *forgetest.FakeForge {
+	fg := forgetest.NewFakeForge(id)
+	fg.DefaultCI = model.CISettled
+	return fg
 }
 
 func shortTmpDir(t *testing.T, pattern string) string {
@@ -946,7 +874,7 @@ func TestControlSockAsyncTickRun(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	var enteredOnce, releaseOnce sync.Once
 	fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.onListOpen = func() {
+	fg.OnListOpen = func() {
 		if blockTick.Load() {
 			enteredOnce.Do(func() { close(entered) })
 			<-release

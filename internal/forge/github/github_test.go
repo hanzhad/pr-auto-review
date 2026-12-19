@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
@@ -569,14 +570,20 @@ func TestRejectQueryAndFragmentInRepoSlug(t *testing.T) {
 		t.Fatalf("github.New: %v", err)
 	}
 
-	for _, badRepo := range []string{"acme/api?state=open", "acme/api#frag"} {
+	for _, badRepo := range []string{"acme/api?state=open", "acme/api#frag", "acme/../evil"} {
 		t.Run(badRepo, func(t *testing.T) {
 			before := hits.Load()
 			if _, err := f.GetPR(ctx, badRepo, 7); err == nil {
 				t.Fatalf("GetPR(%q) expected validation error, got nil", badRepo)
 			}
+			if _, err := f.ListOpenPRs(ctx, badRepo, forge.ListOptions{}, ""); err == nil {
+				t.Fatalf("ListOpenPRs(%q) expected validation error, got nil", badRepo)
+			}
+			if _, err := f.ListReviews(ctx, badRepo, 7); err == nil {
+				t.Fatalf("ListReviews(%q) expected validation error, got nil", badRepo)
+			}
 			if got := hits.Load(); got != before {
-				t.Fatalf("GetPR(%q) hit HTTP server %d time(s) before validation failed", badRepo, got-before)
+				t.Fatalf("forge(%q) hit HTTP server %d time(s) before validation failed", badRepo, got-before)
 			}
 
 			before = hits.Load()
@@ -588,4 +595,64 @@ func TestRejectQueryAndFragmentInRepoSlug(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGitHubPATContractExpectations(t *testing.T) {
+	ctx := context.Background()
+	tok := syntheticPAT("PatCtr1234")
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/user" {
+			_, _ = w.Write([]byte(`{"login":"alice","type":"User"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	st := newTestStore(t, "gh-pat", tok)
+	fg, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+	if fg.Name() != "github-pat" {
+		t.Fatalf("Name() = %q, want github-pat", fg.Name())
+	}
+	before := hits.Load()
+	if ok, err := fg.OnlyBaseMergesSince(ctx, "acme/api", "v2", "same111", "same111"); err != nil || ok || hits.Load() != before {
+		t.Fatalf("OnlyBaseMergesSince(same SHA) = (%v, %v) hits=%d, want (false, nil, 0)", ok, err, hits.Load()-before)
+	}
+	if err := fg.PublishCheckRun(ctx, "acme/api", forge.CheckRunRequest{HeadSHA: "sha1", Name: "auto-review"}); err == nil {
+		t.Fatal("github-pat PublishCheckRun expected error")
+	}
+}
+
+func TestGitHubPATContract(t *testing.T) {
+	tok1, tok2 := syntheticPAT("a"), syntheticPAT("b")
+	var st *secret.MemoryStore
+	forgetest.RunContract(t, forgetest.ContractConfig{
+		Name:                          "github-pat",
+		SupportsCheckRun:              false,
+		SupportsSelfPRCommentFallback: true,
+		ExpectedLogin:                 "alice",
+		ExpectedGitToken:              tok1,
+		SecretValues:                  []string{tok1, tok2},
+		NewAdapter: func(t *testing.T, srv *forgetest.FixtureServer) forge.Forge {
+			st = newTestStore(t, "gh-pat", tok1)
+			fg, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+			if err != nil {
+				t.Fatalf("github.New: %v", err)
+			}
+			return fg
+		},
+		RotateSecret: func(t *testing.T, srv *forgetest.FixtureServer) (string, string) {
+			if err := st.Set(context.Background(), "gh-pat", []byte(tok2)); err != nil {
+				t.Fatalf("store.Set: %v", err)
+			}
+			srv.SetAuth("bob", "", tok2)
+			return "bob", tok2
+		},
+	})
 }
