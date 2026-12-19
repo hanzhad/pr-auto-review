@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,18 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
+
+func defaultStatUID(info fs.FileInfo) (uint32, bool) {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st != nil {
+		return st.Uid, true
+	}
+	return 0, false
+}
+
+func defaultCheckHomeAsRV(homeDir string) error {
+	_, err := runRVHelper(nil, `[ ! -L "$1" ] && { [ ! -e "$1" ] || [ -d "$1" ]; }`, "check-home-rv", homeDir)
+	return err
+}
 
 func defaultCapEff() (uint64, error) {
 	raw, err := os.ReadFile("/proc/self/status")
@@ -118,7 +131,7 @@ func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
 		_ = os.RemoveAll(req.HomeDir)
 	}()
 	const nosymSH = `ok(){ c="$h"; o="$IFS"; IFS=/; for x in $1; do c="$c/$x"; [ ! -L "$c" ] || { IFS="$o"; return 1; }; done; IFS="$o"; }`
-	seedScript := "set -euf\numask 077\nh=\"$1\"\nmkdir -p \"$h/tmp\" && chmod 0700 \"$h\" \"$h/tmp\"\n" + nosymSH + "\n" +
+	seedScript := "set -euf\numask 077\nh=\"$1\"\n[ ! -L \"$h\" ] && mkdir -p \"$h/tmp\" && chmod 0700 \"$h\" \"$h/tmp\"\n" + nosymSH + "\n" +
 		`while IFS= read -r l && IFS= read -r m && IFS= read -r b; do ok "$l"; p="$h/$l"; mkdir -p "$(dirname "$p")"; [ -z "$b" ] && : > "$p" || printf %s "$b" | base64 -d > "$p"; chmod "$m" "$p"; done`
 	var in bytes.Buffer
 	for _, sf := range req.SeedFiles {
