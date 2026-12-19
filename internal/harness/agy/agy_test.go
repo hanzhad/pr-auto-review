@@ -2,9 +2,11 @@ package agy_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -502,4 +504,182 @@ func TestAgyHarnessContract(t *testing.T) {
 		ExpectedArgSubstrings: []string{"--model", "gemini-4-hydrogen-high", "--output-format", "json"},
 		SecretValues:          []string{oauthSec},
 	})
+}
+
+func TestAgyExecuteRealEnvelopes(t *testing.T) {
+	ctx := context.Background()
+
+	successCases := []struct {
+		name           string
+		stdout         string
+		wantResult     string
+		wantMinTokens  int
+		wantExactToken int
+	}{
+		{
+			name:           "response-with-usage-output-tokens",
+			stdout:         `{"response":"**No findings.**","usage":{"output_tokens":42}}`,
+			wantResult:     "**No findings.**",
+			wantExactToken: 42,
+		},
+		{
+			name:           "result-field-with-usage-output-tokens",
+			stdout:         `{"result":"**No findings.**","usage":{"output_tokens":18}}`,
+			wantResult:     "**No findings.**",
+			wantExactToken: 18,
+		},
+		{
+			name:          "response-without-usage-or-stats",
+			stdout:        `{"response":"**No findings.**"}`,
+			wantResult:    "**No findings.**",
+			wantMinTokens: 1,
+		},
+	}
+
+	for _, tc := range successCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &harnesstest.StubRunner{}
+			stub.SetExec(sandbox.RunResult{Stdout: []byte(tc.stdout)}, nil)
+			h, err := agy.New(model.AuthProfile{Kind: "agy"}, secret.NewMemoryStore(), "", stub)
+			if err != nil {
+				t.Fatalf("agy.New: %v", err)
+			}
+			rm, err := h.ResolveModel("")
+			if err != nil {
+				t.Fatalf("ResolveModel: %v", err)
+			}
+			out, err := h.Execute(ctx, harness.InvocationRequest{
+				Model:      rm,
+				Task:       "Review PR #14",
+				WorkDir:    "/tmp/work-real-env",
+				HomeDir:    "/tmp/home-real-env",
+				RuntimeDir: "/tmp/rt-real-env",
+			})
+			if err != nil {
+				t.Fatalf("Execute(%s) error: %v", tc.name, err)
+			}
+			if out.RawResult != tc.wantResult {
+				t.Fatalf("RawResult = %q, want %q", out.RawResult, tc.wantResult)
+			}
+			if tc.wantExactToken > 0 && out.OutputTokens != tc.wantExactToken {
+				t.Fatalf("OutputTokens = %d, want %d", out.OutputTokens, tc.wantExactToken)
+			}
+			if tc.wantMinTokens > 0 && out.OutputTokens < tc.wantMinTokens {
+				t.Fatalf("OutputTokens = %d, want >= %d", out.OutputTokens, tc.wantMinTokens)
+			}
+		})
+	}
+
+	emptyCases := []struct {
+		name   string
+		stdout string
+	}{
+		{name: "empty-object", stdout: `{}`},
+		{name: "whitespace-response-with-usage", stdout: `{"response":"   \n\t  ","usage":{"output_tokens":10}}`},
+		{name: "whitespace-result-with-stats", stdout: `{"result":"  \t ","stats":{"outputTokens":7}}`},
+	}
+
+	for _, tc := range emptyCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := &harnesstest.StubRunner{}
+			stub.SetExec(sandbox.RunResult{Stdout: []byte(tc.stdout)}, nil)
+			h, err := agy.New(model.AuthProfile{Kind: "agy"}, secret.NewMemoryStore(), "", stub)
+			if err != nil {
+				t.Fatalf("agy.New: %v", err)
+			}
+			rm, err := h.ResolveModel("")
+			if err != nil {
+				t.Fatalf("ResolveModel: %v", err)
+			}
+			_, err = h.Execute(ctx, harness.InvocationRequest{
+				Model:      rm,
+				Task:       "Review PR #14",
+				WorkDir:    "/tmp/work-empty",
+				HomeDir:    "/tmp/home-empty",
+				RuntimeDir: "/tmp/rt-empty",
+			})
+			if err == nil || !strings.Contains(err.Error(), "agy: empty output") {
+				t.Fatalf("Execute(%s) err = %v, want error containing %q", tc.name, err, "agy: empty output")
+			}
+		})
+	}
+}
+
+func TestAgySettingsJSON(t *testing.T) {
+	ctx := context.Background()
+	stub := &harnesstest.StubRunner{}
+	stub.SetExec(sandbox.RunResult{
+		Stdout: []byte(`{"response":"**No findings.**","usage":{"output_tokens":12}}`),
+	}, nil)
+
+	h, err := agy.New(model.AuthProfile{Kind: "agy"}, secret.NewMemoryStore(), "", stub)
+	if err != nil {
+		t.Fatalf("agy.New: %v", err)
+	}
+	rm, err := h.ResolveModel("")
+	if err != nil {
+		t.Fatalf("ResolveModel: %v", err)
+	}
+	workDir := "/tmp/work-settings-check"
+	homeDir := "/tmp/home-settings-check"
+	if _, err := h.Execute(ctx, harness.InvocationRequest{
+		Model:      rm,
+		Task:       "Review PR #14",
+		WorkDir:    workDir,
+		HomeDir:    homeDir,
+		RuntimeDir: "/tmp/rt-settings-check",
+	}); err != nil {
+		t.Fatalf("Execute: %v", err)
+	}
+
+	captured, _, ok := stub.LastExec()
+	if !ok {
+		t.Fatal("expected captured execution request")
+	}
+	seed, exists := captured.SeedFiles[".gemini/antigravity-cli/settings.json"]
+	if !exists {
+		t.Fatal("SeedFiles missing .gemini/antigravity-cli/settings.json")
+	}
+
+	var cfg struct {
+		TrustedWorkspaces []string `json:"trustedWorkspaces"`
+		ToolPermission    string   `json:"toolPermission"`
+		Permissions       struct {
+			Allow []string `json:"allow"`
+			Deny  []string `json:"deny"`
+		} `json:"permissions"`
+	}
+	if err := json.Unmarshal(seed.Content, &cfg); err != nil {
+		t.Fatalf("unmarshal settings.json: %v (raw=%s)", err, string(seed.Content))
+	}
+	if !slices.Equal(cfg.TrustedWorkspaces, []string{workDir}) {
+		t.Fatalf("trustedWorkspaces = %v, want [%q]", cfg.TrustedWorkspaces, workDir)
+	}
+	if cfg.ToolPermission != "request-review" {
+		t.Fatalf("toolPermission = %q, want %q", cfg.ToolPermission, "request-review")
+	}
+	if !slices.Contains(cfg.Permissions.Allow, "read_file("+workDir+")") {
+		t.Fatalf("permissions.allow = %v, missing read_file(%s)", cfg.Permissions.Allow, workDir)
+	}
+	if len(cfg.Permissions.Deny) == 0 {
+		t.Fatal("permissions.deny expected non-empty")
+	}
+}
+
+func TestAgyRealCLIFlags(t *testing.T) {
+	bin, err := exec.LookPath("agy")
+	if err != nil {
+		t.Logf("agy binary not in PATH (%v); real CLI flag check inactive", err)
+		return
+	}
+	out, err := exec.Command(bin, "--help").CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s --help failed: %v\n%s", bin, err, string(out))
+	}
+	helpText := string(out)
+	for _, flag := range []string{"-p", "--model", "--effort", "--disable-slash-commands", "--output-format"} {
+		if !strings.Contains(helpText, flag) {
+			t.Fatalf("agy --help output missing flag %q:\n%s", flag, helpText)
+		}
+	}
 }
