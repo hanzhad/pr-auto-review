@@ -12,7 +12,9 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/claudecode"
+	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -305,3 +307,40 @@ func TestClaudeCodeContractExpectations(t *testing.T) {
 	}
 }
 
+func TestClaudeCodeHarnessContract(t *testing.T) {
+	oauthSec := "claude-contract-oauth-" + strings.Repeat("C7", 8)
+
+	harnesstest.RunContract(t, harnesstest.ContractConfig{
+		Name:            "claude-code",
+		ExpectedAliases: []string{"claude"},
+		DefaultModel:    "sonnet",
+		InvalidModel:    "invalid-claude-model",
+		NewAdapter: func(t *testing.T, r sandbox.Runner, store secret.Store) harness.Harness {
+			if err := store.Set(context.Background(), "claude-oauth", []byte(oauthSec)); err != nil {
+				t.Fatalf("store.Set: %v", err)
+			}
+			h, err := claudecode.New(model.AuthProfile{Kind: "claude-code", TokenSecret: "claude-oauth"}, store, "", r)
+			if err != nil {
+				t.Fatalf("claudecode.New: %v", err)
+			}
+			return h
+		},
+		SeedSuccess: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout: []byte(`{"type":"result","subtype":"success","is_error":false,"result":"**No findings.** — clean\n","total_cost_usd":0.02,"usage":{"output_tokens":120}}`),
+			}, nil)
+		},
+		SeedAuthFault: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout:   []byte(fmt.Sprintf(`{"type":"result","is_error":true,"api_error_status":401,"result":"unauthorized %s"}`, oauthSec)),
+				Stderr:   []byte("token=" + oauthSec),
+				ExitCode: 1,
+			}, errors.New("exit status 1"))
+		},
+		ExpectedExtraEnv:      []string{"CLAUDE_CODE_OAUTH_TOKEN=" + oauthSec},
+		ExpectedStripEnv:      []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY"},
+		ExpectedArgSubstrings: []string{"--model", "sonnet", "--output-format", "json"},
+		SecretValues:          []string{oauthSec},
+		ExpectCost:            true,
+	})
+}

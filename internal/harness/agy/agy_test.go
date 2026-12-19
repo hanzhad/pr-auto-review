@@ -12,7 +12,9 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/agy"
+	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -461,3 +463,43 @@ func TestAgyContractExpectations(t *testing.T) {
 	}
 }
 
+func TestAgyHarnessContract(t *testing.T) {
+	oauthSec := "agy-contract-oauth-" + strings.Repeat("K4", 8)
+
+	harnesstest.RunContract(t, harnesstest.ContractConfig{
+		Name:            "agy",
+		ExpectedAliases: []string{"antigravity"},
+		DefaultModel:    "auto",
+		InvalidModel:    "invalid-agy-model",
+		NewAdapter: func(t *testing.T, r sandbox.Runner, store secret.Store) harness.Harness {
+			if err := store.Set(context.Background(), "agy-oauth", []byte(oauthSec)); err != nil {
+				t.Fatalf("store.Set: %v", err)
+			}
+			h, err := agy.New(model.AuthProfile{Kind: "agy", TokenSecret: "agy-oauth"}, store, "", r)
+			if err != nil {
+				t.Fatalf("agy.New: %v", err)
+			}
+			return h
+		},
+		SeedSuccess: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout: []byte(`{"response":"**No findings.** — clean\n","stats":{"outputTokens":120}}`),
+			}, nil)
+		},
+		SeedAuthFault: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout:   []byte(fmt.Sprintf(`{"error":{"type":"AuthError","code":401,"message":"unauthorized %s"}}`, oauthSec)),
+				Stderr:   []byte("token=" + oauthSec),
+				ExitCode: 1,
+			}, errors.New("exit status 1"))
+		},
+		ExpectedStripEnv: []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "LINEAR_API_KEY"},
+		ExpectedSeedFiles: []string{
+			".gemini/antigravity-cli/settings.json",
+			".gemini/antigravity-cli/antigravity-oauth-token",
+		},
+		ExpectedHarvestFiles:  []string{".gemini/antigravity-cli/antigravity-oauth-token"},
+		ExpectedArgSubstrings: []string{"--model", "gemini-4-hydrogen-high", "--output-format", "json"},
+		SecretValues:          []string{oauthSec},
+	})
+}
