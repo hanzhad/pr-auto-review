@@ -684,3 +684,55 @@ func TestSchedulerRoundRobinCursorConcurrencyIsolationAndStatusLock(t *testing.T
 		}
 	})
 }
+
+func TestSchedulerSkipsAgyLatchedFaultByResolvedModelID(t *testing.T) {
+	ctx := context.Background()
+	rtDir := filepath.Join(t.TempDir(), "rt")
+	st := secret.NewMemoryStore()
+	if err := st.Set(ctx, "agy-oauth", []byte("agy-oauth-one-123456")); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+
+	fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+	fg.prs = []model.PullRequest{
+		{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2", UpdatedAt: time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)},
+	}
+
+	var dispatched atomic.Int32
+	sched := scheduler.New(scheduler.Options{
+		Store:         st,
+		AvailMemoryMB: func() (int, bool) { return 8192, true },
+		ForgeFactory:  func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) { return fg, nil },
+		ReviewFunc: func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+			dispatched.Add(1)
+			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "sha1", Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
+		},
+	})
+
+	cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api", Harness: "agy", HarnessAuth: "agy", Model: "sonnet"})
+	cfg.Auth["agy"] = model.AuthProfile{Kind: "agy", TokenSecret: "agy-oauth"}
+
+	credKey := harness.CredKey("agy-oauth", st)
+	if err := harness.LatchFault(rtDir, "agy", "claude-sonnet-5-5-medium", credKey, "auth failed", nil); err != nil {
+		t.Fatalf("LatchFault: %v", err)
+	}
+
+	if _, err := sched.Tick(ctx, cfg); err != nil {
+		t.Fatalf("Tick(faulted): %v", err)
+	}
+	if dispatched.Load() != 0 {
+		t.Fatalf("expected 0 reviews dispatched while agy fault latched under resolved model ID, got %d", dispatched.Load())
+	}
+
+	// Secret rotation clears fault match and allows the post-fault PR to run.
+	if err := st.Set(ctx, "agy-oauth", []byte("agy-oauth-two-654321")); err != nil {
+		t.Fatalf("rotate secret: %v", err)
+	}
+	if _, err := sched.Tick(ctx, cfg); err != nil {
+		t.Fatalf("Tick(rotated): %v", err)
+	}
+	if dispatched.Load() != 1 {
+		t.Fatalf("expected 1 review dispatched after secret rotation, got %d", dispatched.Load())
+	}
+}
+
