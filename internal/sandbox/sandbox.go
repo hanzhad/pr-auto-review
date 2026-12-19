@@ -81,6 +81,46 @@ type ProbeResult struct {
 	Mode         string `json:"mode"`
 	Detail       string `json:"detail,omitempty"`
 }
+type HomeCheckOptions struct {
+	Lstat           func(string) (fs.FileInfo, error)
+	InsideContainer func() bool
+	Geteuid         func() int
+	StatUID         func(fs.FileInfo) (uint32, bool)
+	CheckAsRV       func(string) error
+}
+
+func CheckHomeDir(homeDir string) error { return CheckHomeDirWith(homeDir, HomeCheckOptions{}) }
+func CheckHomeDirWith(homeDir string, opts HomeCheckOptions) error {
+	lstat := os.Lstat
+	if opts.Lstat != nil {
+		lstat = opts.Lstat
+	}
+	if info, err := lstat(homeDir); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("%w: invalid home %q", model.ErrPerimeterFailed, homeDir)
+		}
+		return nil
+	} else if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if !errors.Is(err, os.ErrPermission) || (opts.InsideContainer == nil && !isInsideContainer()) || (opts.InsideContainer != nil && !opts.InsideContainer()) || (opts.Geteuid == nil && os.Geteuid() != 10001) || (opts.Geteuid != nil && opts.Geteuid() != 10001) {
+		return fmt.Errorf("%w: invalid home %q: %v", model.ErrPerimeterFailed, homeDir, err)
+	}
+	statUID, checkRV := defaultStatUID, defaultCheckHomeAsRV
+	if opts.StatUID != nil {
+		statUID = opts.StatUID
+	}
+	if opts.CheckAsRV != nil {
+		checkRV = opts.CheckAsRV
+	}
+	if pInfo, pErr := lstat(filepath.Dir(homeDir)); pErr != nil || pInfo.Mode()&os.ModeSymlink != 0 || !pInfo.IsDir() || pInfo.Mode().Perm() != 0o700 {
+		return fmt.Errorf("%w: invalid home parent %q: %v", model.ErrPerimeterFailed, homeDir, pErr)
+	} else if uid, ok := statUID(pInfo); !ok || uid != reviewerUID {
+		return fmt.Errorf("%w: invalid home parent owner %q", model.ErrPerimeterFailed, homeDir)
+	} else if err := checkRV(homeDir); err != nil {
+		return fmt.Errorf("%w: invalid home %q: %v", model.ErrPerimeterFailed, homeDir, err)
+	}
+	return nil
+}
 
 func DefaultMaterialRoot() string { return DefaultMaterialRootWith(MaterialRootOptions{}) }
 
@@ -320,8 +360,8 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 			return RunResult{}, fmt.Errorf("%w: invalid dir %q", model.ErrPerimeterFailed, d)
 		}
 	}
-	if info, err := os.Lstat(req.HomeDir); (err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir())) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
-		return RunResult{}, fmt.Errorf("%w: invalid home %q", model.ErrPerimeterFailed, req.HomeDir)
+	if err := CheckHomeDir(req.HomeDir); err != nil {
+		return RunResult{}, err
 	}
 	if req.HarvestMaxBytes <= 0 {
 		req.HarvestMaxBytes = 65536

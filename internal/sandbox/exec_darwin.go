@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,9 @@ import (
 	assets "github.com/hanzhad/pr-auto-review"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
+
+func defaultStatUID(fs.FileInfo) (uint32, bool) { return 0, false }
+func defaultCheckHomeAsRV(string) error         { return errors.New("container mode unsupported on darwin") }
 
 func defaultCapEff() (uint64, error) { return 0, errors.New("linux caps unavailable on darwin") }
 
