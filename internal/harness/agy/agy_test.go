@@ -429,3 +429,35 @@ func TestProbeErrorsAndScrubbing(t *testing.T) {
 		}
 	})
 }
+
+func TestAgyContractExpectations(t *testing.T) {
+	h, err := agy.New(model.AuthProfile{Kind: "agy"}, secret.NewMemoryStore(), "")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if h.Name() != "agy" || len(h.Aliases()) == 0 || !slices.Contains(h.Models(), h.DefaultModel()) {
+		t.Fatalf("unexpected metadata: name=%q aliases=%v def=%q", h.Name(), h.Aliases(), h.DefaultModel())
+	}
+	def, err := h.ResolveModel("")
+	if err != nil || def.ID == "" {
+		t.Fatalf("ResolveModel(\"\") = %+v, err=%v", def, err)
+	}
+	if _, err := h.ResolveModel("invalid-agy-model"); err == nil {
+		t.Fatal("ResolveModel(invalid-agy-model) expected error")
+	}
+	for _, tc := range []struct {
+		text string
+		want model.VerdictKind
+	}{
+		{"**No findings.** — ok", model.VerdictClean},
+		{"**2 findings.** — two issues", model.VerdictFindings},
+		{"**Skipped — low-risk paths only.**", model.VerdictSkippedLowRisk},
+		{"**Skipped — generated files only.**", model.VerdictSkippedGenerated},
+		{"unstructured", model.VerdictMalformed},
+	} {
+		if got := h.ParseVerdict(tc.text); got.Kind != tc.want {
+			t.Fatalf("ParseVerdict(%q).Kind = %q, want %q", tc.text, got.Kind, tc.want)
+		}
+	}
+}
+

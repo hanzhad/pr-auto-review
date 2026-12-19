@@ -273,3 +273,35 @@ func TestProbeErrorsAndScrubbing(t *testing.T) {
 		}
 	})
 }
+
+func TestClaudeCodeContractExpectations(t *testing.T) {
+	h, err := claudecode.New(model.AuthProfile{Kind: "claude-code"}, secret.NewMemoryStore(), "")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if h.Name() != "claude-code" || len(h.Aliases()) == 0 || !slices.Contains(h.Models(), h.DefaultModel()) {
+		t.Fatalf("unexpected metadata: name=%q aliases=%v def=%q", h.Name(), h.Aliases(), h.DefaultModel())
+	}
+	def, err := h.ResolveModel("")
+	if err != nil || def.ID == "" {
+		t.Fatalf("ResolveModel(\"\") = %+v, err=%v", def, err)
+	}
+	if _, err := h.ResolveModel("invalid-claude-model"); err == nil {
+		t.Fatal("ResolveModel(invalid-claude-model) expected error")
+	}
+	for _, tc := range []struct {
+		text string
+		want model.VerdictKind
+	}{
+		{"**No findings.** — ok", model.VerdictClean},
+		{"**2 findings.** — two issues", model.VerdictFindings},
+		{"**Skipped — low-risk paths only.**", model.VerdictSkippedLowRisk},
+		{"**Skipped — generated files only.**", model.VerdictSkippedGenerated},
+		{"unstructured", model.VerdictMalformed},
+	} {
+		if got := h.ParseVerdict(tc.text); got.Kind != tc.want {
+			t.Fatalf("ParseVerdict(%q).Kind = %q, want %q", tc.text, got.Kind, tc.want)
+		}
+	}
+}
+
