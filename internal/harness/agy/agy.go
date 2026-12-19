@@ -315,9 +315,9 @@ func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (h
 		return harness.InvocationSpec{Binary: h.binary, Args: append(args, "--disable-slash-commands", "--output-format", "json"), StripEnv: harness.CommonStripEnv, SeedFiles: seeds, HarvestFiles: harvest, HarvestMaxBytes: hMax}, nil
 	}, &env, func() bool { return env.Error != nil && (env.Error.Code == 401 || env.Error.Code == 404) }, h.ExtractError)
 	if len(tok) > 0 {
-		if trimmed := bytes.TrimRight(res.Harvested[agyOAuthToken], "\r\n"); len(trimmed) > 0 && !bytes.Equal(trimmed, tok) {
-			_ = h.store.Set(cmp.Or(ctx, context.Background()), h.profile.TokenSecret, trimmed)
-			h.scrubber().Add(trimmed)
+		if b := bytes.TrimRight(res.Harvested[agyOAuthToken], "\r\n"); len(b) > 0 && !bytes.Equal(b, tok) {
+			_ = h.store.Set(cmp.Or(ctx, context.Background()), h.profile.TokenSecret, b)
+			h.scrubber().Add(b)
 		}
 	}
 	if err != nil {
@@ -331,7 +331,7 @@ func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (h
 		sum += m.Tokens.Candidates
 	}
 	if outTokens := max(env.Stats.OutputTokens, sum); strings.TrimSpace(env.Response) == "" || outTokens < 1 {
-		return harness.ReviewOutput{}, errors.New("agy: empty review output")
+		return harness.ReviewOutput{}, errors.New("agy: empty output")
 	} else {
 		return harness.ReviewOutput{RawResult: env.Response, OutputTokens: outTokens, Harvested: res.Harvested}, nil
 	}

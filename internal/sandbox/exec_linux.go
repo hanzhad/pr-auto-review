@@ -3,7 +3,6 @@
 package sandbox
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -120,7 +119,7 @@ func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
 	}()
 	const nosymSH = `ok(){ c="$h"; o="$IFS"; IFS=/; for x in $1; do c="$c/$x"; [ ! -L "$c" ] || { IFS="$o"; return 1; }; done; IFS="$o"; }`
 	seedScript := "set -euf\numask 077\nh=\"$1\"\nmkdir -p \"$h/tmp\" && chmod 0700 \"$h\" \"$h/tmp\"\n" + nosymSH + "\n" +
-		`while IFS= read -r rel && IFS= read -r m && IFS= read -r b64; do ok "$rel"; p="$h/$rel"; mkdir -p "$(dirname "$p")"; [ -z "$b64" ] && : > "$p" || printf '%s' "$b64" | base64 -d > "$p"; chmod "$m" "$p"; done`
+		`while IFS= read -r l && IFS= read -r m && IFS= read -r b; do ok "$l"; p="$h/$l"; mkdir -p "$(dirname "$p")"; [ -z "$b" ] && : > "$p" || printf %s "$b" | base64 -d > "$p"; chmod "$m" "$p"; done`
 	var in bytes.Buffer
 	for _, sf := range req.SeedFiles {
 		fmt.Fprintf(&in, "%s\n%04o\n%s\n", sf.RelPath, sf.Mode, base64.StdEncoding.EncodeToString(sf.Content))
@@ -130,22 +129,19 @@ func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	res, runErr := execSandboxed(ctx, req, rvCred, req.Binary, req.Args)
 	if len(req.HarvestFiles) > 0 {
-		harvScript := "set -euf\nh=\"$1\"; max=\"$2\"; shift 2\n" + nosymSH + "\n" +
-			`for rel in "$@"; do p="$h/$rel"; if ok "$rel" && [ -f "$p" ]; then sz=$(wc -c < "$p" | tr -d ' '); [ "$sz" -le "$max" ] || sz="$max"; printf '%s\t%s\n' "$rel" "$sz"; [ "$sz" -eq 0 ] || head -c "$sz" "$p"; fi; done`
+		harvScript := "set -euf\nh=\"$1\"; m=\"$2\"; shift 2\n" + nosymSH + "\n" +
+			`for l in "$@"; do p="$h/$l"; if ok "$l" && [ -f "$p" ]; then s=$(wc -c < "$p" | tr -d ' '); [ "$s" -le "$m" ] || s="$m"; printf '%s\t%s\n' "$l" "$s"; [ "$s" -eq 0 ] || head -c "$s" "$p"; fi; done`
 		if out, err := runRVHelper(nil, harvScript, append([]string{"harvest-rv", req.HomeDir, strconv.FormatInt(req.HarvestMaxBytes, 10)}, req.HarvestFiles...)...); err == nil {
 			res.Harvested = map[string][]byte{}
-			for r := bufio.NewReader(bytes.NewReader(out)); ; {
-				hdr, err := r.ReadString('\n')
-				if err != nil {
+			for len(out) > 0 {
+				nl := bytes.IndexByte(out, '\n')
+				rel, szS, ok := strings.Cut(string(out[:max(nl, 0)]), "\t")
+				sz, pErr := strconv.Atoi(szS)
+				if nl < 0 || !ok || pErr != nil || sz < 0 || sz > len(out)-nl-1 {
 					break
 				}
-				if rel, szStr, ok := strings.Cut(strings.TrimSuffix(hdr, "\n"), "\t"); ok {
-					if sz, pErr := strconv.ParseInt(szStr, 10, 64); pErr == nil && sz >= 0 {
-						if data, rErr := io.ReadAll(io.LimitReader(r, min(sz, req.HarvestMaxBytes))); rErr == nil {
-							res.Harvested[rel] = data
-						}
-					}
-				}
+				res.Harvested[rel], _ = io.ReadAll(io.LimitReader(bytes.NewReader(out[nl+1:nl+1+sz]), req.HarvestMaxBytes))
+				out = out[nl+1+sz:]
 			}
 		}
 	}
@@ -154,18 +150,14 @@ func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
 
 func ensureTempTraversable(target string) {
 	tmp := filepath.Clean(os.TempDir())
-	rel, err := filepath.Rel(tmp, filepath.Clean(target))
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return
-	}
-	for cur, parts := tmp, strings.Split(rel, string(filepath.Separator)); len(parts) > 0; parts = parts[1:] {
-		cur = filepath.Join(cur, parts[0])
-		info, err := os.Lstat(cur)
-		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return
-		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == 0 {
-			_ = os.Chmod(cur, info.Mode().Perm()|0o001)
+	if rel, err := filepath.Rel(tmp, filepath.Clean(target)); err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		for cur, p := tmp, strings.Split(rel, string(filepath.Separator)); len(p) > 0; p = p[1:] {
+			cur = filepath.Join(cur, p[0])
+			if info, err := os.Lstat(cur); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				return
+			} else if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == 0 {
+				_ = os.Chmod(cur, info.Mode().Perm()|0o001)
+			}
 		}
 	}
 }

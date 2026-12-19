@@ -68,7 +68,7 @@ func ParseVerdict(reviewText string) model.Verdict {
 				return model.Verdict{Kind: model.VerdictFindings, Findings: n, Summary: line}
 			}
 		}
-		return model.Verdict{Kind: model.VerdictMalformed}
+		break
 	}
 	return model.Verdict{Kind: model.VerdictMalformed}
 }
@@ -87,10 +87,19 @@ func SelectRunner(runners []sandbox.Runner) sandbox.Runner {
 	return sandbox.RunnerFunc(sandbox.Run)
 }
 
+type scErr struct {
+	m string
+	e error
+}
+
+func (e *scErr) Error() string { return e.m }
+func (e *scErr) Unwrap() error { return e.e }
+
 func ExecuteJSON(ctx context.Context, name string, store secret.Store, tokenSecret string, runner sandbox.Runner, req InvocationRequest, build func([]byte) (InvocationSpec, error), envOut any, isFault func() bool, extract func([]byte, []byte) string) (sandbox.RunResult, []byte, error) {
 	if ctx = cmp.Or(ctx, context.Background()); ctx.Err() != nil {
 		return sandbox.RunResult{}, nil, ctx.Err()
 	}
+	sc := ScrubberOf(store)
 	var tok []byte
 	if tokenSecret != "" {
 		if store != nil {
@@ -99,7 +108,7 @@ func ExecuteJSON(ctx context.Context, name string, store secret.Store, tokenSecr
 		if len(tok) == 0 {
 			return sandbox.RunResult{}, nil, fmt.Errorf("%s: secret %q: %w", name, tokenSecret, model.ErrSecretNotFound)
 		}
-		ScrubberOf(store).Add(tok)
+		sc.Add(tok)
 	}
 	spec, err := build(tok)
 	if err != nil {
@@ -110,7 +119,7 @@ func ExecuteJSON(ctx context.Context, name string, store secret.Store, tokenSecr
 	if uErr == nil && isFault() {
 		return res, tok, fmt.Errorf("%w: %s", model.ErrAuthFault, extract(res.Stdout, res.Stderr))
 	} else if runErr != nil {
-		return res, tok, fmt.Errorf("%s: %s (%s)", name, ScrubberOf(store).Scrub(runErr.Error()), extract(res.Stdout, res.Stderr))
+		return res, tok, &scErr{m: fmt.Sprintf("%s: %s (%s)", name, sc.Scrub(runErr.Error()), extract(res.Stdout, res.Stderr)), e: runErr}
 	} else if uErr != nil {
 		return res, tok, fmt.Errorf("%s: invalid output (%s)", name, extract(res.Stdout, res.Stderr))
 	}

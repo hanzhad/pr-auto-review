@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	assets "github.com/hanzhad/pr-auto-review"
 	"github.com/hanzhad/pr-auto-review/internal/diff"
@@ -72,10 +74,18 @@ func probeSandbox() (sandbox.ProbeResult, error) {
 		return sandbox.ProbeResult{}, err
 	}
 	defer func() { _ = cl() }()
+	rvBase, rv := os.TempDir(), filepath.Join("/home", "rv")
+	if info, err := os.Lstat(rv); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == 10002 {
+			rvBase = rv
+		}
+	}
+	rvHome := filepath.Join(rvBase, fmt.Sprintf("auto-review-probe-rv-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	defer func() { _ = os.RemoveAll(rvHome) }()
 	runRes, err := sandbox.Run(context.Background(), sandbox.RunRequest{
-		WorkDir: matDir, MaterialDir: matDir, HomeDir: filepath.Join(tmpBase, "rv-home"),
+		WorkDir: matDir, MaterialDir: matDir, HomeDir: rvHome,
 		Binary: "/bin/sh", Args: []string{"-c", `cat "$HOME/in.txt" > "$HOME/out.txt"`},
-		SeedFiles: map[string]sandbox.SeedFile{"in.txt": {RelPath: "in.txt", Content: []byte("probe-ok")}}, HarvestFiles: []string{"out.txt"},
+		SeedFiles: map[string]sandbox.SeedFile{"in.txt": {Content: []byte("probe-ok")}}, HarvestFiles: []string{"out.txt"},
 	})
 	if err != nil || string(runRes.Harvested["out.txt"]) != "probe-ok" {
 		return sandbox.ProbeResult{}, fmt.Errorf("sandbox run self-check failed: %v", err)

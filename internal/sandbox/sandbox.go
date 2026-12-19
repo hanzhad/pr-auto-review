@@ -21,10 +21,7 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
 
-const (
-	reviewerUID, reviewerGID       = 10002, 10002
-	defaultHarvestMaxBytes   int64 = 65536
-)
+const reviewerUID, reviewerGID = 10002, 10002
 
 type Runner interface {
 	Run(context.Context, RunRequest) (RunResult, error)
@@ -327,7 +324,7 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		return RunResult{}, fmt.Errorf("%w: invalid home %q", model.ErrPerimeterFailed, req.HomeDir)
 	}
 	if req.HarvestMaxBytes <= 0 {
-		req.HarvestMaxBytes = defaultHarvestMaxBytes
+		req.HarvestMaxBytes = 65536
 	}
 	seeds := make(map[string]SeedFile, len(req.SeedFiles))
 	for k, sf := range req.SeedFiles {
@@ -382,11 +379,9 @@ func runLocalWrapped(ctx context.Context, req RunRequest, wrapperBin string, wra
 		return RunResult{}, err
 	}
 	for _, sf := range req.SeedFiles {
-		t, ok := noSymlinkTarget(req.HomeDir, sf.RelPath)
-		if !ok {
+		if t, ok := noSymlinkTarget(req.HomeDir, sf.RelPath); !ok {
 			return RunResult{}, fmt.Errorf("%w: symlink %q", model.ErrPerimeterFailed, sf.RelPath)
-		}
-		if err := errors.Join(os.MkdirAll(filepath.Dir(t), 0o700), os.WriteFile(t, sf.Content, fs.FileMode(sf.Mode)), os.Chmod(t, fs.FileMode(sf.Mode))); err != nil {
+		} else if err := errors.Join(os.MkdirAll(filepath.Dir(t), 0o700), os.WriteFile(t, sf.Content, fs.FileMode(sf.Mode)), os.Chmod(t, fs.FileMode(sf.Mode))); err != nil {
 			return RunResult{}, err
 		}
 	}
@@ -394,15 +389,13 @@ func runLocalWrapped(ctx context.Context, req RunRequest, wrapperBin string, wra
 	res.Harvested = map[string][]byte{}
 	for _, rel := range req.HarvestFiles {
 		p, ok := noSymlinkTarget(req.HomeDir, rel)
-		info, err := os.Lstat(p)
-		if !ok || err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		if f, err := os.Open(p); err == nil {
-			if data, err := io.ReadAll(io.LimitReader(f, req.HarvestMaxBytes)); err == nil {
-				res.Harvested[rel] = data
+		if info, err := os.Lstat(p); ok && err == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			if f, err := os.Open(p); err == nil {
+				if d, err := io.ReadAll(io.LimitReader(f, req.HarvestMaxBytes)); err == nil {
+					res.Harvested[rel] = d
+				}
+				_ = f.Close()
 			}
-			_ = f.Close()
 		}
 	}
 	return res, runErr
@@ -416,8 +409,7 @@ func execSandboxed(ctx context.Context, req RunRequest, cred *syscall.Credential
 	cmd.Cancel = func() error {
 		if cmd.Process == nil {
 			return nil
-		}
-		if cred == nil {
+		} else if cred == nil {
 			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 		k := exec.Command("/bin/sh", "-c", `kill -KILL "-$1" 2>/dev/null || true`, "kill-rv", fmt.Sprint(cmd.Process.Pid))
