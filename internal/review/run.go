@@ -265,14 +265,14 @@ func allMatchSkip(files []diff.FileEntry, globs []string) bool {
 		if f.Kind == diff.KindGenerated {
 			continue
 		}
-		if !matchesAnyGlob(f.Path, globs) {
+		if !MatchesAnyGlob(f.Path, globs) {
 			return false
 		}
 	}
 	return true
 }
 
-func matchesAnyGlob(filePath string, globs []string) bool {
+func MatchesAnyGlob(filePath string, globs []string) bool {
 	clean := path.Clean(filepath.ToSlash(filePath))
 	targetSegs := strings.Split(clean, "/")
 	base := path.Base(clean)

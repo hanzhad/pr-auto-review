@@ -65,6 +65,12 @@ func (f *fakeForge) PublishCheckRun(_ context.Context, _ string, req forge.Check
 	f.checkRuns = append(f.checkRuns, req)
 	return f.checkErr
 }
+func (f *fakeForge) ListOpenPRs(context.Context, string, forge.ListOptions, string) (forge.PRListResult, error) {
+	return forge.PRListResult{}, nil
+}
+func (f *fakeForge) OnlyBaseMergesSince(context.Context, string, string, string, string) (bool, error) {
+	return false, nil
+}
 
 type fakeHarness struct {
 	execCount int

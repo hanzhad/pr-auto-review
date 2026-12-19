@@ -27,6 +27,7 @@ Commands:
   health    Check runtime directory, secret readiness, and forge profiles
   check     Check PR review status for a repository
   tick      Prepare and run a review tick
+  status    Show scheduler and daemon status
   version   Print binary version
   probe     Verify embedded prompts, sandbox profile, and git ops
   help      Show this help text
@@ -116,6 +117,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cli.RunCheck(rest, stdout, stderr)
 	case "tick":
 		return cli.RunTick(rest, stdout, stderr)
+	case "status":
+		return cli.RunStatus(rest, stdout, stderr)
 	case "version":
 		if err := cli.EnsureOnlyJSONFlag(rest); err != nil {
 			return cli.Fail(wantJSON, stdout, stderr, err.Error())
