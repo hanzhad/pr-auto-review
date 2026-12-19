@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -421,12 +422,19 @@ repos:
 	go func() { runDone <- d.Run(dCtx) }()
 	t.Cleanup(func() { cancel(); <-runDone })
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if daemon.IsRunning(rtDir) {
-			break
+	readyTimer := time.NewTimer(5 * time.Second)
+	defer readyTimer.Stop()
+	for ready := false; !ready; {
+		select {
+		case ev := <-evCh:
+			if ev.Event == "daemon.ready" {
+				ready = true
+			}
+		case err := <-runDone:
+			t.Fatalf("daemon exited prematurely: %v", err)
+		case <-readyTimer.C:
+			t.Fatal("timed out waiting for daemon.ready")
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 	if !daemon.IsRunning(rtDir) {
 		t.Fatal("daemon failed to start")
@@ -693,6 +701,12 @@ func TestAutoReviewTickWaitFalseDispatchesSynchronouslyBeforeReturn(t *testing.T
 	defer func() { _ = ln.Close() }()
 	_ = os.Chmod(filepath.Join(rtDir, "control.sock"), 0o600)
 
+	seenTickRun := make(chan struct{})
+	allowReply := make(chan struct{})
+	var seenOnce, replyOnce sync.Once
+	unblockReply := func() { replyOnce.Do(func() { close(allowReply) }) }
+	t.Cleanup(unblockReply)
+
 	var dispatched, gotWaitFalse atomic.Bool
 	go func() {
 		for conn, err := ln.Accept(); err == nil; conn, err = ln.Accept() {
@@ -710,7 +724,8 @@ func TestAutoReviewTickWaitFalseDispatchesSynchronouslyBeforeReturn(t *testing.T
 					if req.Method == "tick.run" {
 						var p struct{ Wait *bool }
 						gotWaitFalse.Store(json.Unmarshal(req.Params, &p) == nil && p.Wait != nil && !*p.Wait)
-						time.Sleep(20 * time.Millisecond)
+						seenOnce.Do(func() { close(seenTickRun) })
+						<-allowReply
 						dispatched.Store(true)
 					}
 					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"triggered": true}})
@@ -720,10 +735,74 @@ func TestAutoReviewTickWaitFalseDispatchesSynchronouslyBeforeReturn(t *testing.T
 	}()
 
 	inW, br, done := startTestMCP(t, mcp.Options{ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir})
+	type readResult struct {
+		raw json.RawMessage
+		err error
+	}
+	respCh := make(chan readResult, 1)
+	go func() {
+		raw, err := readNDJSONFrame(br)
+		respCh <- readResult{raw: raw, err: err}
+	}()
+
 	_, _ = inW.Write(frameNDJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "auto_review_tick", "arguments": map[string]any{"repo": "acme/api", "wait": false}}}))
-	raw, err := readNDJSONFrame(br)
-	if err != nil {
-		t.Fatalf("readNDJSONFrame: %v", err)
+
+	seenTimer := time.NewTimer(5 * time.Second)
+	defer seenTimer.Stop()
+	select {
+	case <-seenTickRun:
+	case res := <-respCh:
+		t.Fatalf("auto_review_tick returned before tick.run RPC arrived: raw=%s err=%v", string(res.raw), res.err)
+	case <-seenTimer.C:
+		t.Fatal("timed out waiting for tick.run RPC")
+	}
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	buf := make([]byte, 64*1024)
+	for {
+		select {
+		case res := <-respCh:
+			t.Fatalf("auto_review_tick returned before tick.run RPC completed: raw=%s err=%v", string(res.raw), res.err)
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for auto_review_tick to block inside daemon.Client.Call")
+		default:
+		}
+		var n int
+		for {
+			n = runtime.Stack(buf, true)
+			if n < len(buf) || len(buf) >= 1<<20 {
+				break
+			}
+			buf = make([]byte, len(buf)*2)
+		}
+		inSyncCall := false
+		for _, block := range strings.Split(string(buf[:n]), "\n\n") {
+			if strings.Contains(block, "internal/mcp.(*Server).Serve") &&
+				strings.Contains(block, "internal/daemon.(*Client).Call") {
+				inSyncCall = true
+				break
+			}
+		}
+		if inSyncCall {
+			break
+		}
+		runtime.Gosched()
+	}
+
+	unblockReply()
+
+	respTimer := time.NewTimer(5 * time.Second)
+	defer respTimer.Stop()
+	var raw json.RawMessage
+	select {
+	case res := <-respCh:
+		if res.err != nil {
+			t.Fatalf("readNDJSONFrame: %v", res.err)
+		}
+		raw = res.raw
+	case <-respTimer.C:
+		t.Fatal("timed out waiting for auto_review_tick response")
 	}
 	if !dispatched.Load() || !gotWaitFalse.Load() {
 		t.Fatalf("tick.run(wait:false) not dispatched synchronously before response (dispatched=%v gotWaitFalse=%v)", dispatched.Load(), gotWaitFalse.Load())

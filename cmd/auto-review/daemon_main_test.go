@@ -26,14 +26,32 @@ import (
 )
 
 type syncOutBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	partial []byte
+	readyCh chan struct{}
+	once    sync.Once
 }
 
 func (b *syncOutBuf) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.buf.Write(p)
+	n, err := b.buf.Write(p)
+	if b.readyCh != nil {
+		b.partial = append(b.partial, p...)
+		for {
+			idx := bytes.IndexByte(b.partial, '\n')
+			if idx < 0 {
+				break
+			}
+			line := string(b.partial[:idx])
+			b.partial = b.partial[idx+1:]
+			if strings.Contains(line, `"daemon.ready"`) {
+				b.once.Do(func() { close(b.readyCh) })
+			}
+		}
+	}
+	return n, err
 }
 
 func (b *syncOutBuf) String() string {
@@ -188,7 +206,8 @@ repos:
 		}
 	}
 
-	var dOut, dErr syncOutBuf
+	dOut := syncOutBuf{readyCh: make(chan struct{})}
+	var dErr syncOutBuf
 	dCmd := exec.Command(testBinary, "daemon", "--config", cfgPath, "--runtime-dir", rtDir, "--interval", "50ms", "--json")
 	dCmd.Env = append(os.Environ(), env...)
 	dCmd.Stdout = &dOut
@@ -204,12 +223,14 @@ repos:
 		}
 	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if strings.Contains(dOut.String(), `"daemon.ready"`) && daemon.IsRunning(rtDir) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	readyTimer := time.NewTimer(5 * time.Second)
+	defer readyTimer.Stop()
+	select {
+	case <-dOut.readyCh:
+	case err := <-waitCh:
+		t.Fatalf("daemon exited before ready: %v (stdout=%q stderr=%q)", err, dOut.String(), dErr.String())
+	case <-readyTimer.C:
+		t.Fatalf("timed out waiting for daemon.ready (stdout=%q stderr=%q)", dOut.String(), dErr.String())
 	}
 	if !daemon.IsRunning(rtDir) {
 		t.Fatalf("daemon not running (stdout=%q stderr=%q)", dOut.String(), dErr.String())

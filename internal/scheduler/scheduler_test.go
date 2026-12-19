@@ -572,15 +572,19 @@ func TestSchedulerRoundRobinCursorConcurrencyIsolationAndStatusLock(t *testing.T
 			{Number: 4, Author: "dev", HeadSHA: "s4", HeadRef: "f/4", BaseRef: "v2", UpdatedAt: t1},
 		}
 
-		var inFlight, maxInFlight atomic.Int32
+		var inFlight, maxInFlight, entered atomic.Int32
 		var observedActive atomic.Bool
+		bothEntered := make(chan struct{})
+		var bothOnce sync.Once
+		tickCtx, tickCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer tickCancel()
 		sched := scheduler.New(scheduler.Options{
 			Store:         secret.NewMemoryStore(),
 			AvailMemoryMB: func() (int, bool) { return 32768, true },
 			ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
 				return fg, nil
 			},
-			ReviewFunc: func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+			ReviewFunc: func(runCtx context.Context, req review.RunRequest) (review.RunResult, error) {
 				cur := inFlight.Add(1)
 				for {
 					prev := maxInFlight.Load()
@@ -589,7 +593,14 @@ func TestSchedulerRoundRobinCursorConcurrencyIsolationAndStatusLock(t *testing.T
 					}
 				}
 				defer inFlight.Add(-1)
-				time.Sleep(35 * time.Millisecond)
+				if entered.Add(1) >= 2 {
+					bothOnce.Do(func() { close(bothEntered) })
+				} else {
+					select {
+					case <-bothEntered:
+					case <-runCtx.Done():
+					}
+				}
 
 				if data, err := os.ReadFile(filepath.Join(rtDir, "status.json")); err == nil {
 					var diskSnap model.StatusSnapshot
@@ -613,7 +624,7 @@ func TestSchedulerRoundRobinCursorConcurrencyIsolationAndStatusLock(t *testing.T
 		cfg.Concurrency = 2
 		cfg.SlotsPerTick = 4
 
-		snap, err := sched.Tick(ctx, cfg)
+		snap, err := sched.Tick(tickCtx, cfg)
 		if err != nil {
 			t.Fatalf("Tick(concurrency/panic): %v", err)
 		}
@@ -757,14 +768,18 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
 		fg.prs = []model.PullRequest{newPR(1)}
 		sched := newSched(map[string]*fakeForge{"acme/api": fg}, func(runCtx context.Context, req review.RunRequest) (review.RunResult, error) {
-			if dl, ok := runCtx.Deadline(); !ok || time.Until(dl) < 100*time.Millisecond {
-				return review.RunResult{}, fmt.Errorf("expected >=100ms deadline, got ok=%v rem=%v", ok, time.Until(dl))
+			dl, ok := runCtx.Deadline()
+			if !ok {
+				return review.RunResult{}, errors.New("expected runCtx deadline")
 			}
-			time.Sleep(70 * time.Millisecond)
+			rem := time.Until(dl)
+			if rem <= 2*time.Second || rem > 4*time.Second {
+				return review.RunResult{}, fmt.Errorf("expected 4x deadline in (2s, 4s], got rem=%v", rem)
+			}
 			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "s1", Verdict: model.Verdict{Kind: model.VerdictClean}}, runCtx.Err()
 		})
 		cfg := testConfig(filepath.Join(t.TempDir(), "rt"), model.RepoConfig{Repo: "acme/api"})
-		cfg.Defaults.Timeout = "40ms"
+		cfg.Defaults.Timeout = "1s"
 		if snap, err := sched.Tick(ctx, cfg); err != nil || snap.RecentResults["acme/api#1"].Result != "clean" {
 			t.Fatalf("expected clean under 4x timeout, err=%v rr=%+v", err, snap.RecentResults["acme/api#1"])
 		}

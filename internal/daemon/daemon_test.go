@@ -584,8 +584,13 @@ func TestDaemonTickMuSerialization(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var firstOnce sync.Once
-	var inFlight, maxInFlight atomic.Int32
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	var callNum, inFlight, maxInFlight atomic.Int32
+	var release1Once, release2Once sync.Once
+	unblock1 := func() { release1Once.Do(func() { close(release) }) }
+	unblock2 := func() { release2Once.Do(func() { close(release2) }) }
+	t.Cleanup(func() { unblock1(); unblock2() })
 
 	fg := newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
 	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
@@ -598,10 +603,14 @@ func TestDaemonTickMuSerialization(t *testing.T) {
 			}
 		}
 		defer inFlight.Add(-1)
-		firstOnce.Do(func() {
+		switch callNum.Add(1) {
+		case 1:
 			close(entered)
 			<-release
-		})
+		case 2:
+			close(entered2)
+			<-release2
+		}
 	}
 
 	evCh := make(chan daemon.Event, 8)
@@ -644,16 +653,60 @@ func TestDaemonTickMuSerialization(t *testing.T) {
 		_, err := d.RunTick(dCtx)
 		tick2Done <- err
 	}()
-
-	select {
-	case err := <-tick1Done:
-		t.Fatalf("RunTick 1 finished prematurely while tickMu was held (err=%v)", err)
-	case err := <-tick2Done:
-		t.Fatalf("RunTick 2 finished prematurely while tickMu was held (err=%v)", err)
-	case <-time.After(60 * time.Millisecond):
+	waitBlockedRunTicks := func(want int, guardEntered <-chan struct{}, desc string) {
+		t.Helper()
+		waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer waitCancel()
+		buf := make([]byte, 64*1024)
+		for {
+			select {
+			case <-guardEntered:
+				t.Fatalf("concurrent tick entered ListOpenPRs prematurely while %s", desc)
+			case err := <-tick1Done:
+				t.Fatalf("RunTick 1 finished prematurely while %s (err=%v)", desc, err)
+			case err := <-tick2Done:
+				t.Fatalf("RunTick 2 finished prematurely while %s (err=%v)", desc, err)
+			case <-waitCtx.Done():
+				t.Fatalf("timed out waiting for %d RunTick goroutine(s) to block on tickMu while %s", want, desc)
+			default:
+			}
+			var n int
+			for {
+				n = runtime.Stack(buf, true)
+				if n < len(buf) || len(buf) >= 1<<20 {
+					break
+				}
+				buf = make([]byte, len(buf)*2)
+			}
+			blocked := 0
+			for _, block := range strings.Split(string(buf[:n]), "\n\n") {
+				if strings.Contains(block, "(*Daemon).RunTick") &&
+					(strings.Contains(block, "sync.(*Mutex).Lock") || strings.Contains(block, "sync.Mutex.Lock")) {
+					blocked++
+				}
+			}
+			if blocked >= want {
+				return
+			}
+			runtime.Gosched()
+		}
 	}
 
-	close(release)
+	// Both RunTick goroutines must block on tickMu while background tick holds release1.
+	waitBlockedRunTicks(2, entered2, "background tick held tickMu")
+
+	unblock1()
+
+	timer2 := time.NewTimer(5 * time.Second)
+	defer timer2.Stop()
+	select {
+	case <-entered2:
+	case <-timer2.C:
+		t.Fatal("timed out waiting for second tick to enter ListOpenPRs")
+	}
+	waitBlockedRunTicks(1, nil, "second tick held tickMu")
+
+	unblock2()
 	if err := <-tick1Done; err != nil {
 		t.Fatalf("RunTick 1 after release: %v", err)
 	}
@@ -703,15 +756,24 @@ func TestDaemonLogCloseRace(t *testing.T) {
 		waitForEvent(t, evCh, "daemon.ready", 5*time.Second)
 
 		var stopTicks atomic.Bool
+		firstTick := make(chan struct{})
+		var firstOnce sync.Once
 		tickDone := make(chan struct{})
 		go func() {
 			defer close(tickDone)
 			for !stopTicks.Load() {
 				_, _ = d.RunTick(context.Background())
+				firstOnce.Do(func() { close(firstTick) })
 			}
 		}()
 
-		time.Sleep(5 * time.Millisecond)
+		timer := time.NewTimer(5 * time.Second)
+		select {
+		case <-firstTick:
+			timer.Stop()
+		case <-timer.C:
+			t.Fatalf("round %d timed out waiting for first RunTick", round)
+		}
 		cancel()
 		<-runDone
 		stopTicks.Store(true)
@@ -814,14 +876,15 @@ repos:
 
 func waitForEvent(t *testing.T, ch <-chan daemon.Event, name string, timeout time.Duration) daemon.Event {
 	t.Helper()
-	deadline := time.After(timeout)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for {
 		select {
 		case ev := <-ch:
 			if ev.Event == name {
 				return ev
 			}
-		case <-deadline:
+		case <-timer.C:
 			t.Fatalf("timed out waiting for daemon event %q", name)
 		}
 	}

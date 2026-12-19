@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -430,7 +431,9 @@ func TestControlSockTickMuSerialization(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
-	var firstOnce sync.Once
+	var firstOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
 	var inFlight, maxInFlight atomic.Int32
 
 	track := func() {
@@ -488,37 +491,121 @@ func TestControlSockTickMuSerialization(t *testing.T) {
 		t.Fatal("timed out waiting for background tick to enter ListOpenPRs")
 	}
 
-	client, err := daemon.Dial(dCtx, rtDir)
+	conn, err := net.Dial("unix", filepath.Join(rtDir, "control.sock"))
 	if err != nil {
-		t.Fatalf("Dial: %v", err)
+		t.Fatalf("Dial unix: %v", err)
 	}
-	defer func() { _ = client.Close() }()
+	defer func() { _ = conn.Close() }()
 
-	tickDone := make(chan error, 1)
-	checkDone := make(chan error, 1)
+	type rpcResp struct {
+		ID    int64 `json:"id"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	respCh := make(chan rpcResp, 3)
+	readErrCh := make(chan error, 1)
 	go func() {
-		var snap model.StatusSnapshot
-		tickDone <- client.Call(dCtx, "tick.run", nil, &snap)
-	}()
-	go func() {
-		var res map[string]any
-		checkDone <- client.Call(dCtx, "check.run", map[string]any{"repo": "acme/api", "pr": 1}, &res)
+		defer close(respCh)
+		dec := json.NewDecoder(conn)
+		for i := 0; i < 3; i++ {
+			var r rpcResp
+			if err := dec.Decode(&r); err != nil {
+				readErrCh <- err
+				return
+			}
+			respCh <- r
+		}
 	}()
 
+	reqs := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tick.run"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"check.run","params":{"repo":"acme/api","pr":1}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"status.get"}`,
+	}, "\n") + "\n"
+	if _, err := conn.Write([]byte(reqs)); err != nil {
+		t.Fatalf("write pipelined requests: %v", err)
+	}
+
+	// status.get (id=3) does not acquire tickMu, so receiving it first proves
+	// serveConn already decoded and dispatched id=1 and id=2 while tickMu was held.
+	statusTimer := time.NewTimer(5 * time.Second)
+	defer statusTimer.Stop()
 	select {
-	case err := <-tickDone:
-		t.Fatalf("tick.run finished prematurely while tickMu was held (err=%v)", err)
-	case err := <-checkDone:
-		t.Fatalf("check.run finished prematurely while tickMu was held (err=%v)", err)
-	case <-time.After(60 * time.Millisecond):
+	case r, ok := <-respCh:
+		if !ok {
+			t.Fatalf("control.sock read error while tickMu held: %v", <-readErrCh)
+		}
+		if r.ID != 3 || r.Error != nil {
+			t.Fatalf("expected status.get (id=3) first while tickMu was held, got %+v", r)
+		}
+	case <-statusTimer.C:
+		t.Fatal("timed out waiting for status.get while tickMu held")
 	}
 
-	close(release)
-	if err := <-tickDone; err != nil {
-		t.Fatalf("tick.run after release: %v", err)
+	// Confirm both tick.run (id=1) and check.run (id=2) are actively blocked on tickMu.
+	waitCtx, waitCancel := context.WithTimeout(dCtx, 5*time.Second)
+	defer waitCancel()
+	stackBuf := make([]byte, 64*1024)
+	for {
+		select {
+		case r, ok := <-respCh:
+			if !ok {
+				t.Fatalf("control.sock read error while waiting for tickMu contention: %v", <-readErrCh)
+			}
+			t.Fatalf("rpc id=%d completed prematurely while tickMu was held: %+v", r.ID, r)
+		case <-waitCtx.Done():
+			t.Fatal("timed out waiting for tick.run and check.run to block on tickMu")
+		default:
+		}
+		var n int
+		for {
+			n = runtime.Stack(stackBuf, true)
+			if n < len(stackBuf) || len(stackBuf) >= 1<<20 {
+				break
+			}
+			stackBuf = make([]byte, len(stackBuf)*2)
+		}
+		blockedHandle, blockedRunTick := 0, 0
+		for _, block := range strings.Split(string(stackBuf[:n]), "\n\n") {
+			if !strings.Contains(block, "sync.(*Mutex).Lock") && !strings.Contains(block, "sync.Mutex.Lock") {
+				continue
+			}
+			if strings.Contains(block, "(*Daemon).handle") {
+				blockedHandle++
+			}
+			if strings.Contains(block, "(*Daemon).RunTick") {
+				blockedRunTick++
+			}
+		}
+		if blockedHandle >= 2 && blockedRunTick >= 1 {
+			break
+		}
+		runtime.Gosched()
 	}
-	if err := <-checkDone; err != nil {
-		t.Fatalf("check.run after release: %v", err)
+
+	unblock()
+
+	seen := map[int64]bool{}
+	for i := 0; i < 2; i++ {
+		rpcTimer := time.NewTimer(5 * time.Second)
+		select {
+		case r, ok := <-respCh:
+			rpcTimer.Stop()
+			if !ok {
+				t.Fatalf("control.sock read error after release: %v", <-readErrCh)
+			}
+			if r.Error != nil {
+				t.Fatalf("rpc id=%d after release: %+v", r.ID, r.Error)
+			}
+			seen[r.ID] = true
+		case <-rpcTimer.C:
+			t.Fatal("timed out waiting for tick.run/check.run after release")
+		}
+	}
+	if !seen[1] || !seen[2] {
+		t.Fatalf("missing tick.run/check.run responses: %v", seen)
 	}
 	if maxInFlight.Load() != 1 {
 		t.Fatalf("maxInFlight = %d, want 1 (tickMu must serialize background tick, tick.run, and check.run)", maxInFlight.Load())
@@ -562,23 +649,36 @@ func TestControlSockAcceptShutdownRace(t *testing.T) {
 
 		var stopClients atomic.Bool
 		var wg sync.WaitGroup
+		clientActive := make(chan struct{}, 2)
 		for i := 0; i < 2; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				var activeOnce sync.Once
 				for !stopClients.Load() {
 					c, err := daemon.Dial(context.Background(), rtDir)
 					if err != nil {
 						continue
 					}
 					var snap model.StatusSnapshot
-					_ = c.Call(context.Background(), "status.get", nil, &snap)
+					callErr := c.Call(context.Background(), "status.get", nil, &snap)
 					_ = c.Close()
+					if callErr == nil {
+						activeOnce.Do(func() { clientActive <- struct{}{} })
+					}
 				}
 			}()
 		}
 
-		time.Sleep(5 * time.Millisecond)
+		for i := 0; i < 2; i++ {
+			readyTimer := time.NewTimer(5 * time.Second)
+			select {
+			case <-clientActive:
+				readyTimer.Stop()
+			case <-readyTimer.C:
+				t.Fatalf("round %d timed out waiting for client goroutine %d", round, i)
+			}
+		}
 		cancel()
 		if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("round %d daemon.Run error: %v", round, err)
