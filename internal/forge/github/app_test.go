@@ -741,3 +741,75 @@ func TestGitHubAppForgeOpsAndErrorScrubbing(t *testing.T) {
 	mu.Unlock()
 	assertAppErrorScrubbed(t, err, instTok, pkcs8PEM, capturedJWT)
 }
+
+func TestGitHubAppContractExpectations(t *testing.T) {
+	ctx := context.Background()
+	key, pkcs1PEM, _ := generateAppKeys(t)
+	instTok := syntheticInstToken("AppCtr5678")
+	var hits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app":
+			now := time.Now()
+			verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "slug": "ctr-app"})
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/84/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      instTok,
+				"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/api/pulls":
+			if r.Header.Get("If-None-Match") == `"app-etag"` {
+				w.Header().Set("ETag", `"app-etag"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"app-etag"`)
+			w.Header().Set("X-RateLimit-Limit", "5000")
+			w.Header().Set("X-RateLimit-Remaining", "4991")
+			w.Header().Set("X-RateLimit-Reset", "1700002000")
+			_, _ = w.Write([]byte(`[{"number":7,"title":"App PR","body":"","draft":false,"updated_at":"2026-03-01T12:00:00Z","user":{"login":"dev","type":"User"},"head":{"sha":"sha7","ref":"f/7"},"base":{"ref":"v2"},"labels":[],"assignees":[]}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/api/pulls/7/comments":
+			_, _ = w.Write([]byte(`[{"id":21,"user":{"login":"alice"},"path":"a.go","body":"review note","created_at":"2026-03-01T12:01:00Z"}]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/api/issues/7/comments":
+			_, _ = w.Write([]byte(`[{"id":31,"user":{"login":"bob"},"body":"issue note","created_at":"2026-03-01T12:02:00Z"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st := newTestStore(t, "app-key", pkcs1PEM)
+	fg, err := github.New(model.AuthProfile{
+		Kind: "github-app", AppID: 42, InstallationID: 84, PrivateKeySecret: "app-key", BaseURL: srv.URL,
+	}, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+	if fg.Name() != "github-app" {
+		t.Fatalf("Name() = %q, want github-app", fg.Name())
+	}
+
+	res, err := fg.ListOpenPRs(ctx, "acme/api", forge.ListOptions{}, "")
+	if err != nil || len(res.PRs) != 1 || res.ETag != `"app-etag"` || res.RateLimit.CoreRemaining != 4991 {
+		t.Fatalf("ListOpenPRs = (%+v, %v)", res, err)
+	}
+	res304, err := fg.ListOpenPRs(ctx, "acme/api", forge.ListOptions{}, `"app-etag"`)
+	if err != nil || !res304.NotModified {
+		t.Fatalf("ListOpenPRs(304) = (%+v, %v)", res304, err)
+	}
+	if rc, err := fg.ListReviewComments(ctx, "acme/api", 7); err != nil || len(rc) != 1 || rc[0].Path != "a.go" {
+		t.Fatalf("ListReviewComments = (%+v, %v)", rc, err)
+	}
+	if ic, err := fg.ListIssueComments(ctx, "acme/api", 7); err != nil || len(ic) != 1 || ic[0].Body != "issue note" {
+		t.Fatalf("ListIssueComments = (%+v, %v)", ic, err)
+	}
+	before := hits.Load()
+	if _, err := fg.GetPR(ctx, "acme/../evil", 7); err == nil || hits.Load() != before {
+		t.Fatalf("GetPR(traversal) expected pre-HTTP error, hits=%d", hits.Load()-before)
+	}
+}
