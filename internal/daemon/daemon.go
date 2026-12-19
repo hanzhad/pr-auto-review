@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -51,6 +52,7 @@ type Daemon struct {
 	sched               *scheduler.Scheduler
 	globalErr           *model.TickError
 	log                 *RotatingLog
+	conns               sync.Map
 }
 
 func New(opts Options) (*Daemon, error) {
@@ -116,11 +118,33 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.pruneOrphans(ctx)
 	_ = writeStatusAtomic(d.opts.RuntimeDir, model.StatusSnapshot{Phase: "idle", Active: []model.ActiveReview{}, Queued: []model.QueuedPR{}, IntervalS: max(1, int(d.interval()/time.Second)), StartedAt: nowUTC()})
+	ln, err := net.Listen("unix", sock)
+	if err = cmp.Or(err, os.Chmod(sock, 0o600)); err != nil {
+		if ln != nil {
+			_ = ln.Close()
+		}
+		return err
+	}
+	defer func() { _ = ln.Close() }()
+	var rpcWG sync.WaitGroup
+	acceptDone := make(chan struct{})
+	go func() {
+		defer close(acceptDone)
+		for c, e := ln.Accept(); e == nil; c, e = ln.Accept() {
+			d.conns.Store(c, struct{}{})
+			rpcWG.Add(1)
+			go d.serveConn(ctx, c, &rpcWG)
+		}
+	}()
 	d.emit("daemon.ready", "")
 	for timer := time.NewTimer(0); ; timer.Reset(d.interval()) {
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			_ = ln.Close()
+			<-acceptDone
+			d.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
+			rpcWG.Wait()
 			d.tickMu.Lock()
 			d.tickMu.Unlock()
 			d.emit("daemon.stop", "")

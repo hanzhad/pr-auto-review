@@ -25,7 +25,7 @@ import (
 )
 
 func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
-	base := t.TempDir()
+	base := shortTmpDir(t, "ar-dlock-*")
 	rtDir := filepath.Join(base, "rt")
 	matRoot := filepath.Join(base, "mat-root")
 	if err := os.MkdirAll(filepath.Join(rtDir, "material", "orphan-1"), 0o700); err != nil {
@@ -100,10 +100,19 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("expected valid cursor preserved: %v", err)
 	}
 
-	// Write a sentinel control.sock; second daemon must fail on daemon.lock WITHOUT removing it.
-	if err := os.WriteFile(staleSock, []byte("active"), 0o600); err != nil {
-		t.Fatalf("write active sentinel: %v", err)
+	// Verify d1's live control.sock works before d2 attempts startup.
+	c1, err := daemon.Dial(ctx1, rtDir)
+	if err != nil {
+		t.Fatalf("daemon.Dial before d2: %v", err)
 	}
+	var snap model.StatusSnapshot
+	if err := c1.Call(ctx1, "status.get", nil, &snap); err != nil {
+		_ = c1.Close()
+		t.Fatalf("status.get before d2: %v", err)
+	}
+	_ = c1.Close()
+
+	// Second daemon must fail on daemon.lock WITHOUT unlinking or breaking active control.sock.
 	opts2 := opts
 	opts2.OnEvent = nil
 	d2, err := daemon.New(opts2)
@@ -115,11 +124,18 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected second daemon startup to fail while daemon.lock is held")
 	}
-	if data, rErr := os.ReadFile(staleSock); rErr != nil || string(data) != "active" {
-		t.Fatalf("second daemon touched control.sock while lock failed: data=%q err=%v", string(data), rErr)
-	}
 
-	// Graceful shutdown removes control.sock (if present) and releases daemon.lock.
+	c2, err := daemon.Dial(ctx1, rtDir)
+	if err != nil {
+		t.Fatalf("active control.sock broken after d2 failed: %v", err)
+	}
+	if err := c2.Call(ctx1, "status.get", nil, &snap); err != nil {
+		_ = c2.Close()
+		t.Fatalf("status.get after d2 failed: %v", err)
+	}
+	_ = c2.Close()
+
+	// Graceful shutdown removes control.sock and releases daemon.lock.
 	cancel1()
 	select {
 	case err := <-done1:
@@ -131,6 +147,9 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 	}
 	waitForEvent(t, evCh, "daemon.stop", 2*time.Second)
 
+	if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("control.sock not removed on shutdown (err=%v)", err)
+	}
 	lock, err := scheduler.AcquireDaemonLock(rtDir)
 	if err != nil {
 		t.Fatalf("daemon.lock not released on shutdown: %v", err)
@@ -140,11 +159,7 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 
 func TestDaemonStaleUnixSocketUnlinkAndSymlinkReject(t *testing.T) {
 	t.Run("unlinks_real_stale_unix_socket", func(t *testing.T) {
-		sockBase, err := os.MkdirTemp("", "ar-sock-*")
-		if err != nil {
-			t.Fatalf("MkdirTemp: %v", err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(sockBase) })
+		sockBase := shortTmpDir(t, "ar-sock-*")
 
 		rtDir := filepath.Join(sockBase, "rt")
 		if err := os.MkdirAll(rtDir, 0o700); err != nil {
@@ -192,9 +207,20 @@ func TestDaemonStaleUnixSocketUnlinkAndSymlinkReject(t *testing.T) {
 		go func() { done <- d.Run(ctx) }()
 		waitForEvent(t, evCh, "daemon.ready", 5*time.Second)
 
-		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected stale unix socket unlinked on startup, stat err=%v", err)
+		info, err := os.Lstat(staleSock)
+		if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected live 0600 unix socket replacing stale socket, info=%v err=%v", info, err)
 		}
+		c, err := daemon.Dial(ctx, rtDir)
+		if err != nil {
+			t.Fatalf("daemon.Dial after replacing stale socket: %v", err)
+		}
+		var snap model.StatusSnapshot
+		if err := c.Call(ctx, "status.get", nil, &snap); err != nil {
+			_ = c.Close()
+			t.Fatalf("status.get after replacing stale socket: %v", err)
+		}
+		_ = c.Close()
 
 		cancel()
 		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
