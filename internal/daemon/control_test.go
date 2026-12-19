@@ -525,6 +525,148 @@ func TestControlSockTickMuSerialization(t *testing.T) {
 	<-done
 }
 
+func TestControlSockAcceptShutdownRace(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		base := shortTmpDir(t, "ar-race-*")
+		rtDir := filepath.Join(base, "rt")
+		cfgPath := filepath.Join(base, "config.yaml")
+		writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
+
+		fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		evCh := make(chan daemon.Event, 16)
+		d, err := daemon.New(daemon.Options{
+			ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir, Store: secret.NewMemoryStore(),
+			AvailMemoryMB: func() (int, bool) { return 8192, true },
+			ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+				return fg, nil
+			},
+			ReviewFunc: func(context.Context, review.RunRequest) (review.RunResult, error) { return review.RunResult{}, nil },
+			OnEvent: func(ev daemon.Event) {
+				select {
+				case evCh <- ev:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("round %d daemon.New: %v", round, err)
+		}
+
+		dCtx, cancel := context.WithCancel(context.Background())
+		runDone := make(chan error, 1)
+		go func() { runDone <- d.Run(dCtx) }()
+		waitForEvent(t, evCh, "daemon.ready", 5*time.Second)
+
+		var stopClients atomic.Bool
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for !stopClients.Load() {
+					c, err := daemon.Dial(context.Background(), rtDir)
+					if err != nil {
+						continue
+					}
+					var snap model.StatusSnapshot
+					_ = c.Call(context.Background(), "status.get", nil, &snap)
+					_ = c.Close()
+				}
+			}()
+		}
+
+		time.Sleep(5 * time.Millisecond)
+		cancel()
+		if err := <-runDone; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("round %d daemon.Run error: %v", round, err)
+		}
+		stopClients.Store(true)
+		wg.Wait()
+	}
+}
+
+func TestClientCloseReadErrRace(t *testing.T) {
+	base := shortTmpDir(t, "ar-close-*")
+	rtDir := filepath.Join(base, "rt")
+	cfgPath := filepath.Join(base, "config.yaml")
+	writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
+
+	var blockRPC atomic.Bool
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+	fg.onListOpen = func() {
+		if blockRPC.Load() {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+	}
+
+	evCh := make(chan daemon.Event, 16)
+	d, err := daemon.New(daemon.Options{
+		ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir, Store: secret.NewMemoryStore(),
+		AvailMemoryMB: func() (int, bool) { return 8192, true },
+		ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+			return fg, nil
+		},
+		ReviewFunc: func(context.Context, review.RunRequest) (review.RunResult, error) { return review.RunResult{}, nil },
+		OnEvent: func(ev daemon.Event) {
+			select {
+			case evCh <- ev:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	dCtx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- d.Run(dCtx) }()
+	waitForEvent(t, evCh, "daemon.ready", 5*time.Second)
+	waitForEvent(t, evCh, "tick.done", 5*time.Second)
+
+	blockRPC.Store(true)
+	client, err := daemon.Dial(dCtx, rtDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+
+	callDone := make(chan error, 1)
+	go func() {
+		var snap model.StatusSnapshot
+		callDone <- client.Call(context.Background(), "tick.run", nil, &snap)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for tick.run handler to block")
+	}
+
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- client.Close() }()
+
+	select {
+	case err := <-callDone:
+		if err == nil {
+			t.Fatal("expected Call to return an error after concurrent Close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Call to return after Close")
+	}
+	<-closeDone
+
+	unblock()
+	cancel()
+	<-runDone
+}
+
 type controlFakeForge struct {
 	mu              sync.Mutex
 	identity        model.Identity
