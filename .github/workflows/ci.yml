@@ -66,3 +66,40 @@ jobs:
           else
             python3 scripts/scan.py --history
           fi
+
+  docker-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build hardened image
+        run: docker build -t pr-auto-review:ci .
+      - name: Verify docker.sock absence and container probe
+        run: |
+          docker run --rm --init --read-only \
+            --security-opt=no-new-privileges \
+            --cap-drop=ALL \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --tmpfs /run/auto-review:rw,size=32m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,size=128m,mode=1777 \
+            --tmpfs /home/reviewer:rw,size=512m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /home/rv:rw,size=512m,mode=0700,uid=10002,gid=10002 \
+            --tmpfs /var/lib/auto-review:rw,size=64m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /var/cache/auto-review-material:rw,size=64m,mode=0755,uid=10001,gid=10001 \
+            --entrypoint /bin/sh \
+            pr-auto-review:ci -c 'test ! -e /var/run/docker.sock'
+          probe_out=$(docker run --rm --init --read-only \
+            --security-opt=no-new-privileges \
+            --cap-drop=ALL \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --tmpfs /run/auto-review:rw,size=32m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,size=128m,mode=1777 \
+            --tmpfs /home/reviewer:rw,size=512m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /home/rv:rw,size=512m,mode=0700,uid=10002,gid=10002 \
+            --tmpfs /var/lib/auto-review:rw,size=64m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /var/cache/auto-review-material:rw,size=64m,mode=0755,uid=10001,gid=10001 \
+            pr-auto-review:ci probe --json)
+          printf '%s\n' "$probe_out"
+          printf '%s\n' "$probe_out" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d.get("ok") and d.get("sandbox_ok") and d.get("sandbox_mode") == "container_uid_10002", d'
