@@ -22,6 +22,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
+	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/mcp"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/review"
@@ -731,5 +732,64 @@ func TestAutoReviewTickWaitFalseDispatchesSynchronouslyBeforeReturn(t *testing.T
 	assertToolResult(t, raw, false)
 	if err := <-done; err != nil {
 		t.Fatalf("Serve: %v", err)
+	}
+}
+
+func TestOfflineAutoReviewHealthReportsTrackersAndFaultedHarnesses(t *testing.T) {
+	base := t.TempDir()
+	rtDir := filepath.Join(base, "rt")
+	if secret.IsTmpfs("/dev/shm") {
+		shmDir, err := os.MkdirTemp("/dev/shm", "ar-mcph-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp /dev/shm: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shmDir) })
+		rtDir = filepath.Join(shmDir, "rt")
+		ts, err := secret.NewTmpfsStore(rtDir)
+		if err != nil {
+			t.Fatalf("NewTmpfsStore: %v", err)
+		}
+		_ = ts.Set(context.Background(), "gh-pat", []byte("gh"+"p_"+strings.Repeat("OffHealth", 4)))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/graphql" {
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"login":"bot"}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"login":"bot","type":"User"}`))
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(base, "config.yaml")
+	cfgYAML := fmt.Sprintf("version: 2\nsecrets:\n  mode: ram\n  runtime_dir: %q\nauth:\n  pat:\n    kind: github-pat\n    token_secret: gh-pat\n    base_url: %q\n  claude:\n    kind: claude-code\ndefaults:\n  forge: github\n  forge_auth: pat\n  tracker: github-issues\n  harness: claude-code\n  harness_auth: claude\n  model: sonnet\nrepos:\n  - repo: acme/api\n", rtDir, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := harness.LatchFault(rtDir, "claude-code", "sonnet", "", "401 expired", nil); err != nil {
+		t.Fatalf("LatchFault: %v", err)
+	}
+	if daemon.IsRunning(rtDir) {
+		t.Fatal("expected daemon.IsRunning == false")
+	}
+
+	resps, _ := runMCPSession(t, mcp.Options{ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir}, "ndjson",
+		map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "auto_review_health", "arguments": map[string]any{}}},
+	)
+	if len(resps) != 1 {
+		t.Fatalf("expected 1 response, got %d", len(resps))
+	}
+	_, data := assertToolResult(t, resps[0], false)
+	trackers, ok := data["trackers"].([]any)
+	if !ok || len(trackers) != 1 || trackers[0].(map[string]any)["kind"] != "github-issues" {
+		t.Fatalf("expected trackers with github-issues, got %v", data["trackers"])
+	}
+	harnesses, ok := data["harnesses"].([]any)
+	if !ok || len(harnesses) != 1 {
+		t.Fatalf("expected 1 harness entry, got %v", data["harnesses"])
+	}
+	h0 := harnesses[0].(map[string]any)
+	if h0["profile"] != "claude" || h0["faulted"] != true || h0["ok"] != false {
+		t.Fatalf("expected faulted=true ok=false for claude harness, got %v", h0)
 	}
 }

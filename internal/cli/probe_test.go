@@ -155,6 +155,7 @@ func TestRunProbeJSONBoolValues(t *testing.T) {
 func TestRunProbeGitAndCloneRoot(t *testing.T) {
 	cloneRoot := filepath.Join(t.TempDir(), "clones")
 	t.Setenv("AUTO_REVIEW_CLONE_ROOT", cloneRoot)
+	t.Setenv("AUTO_REVIEW_MATERIAL_ROOT", filepath.Join(t.TempDir(), "material"))
 
 	t.Run("text", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
