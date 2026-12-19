@@ -2,6 +2,8 @@ package harness_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -206,5 +208,54 @@ func TestExtractErrorContractAcrossHarnesses(t *testing.T) {
 			t.Fatalf("%s.ExtractError(nil, stderr) = %q, want substring", kind, got)
 		}
 		_ = h.ExtractError(nil, nil)
+	}
+}
+
+func TestExecutePreservesRunErrorChainAndScrubs(t *testing.T) {
+	ctx := context.Background()
+	tok := "harness-wrap-secret-" + strings.Repeat("Q9", 8)
+	skTok := "sk-" + "ant-" + "api03-" + strings.Repeat("Xy78_-", 4)
+	sentinels := []struct {
+		name     string
+		sentinel error
+	}{
+		{name: "deadline_exceeded", sentinel: context.DeadlineExceeded},
+		{name: "canceled", sentinel: context.Canceled},
+		{name: "perimeter_failed", sentinel: model.ErrPerimeterFailed},
+	}
+
+	for _, kind := range []string{"claude-code", "agy"} {
+		for _, tc := range sentinels {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				store := secret.NewMemoryStore()
+				if err := store.Set(ctx, "tok", []byte(tok)); err != nil {
+					t.Fatalf("store.Set: %v", err)
+				}
+				runner := &stubRunner{
+					res: sandbox.RunResult{Stderr: []byte("stderr leak " + tok + " " + skTok), ExitCode: 1},
+					err: fmt.Errorf("runner fault %s: %w", tok, tc.sentinel),
+				}
+				h, err := factory.New(model.AuthProfile{Kind: kind, TokenSecret: "tok"}, store, "", runner)
+				if err != nil {
+					t.Fatalf("factory.New(%q): %v", kind, err)
+				}
+				rm, err := h.ResolveModel("")
+				if err != nil {
+					t.Fatalf("ResolveModel: %v", err)
+				}
+				_, err = h.Execute(ctx, harness.InvocationRequest{
+					Model:   rm,
+					Task:    "task",
+					WorkDir: "/tmp/w",
+					HomeDir: "/tmp/h",
+				})
+				if !errors.Is(err, tc.sentinel) {
+					t.Fatalf("errors.Is(err, %v) = false (err=%v)", tc.sentinel, err)
+				}
+				if strings.Contains(err.Error(), tok) || strings.Contains(err.Error(), skTok) {
+					t.Fatalf("error leaked secret: %q", err.Error())
+				}
+			})
+		}
 	}
 }

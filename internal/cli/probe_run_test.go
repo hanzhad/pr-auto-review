@@ -12,6 +12,15 @@ import (
 )
 
 func TestRunProbeSandboxRunSelfCheck(t *testing.T) {
+	stickyTmp, err := os.MkdirTemp("", "auto-review-sticky-*")
+	if err != nil {
+		t.Fatalf("mkdtemp stickyTmp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(stickyTmp) })
+	if err := os.Chmod(stickyTmp, os.ModeSticky|0o777); err != nil {
+		t.Fatalf("chmod stickyTmp: %v", err)
+	}
+	t.Setenv("TMPDIR", stickyTmp)
 	base := t.TempDir()
 	_ = os.Chmod(base, 0o755)
 	matRoot := filepath.Join(base, "material")
@@ -58,6 +67,15 @@ func TestRunProbeSandboxRunSelfCheck(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("expected materialRoot %q to be clean after RunProbe, found %d entries", matRoot, len(entries))
+	}
+	tmpEntries, err := os.ReadDir(stickyTmp)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", stickyTmp, err)
+	}
+	for _, e := range tmpEntries {
+		if strings.HasPrefix(e.Name(), "auto-review-probe-rv-") {
+			t.Fatalf("leftover probe rv home %q in %q", e.Name(), stickyTmp)
+		}
 	}
 
 	stdout.Reset()
