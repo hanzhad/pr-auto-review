@@ -1,16 +1,21 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
+	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
+	"github.com/hanzhad/pr-auto-review/internal/mcp"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -29,6 +34,7 @@ Commands:
   check     Check PR review status for a repository
   tick      Prepare and run a review tick
   status    Show scheduler and daemon status
+  mcp       Run built-in stdio JSON-RPC 2.0 MCP server
   version   Print binary version
   probe     Verify embedded prompts, sandbox profile, and git ops
   help      Show this help text
@@ -122,6 +128,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return cli.RunTick(rest, stdout, stderr)
 	case "status":
 		return cli.RunStatus(rest, stdout, stderr)
+	case "mcp":
+		return runMCP(rest, os.Stdin, stdout, stderr)
 	case "version":
 		if err := cli.EnsureOnlyJSONFlag(rest); err != nil {
 			return cli.Fail(wantJSON, stdout, stderr, err.Error())
@@ -140,4 +148,40 @@ func run(args []string, stdout, stderr io.Writer) int {
 	default:
 		return cli.Fail(wantJSON, stdout, stderr, secret.NewScrubber().Scrub(fmt.Sprintf("unknown command: %s", cmd)))
 	}
+}
+
+func runMCP(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+		_, _ = io.WriteString(stdout, "Usage: auto-review mcp [--config <path>] [--runtime-dir <dir>] [--vps-secrets]\n")
+		return 0
+	}
+	var cfgFlag, rtFlag string
+	var vpsFlag bool
+	for i := 0; i < len(args); i++ {
+		name, val, hasEq := strings.Cut(args[i], "=")
+		if (name == "--config" || name == "--runtime-dir") && !hasEq && i+1 < len(args) {
+			i, val, hasEq = i+1, args[i+1], true
+		}
+		if name == "--config" && hasEq {
+			cfgFlag = val
+		} else if name == "--runtime-dir" && hasEq {
+			rtFlag = val
+		} else if name == "--vps-secrets" && (!hasEq || val == "true" || val == "false") {
+			vpsFlag = !hasEq || val == "true"
+		} else {
+			fmt.Fprintf(stderr, "error: invalid mcp argument %s\n", args[i])
+			return 1
+		}
+	}
+	cfgPath, explicit, err := config.ResolvePath(cfgFlag)
+	if err == nil {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		err = mcp.New(mcp.Options{Stdin: stdin, Stdout: stdout, Stderr: stderr, ConfigPath: cfgPath, ConfigExplicit: explicit, RuntimeDir: rtFlag, VPSMode: vpsFlag, Version: version}).Serve(ctx)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %s\n", secret.NewScrubber().Scrub(err.Error()))
+		return 1
+	}
+	return 0
 }

@@ -5,33 +5,34 @@ description: Inspect and manage sandboxed pull request reviews through the pr-au
 
 # pr-auto-review
 
-Use this skill to inspect review status and manage registered repositories through MCP.
+Use this skill to inspect daemon state and manage repositories through MCP.
 
 ## Available MCP Tools
 
 ### Read-Only (`allow`)
 
-- `auto_review_status`: Read daemon status, missing tokens, and active review counts.
-- `auto_review_list`: List registered repositories and their pause states.
+- `auto_review_status`: Read daemon phase, active reviews, and recent results.
+- `auto_review_list`: List registered repositories and pause states.
+- `auto_review_health`: Check runtime directory, secret readiness, and adapter health.
+- `auto_review_logs`: Tail scrubbed daemon log lines (1 to 200).
 
 ### Mutating (`ask`)
 
-- `auto_review_setup`: Register and clone a repository (`repo`, optional `all`, `self_review`).
-- `auto_review_toggle`: Pause or resume reviews for a repository (`repo`, `action`, optional `reason`).
+- `auto_review_repo_add`: Register or update a repository in `config.yaml`.
+- `auto_review_repo_pause`: Pause automated reviews for a repository.
+- `auto_review_repo_resume`: Resume automated reviews for a paused repository.
+- `auto_review_tick`: Trigger a review tick with optional bounded `wait`.
 
 ## CLI-Only Security Boundaries
 
-Never attempt to run secret or daemon-control actions through MCP. Run these commands only in an operator terminal:
+Run secret and daemon lifecycle commands only in an operator terminal:
 
-- `token`
-- `claude-token`
-- `credential`
-- `login`
-- `unlock-token`
-- `tick`, `set-global`, `up`, `down`
+- `secret set`
+- `secret import`
+- `daemon`
 
 ## Workflow
 
-1. Run `auto_review_status` and `auto_review_list` to verify daemon health and repository state.
-2. Confirm with the owner before calling `auto_review_setup` or `auto_review_toggle`.
-3. Ask the operator to run `unlock-token`, `credential`, or `login` in a terminal if tokens or credentials are missing.
+1. Run `auto_review_status`, `auto_review_list`, and `auto_review_health` first.
+2. Confirm with the owner before calling any `ask` tool (`auto_review_repo_add`, `auto_review_repo_pause`, `auto_review_repo_resume`, `auto_review_tick`).
+3. Ask the operator to run `auto-review secret set` or `auto-review secret import` in a terminal if secrets are missing.
