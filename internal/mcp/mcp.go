@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,10 +19,8 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
-	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
-	"github.com/hanzhad/pr-auto-review/internal/harness/factory"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/scheduler"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
@@ -326,40 +323,16 @@ func toolHealth(ctx context.Context, cfg model.Config, mode string, st secret.St
 		}
 		return resOut(sc, false, "health ok", res)
 	}
-	var secNames []string
-	forges, harnesses := []map[string]any{}, []map[string]any{}
-	for _, name := range slices.Sorted(maps.Keys(cfg.Auth)) {
-		p := cfg.Auth[name]
-		for _, sn := range []string{p.PrivateKeySecret, p.TokenSecret} {
-			if sn != "" && !slices.Contains(secNames, sn) {
-				secNames = append(secNames, sn)
-			}
-		}
-		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if p.Kind == "github-pat" || p.Kind == "github-app" {
-			id := model.Identity{}
-			fg, fErr := github.New(p, st, nil)
-			if fErr == nil {
-				if fErr = fg.Health(pCtx, ""); fErr == nil {
-					id, fErr = fg.WhoAmI(pCtx)
-				}
-			}
-			forges = append(forges, map[string]any{"profile": name, "kind": p.Kind, "ok": fErr == nil, "login": id.Login, "error": errMsg(sc, fErr)})
-		} else if p.Kind == "claude-code" || p.Kind == "agy" {
-			h, hErr := factory.New(p, st, "")
-			if hErr == nil {
-				hErr = h.Probe(pCtx)
-			}
-			harnesses = append(harnesses, map[string]any{"profile": name, "kind": p.Kind, "ok": hErr == nil, "error": errMsg(sc, hErr)})
-		}
-		cancel()
+	hp, err := daemon.EvaluateHealth(ctx, cfg, mode, cfg.Secrets.RuntimeDir, st, nil)
+	var m map[string]any
+	if err == nil {
+		b, mErr := json.Marshal(hp)
+		err = cmp.Or(mErr, json.Unmarshal(b, &m))
 	}
-	slices.Sort(secNames)
-	statuses, err := st.Status(ctx, secNames)
 	if err != nil {
 		return errRes(sc, err)
 	}
-	return resOut(sc, false, fmt.Sprintf("mode=%s secrets=%d forges=%d", mode, len(statuses), len(forges)), map[string]any{"ok": true, "mode": mode, "runtime_dir": cfg.Secrets.RuntimeDir, "secrets": statuses, "forges": forges, "harnesses": harnesses})
+	return resOut(sc, false, fmt.Sprintf("mode=%s secrets=%d forges=%d", mode, len(hp.Secrets), len(hp.Forges)), m)
 }
 
 func toolLogs(ctx context.Context, rtDir string, sc *secret.Scrubber, lines int) toolResult {
@@ -487,12 +460,6 @@ func resOut(sc *secret.Scrubber, isErr bool, text string, data map[string]any) t
 func errRes(sc *secret.Scrubber, err error) toolResult {
 	msg := sc.Scrub(err.Error())
 	return resOut(sc, true, msg, map[string]any{"ok": false, "error": msg})
-}
-func errMsg(sc *secret.Scrubber, err error) string {
-	if err == nil {
-		return ""
-	}
-	return sc.Scrub(err.Error())
 }
 func strArg(args map[string]any, k string) string { s, _ := args[k].(string); return s }
 func scrubAny(sc *secret.Scrubber, v any) any {
