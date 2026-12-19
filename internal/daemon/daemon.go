@@ -127,7 +127,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	defer func() { _ = ln.Close() }()
 	var rpcWG sync.WaitGroup
+	acceptDone := make(chan struct{})
 	go func() {
+		defer close(acceptDone)
 		for c, e := ln.Accept(); e == nil; c, e = ln.Accept() {
 			d.conns.Store(c, struct{}{})
 			rpcWG.Add(1)
@@ -140,6 +142,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			timer.Stop()
 			_ = ln.Close()
+			<-acceptDone
 			d.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
 			rpcWG.Wait()
 			d.tickMu.Lock()

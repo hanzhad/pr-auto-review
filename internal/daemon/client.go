@@ -64,9 +64,11 @@ func Dial(ctx context.Context, rtDir string) (*Client, error) {
 	}
 	c := &Client{conn: conn, enc: json.NewEncoder(conn), pending: map[int64]chan rpcMsg{}, closed: make(chan struct{})}
 	go func() {
+		defer close(c.closed)
 		for dec := json.NewDecoder(c.conn); ; {
 			var m rpcMsg
-			if c.readErr = dec.Decode(&m); c.readErr != nil {
+			if err := dec.Decode(&m); err != nil {
+				c.readErr = err
 				_ = c.Close()
 				return
 			}
@@ -81,7 +83,11 @@ func Dial(ctx context.Context, rtDir string) (*Client, error) {
 	}()
 	return c, nil
 }
-func (c *Client) Close() error { c.once.Do(func() { close(c.closed) }); return c.conn.Close() }
+func (c *Client) Close() error {
+	var err error
+	c.once.Do(func() { err = c.conn.Close() })
+	return err
+}
 func (c *Client) Call(ctx context.Context, method string, params, out any) error {
 	ctx, id, ch := cmp.Or(ctx, context.Background()), c.nextID.Add(1), make(chan rpcMsg, 1)
 	c.pendMu.Lock()
