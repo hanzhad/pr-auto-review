@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
+	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
@@ -23,6 +24,10 @@ import (
 )
 
 func RunTick(args []string, stdout, stderr io.Writer) int {
+	return RunTickWith(args, stdout, stderr, ContainerCapOptions{})
+}
+
+func RunTickWith(args []string, stdout, stderr io.Writer, caps ContainerCapOptions) int {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		_, _ = io.WriteString(stdout, "Usage: auto-review tick [<owner/repo>] [--pr <N> [--dry-run]] [--config <path>] [--vps-secrets] [--json]\n")
 		return 0
@@ -62,13 +67,23 @@ func RunTick(args []string, stdout, stderr io.Writer) int {
 	}
 	sc := store.Scrubber()
 	if vals["--pr"] == "" {
-		lock, lErr := scheduler.AcquireDaemonLock(cfg.Secrets.RuntimeDir)
 		var snap model.StatusSnapshot
-		if lErr == nil {
-			defer func() { _ = lock.Close() }()
-			snap, lErr = scheduler.New(scheduler.Options{Store: store}).Tick(context.Background(), cfg)
+		var lErr error
+		if daemon.IsRunning(cfg.Secrets.RuntimeDir) {
+			lErr = callDaemon(cfg.Secrets.RuntimeDir, 20*time.Minute, "tick.run", nil, &snap)
+		} else if caps.missingSetUID() {
+			lErr = errors.New("tick inside container without CAP_SETUID requires a running daemon (start 'auto-review daemon' or grant CAP_SETUID)")
+		} else {
+			var lock io.Closer
+			if lock, lErr = scheduler.AcquireDaemonLock(cfg.Secrets.RuntimeDir); lErr == nil {
+				defer func() { _ = lock.Close() }()
+				snap, lErr = scheduler.New(scheduler.Options{Store: store}).Tick(context.Background(), cfg)
+			}
 		}
 		return emitCLIResult(args, stdout, stderr, map[string]any{"ok": true, "phase": snap.Phase, "queued": len(snap.Queued), "reviewed": len(snap.RecentResults), "errors": len(snap.TickErrors)}, fmt.Sprintf("tick complete results=%d errors=%d queued=%d\n", len(snap.RecentResults), len(snap.TickErrors), len(snap.Queued)), sc, lErr)
+	}
+	if !bools["--dry-run"] && caps.missingSetUID() {
+		return emitCLIResult(args, stdout, stderr, nil, "", sc, errors.New("tick inside container without CAP_SETUID requires a running daemon (start 'auto-review daemon' or grant CAP_SETUID)"))
 	}
 	repo := ""
 	if len(pos) == 1 {

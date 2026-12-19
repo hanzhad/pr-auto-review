@@ -9,18 +9,28 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
+	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
-func openStoreForCLI(cfgPath string, explicit, vpsFlag, allowMem bool, stderr io.Writer) (model.Config, string, secret.Store, error) {
+func loadConfigForCLI(cfgPath string, explicit bool) (model.Config, error) {
 	cfg, err := config.LoadOrDefault(cfgPath, explicit)
 	if err != nil {
 		if pe, ok := err.(*os.PathError); ok {
 			err = fmt.Errorf("config %s failed: %w", pe.Op, pe.Err)
 		}
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+func openStoreForCLI(cfgPath string, explicit, vpsFlag, allowMem bool, stderr io.Writer) (model.Config, string, secret.Store, error) {
+	cfg, err := loadConfigForCLI(cfgPath, explicit)
+	if err != nil {
 		return cfg, "", nil, err
 	}
 	mode := cfg.Secrets.Mode
@@ -74,6 +84,46 @@ func runSecretSub(args []string, stdin io.Reader, stderr io.Writer) (map[string]
 	vals, bools, pos, cfgPath, explicit, err := parseRepoCmd(args[1:], valFlags, boolFlags, wantPos)
 	if err != nil {
 		return nil, "", nil, err
+	}
+	cfg, err := loadConfigForCLI(cfgPath, explicit)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	mode := cfg.Secrets.Mode
+	if bools["--vps-secrets"] {
+		mode = "vps"
+	}
+	if mode != "vps" && daemon.IsRunning(cfg.Secrets.RuntimeDir) {
+		sc := secret.NewScrubber()
+		raw, err := secret.ReadLimited(stdin)
+		if err != nil {
+			return nil, "", sc, err
+		}
+		sc.Add(raw)
+		if sub == "set" {
+			norm, nErr := secret.NormalizeValue(raw)
+			if nErr == nil {
+				nErr = secret.ValidateName(pos[0])
+			}
+			if nErr != nil {
+				return nil, "", sc, nErr
+			}
+			sc.Add(norm)
+			err = callDaemon(cfg.Secrets.RuntimeDir, 30*time.Second, "secret.set", map[string]any{"name": pos[0], "value": string(norm)}, nil)
+			return map[string]any{"ok": true, "mode": mode, "name": pos[0]}, fmt.Sprintf("set secret %s (%s)\n", pos[0], mode), sc, err
+		}
+		items, pErr := secret.ParseImport(cmp.Or(vals["--format"], "auto"), raw)
+		if pErr != nil {
+			return nil, "", sc, pErr
+		}
+		strItems, names := make(map[string]string, len(items)), make([]string, 0, len(items))
+		for k, v := range items {
+			sc.Add(v)
+			strItems[k], names = string(v), append(names, k)
+		}
+		slices.Sort(names)
+		err = callDaemon(cfg.Secrets.RuntimeDir, 30*time.Second, "secret.import", map[string]any{"items": strItems}, nil)
+		return map[string]any{"ok": true, "mode": mode, "imported": names}, fmt.Sprintf("imported %d secret(s) (%s)\n", len(names), mode), sc, err
 	}
 	_, mode, store, err := openStoreForCLI(cfgPath, explicit, bools["--vps-secrets"], false, stderr)
 	if err != nil {

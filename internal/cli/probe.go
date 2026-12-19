@@ -12,18 +12,53 @@ import (
 	"time"
 
 	assets "github.com/hanzhad/pr-auto-review"
+	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/diff"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/sandbox"
+	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
 // RunProbe verifies prompt rendering, sandbox profile availability, diff classification, gitops, and sandbox isolation.
 func RunProbe(args []string, stdout, stderr io.Writer) int {
+	return RunProbeWith(args, stdout, stderr, ContainerCapOptions{})
+}
+
+func RunProbeWith(args []string, stdout, stderr io.Writer, caps ContainerCapOptions) int {
+	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
+		_, _ = io.WriteString(stdout, "Usage: auto-review probe [--json]\n")
+		return 0
+	}
 	wantJSON := HasJSONFlag(args)
 	if err := EnsureOnlyJSONFlag(args); err != nil {
 		return Fail(wantJSON, stdout, stderr, err.Error())
+	}
+	if rtDir := resolveProbeRuntimeDir(); daemon.IsRunning(rtDir) {
+		var res struct {
+			OK           bool   `json:"ok"`
+			CloneRoot    string `json:"clone_root"`
+			MaterialRoot string `json:"material_root"`
+			SandboxOK    bool   `json:"sandbox_ok"`
+			SandboxMode  string `json:"sandbox_mode"`
+		}
+		if err := callDaemon(rtDir, 30*time.Second, "probe.run", nil, &res); err != nil {
+			return Fail(wantJSON, stdout, stderr, secret.NewScrubber().Scrub(err.Error()))
+		}
+		if wantJSON {
+			WriteJSON(stdout, res)
+		} else {
+			_, _ = fmt.Fprintf(stdout, "probe ok (daemon): clone_root=%s material_root=%s sandbox=%v (%s)\n",
+				res.CloneRoot, res.MaterialRoot, res.SandboxOK, res.SandboxMode)
+		}
+		if !res.OK {
+			return 1
+		}
+		return 0
+	}
+	if caps.missingSetUID() {
+		return Fail(wantJSON, stdout, stderr, "probe inside container without CAP_SETUID requires a running daemon (start 'auto-review daemon' or grant CAP_SETUID)")
 	}
 	promptCount, err := probePrompts()
 	if err != nil {

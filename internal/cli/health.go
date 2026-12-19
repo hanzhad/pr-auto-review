@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/factory"
@@ -42,6 +43,16 @@ type harnessHealth struct {
 	Error   string `json:"error"`
 }
 
+type healthPayload struct {
+	OK         bool            `json:"ok"`
+	Mode       string          `json:"mode"`
+	RuntimeDir string          `json:"runtime_dir"`
+	Secrets    []secret.Status `json:"secrets"`
+	Forges     []forgeHealth   `json:"forges"`
+	Trackers   []trackerHealth `json:"trackers,omitempty"`
+	Harnesses  []harnessHealth `json:"harnesses,omitempty"`
+}
+
 func RunHealth(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
 		_, _ = io.WriteString(stdout, "Usage: auto-review health [flags]\n")
@@ -54,6 +65,28 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 	cfg, mode, store, err := openStoreForCLI(cfgPath, explicit, bools["--vps-secrets"], true, stderr)
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
+	}
+	sc := store.Scrubber()
+	if mode != "vps" && daemon.IsRunning(cfg.Secrets.RuntimeDir) {
+		var hp healthPayload
+		if err := callDaemon(cfg.Secrets.RuntimeDir, 30*time.Second, "health.get", nil, &hp); err != nil {
+			return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
+		}
+		for i := range hp.Forges {
+			hp.Forges[i].Error = sc.Scrub(hp.Forges[i].Error)
+		}
+		for i := range hp.Trackers {
+			hp.Trackers[i].Error = sc.Scrub(hp.Trackers[i].Error)
+		}
+		for i := range hp.Harnesses {
+			hp.Harnesses[i].Error = sc.Scrub(hp.Harnesses[i].Error)
+		}
+		if HasJSONFlag(args) {
+			WriteJSON(stdout, hp)
+		} else {
+			_, _ = io.WriteString(stdout, sc.Scrub(formatHealthText(hp)))
+		}
+		return 0
 	}
 	var names, forgeNames, harnessNames []string
 	for name, p := range cfg.Auth {
@@ -78,7 +111,7 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 	for _, st := range statuses {
 		fmt.Fprintf(&b, "%s\tsource=%s\treadiness=%s\n", st.Name, st.Source, st.Readiness)
 	}
-	forges, sc := make([]forgeHealth, 0, len(forgeNames)), store.Scrubber()
+	forges := make([]forgeHealth, 0, len(forgeNames))
 	for _, name := range forgeNames {
 		prof := cfg.Auth[name]
 		fh := forgeHealth{Profile: name, Kind: prof.Kind}
@@ -110,6 +143,24 @@ func RunHealth(args []string, stdout, stderr io.Writer) int {
 		"trackers":    trackers,
 		"harnesses":   harnesses,
 	}, b.String(), sc, err)
+}
+
+func formatHealthText(hp healthPayload) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "mode=%s runtime_dir=%s\n", hp.Mode, hp.RuntimeDir)
+	for _, st := range hp.Secrets {
+		fmt.Fprintf(&b, "%s\tsource=%s\treadiness=%s\n", st.Name, st.Source, st.Readiness)
+	}
+	for _, fh := range hp.Forges {
+		fmt.Fprintf(&b, "forge=%s\tkind=%s\tok=%v\tlogin=%s\terror=%s\n", fh.Profile, fh.Kind, fh.OK, fh.Login, fh.Error)
+	}
+	for _, th := range hp.Trackers {
+		fmt.Fprintf(&b, "tracker=%s\tkind=%s\tok=%v\terror=%s\n", th.Profile, th.Kind, th.OK, th.Error)
+	}
+	for _, hh := range hp.Harnesses {
+		fmt.Fprintf(&b, "harness=%s\tkind=%s\tmodel=%s\tok=%v\tfaulted=%v\terror=%s\n", hh.Profile, hh.Kind, hh.Model, hh.OK, hh.Faulted, hh.Error)
+	}
+	return b.String()
 }
 
 func probeTrackerHealth(cfg model.Config, store secret.Store, sc *secret.Scrubber, b *strings.Builder) []trackerHealth {
