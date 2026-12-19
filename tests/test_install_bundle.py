@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
@@ -397,6 +398,33 @@ class InstallScriptTests(unittest.TestCase):
             self.assertEqual(apply_proc.returncode, 0, apply_proc.stderr or apply_proc.stdout)
             self.assertEqual(claude_json.read_bytes(), original_bytes)
 
+    def test_install_script_stdlib_only_and_v2_contract(self) -> None:
+        source = _read_clean_text(INSTALL_SCRIPT)
+        for obsolete in OBSOLETE_V1_MCP_REFS + ("auto-review.sh", "projects.json"):
+            self.assertNotIn(obsolete, source, f"install.py still references v1 symbol {obsolete!r}")
+
+        tree = ast.parse(source, filename=str(INSTALL_SCRIPT))
+        stdlib = sys.stdlib_module_names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".", 1)[0], stdlib)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertIn(node.module.split(".", 1)[0], stdlib)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = _run_install(
+                "local",
+                "--python-cmd",
+                "python3",
+                "--dry-run",
+                "--json",
+                home=Path(tmpdir),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            entry = _server_entry(json.loads(proc.stdout)["snippets"]["antigravity"])
+            self.assertEqual(entry, {"command": "auto-review", "args": ["mcp"]})
+
 
 class ReadmeMatrixTests(unittest.TestCase):
     def test_readme_contains_platform_matrix_snippets_and_boundaries(self) -> None:
@@ -410,15 +438,29 @@ class ReadmeMatrixTests(unittest.TestCase):
         self.assertIn("allow", readme)
         self.assertIn("ask", readme)
         self.assertIn("cli-only", readme.lower())
-        for tool in (
-            "auto_review_status",
-            "auto_review_list",
-            "auto_review_setup",
-            "auto_review_toggle",
+        for tool in V2_MCP_TOOLS:
+            self.assertIn(tool, readme, f"README.md missing v2 MCP tool {tool}")
+        for cli_cmd in (
+            "auto-review mcp",
+            "daemon",
+            "secret set",
+            "secret import",
+            "repo",
+            "health",
+            "check",
+            "tick",
+            "status",
+            "probe",
         ):
-            self.assertIn(tool, readme)
-        for cli_only in ("token", "claude-token", "credential", "login", "unlock-token"):
-            self.assertIn(cli_only, readme)
+            self.assertIn(cli_cmd, readme, f"README.md missing v2 CLI reference {cli_cmd!r}")
+        for obsolete in OBSOLETE_V1_MCP_REFS + (
+            "bin/auto-review",
+            "auto-review.sh",
+            "entrypoint.sh",
+            "projects.json",
+            "projects.example.json",
+        ):
+            self.assertNotIn(obsolete, readme, f"README.md still references v1 symbol {obsolete!r}")
 
 
 if __name__ == "__main__":
