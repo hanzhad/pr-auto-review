@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -9,7 +10,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,6 +79,20 @@ func (d *Daemon) serveConn(ctx context.Context, conn net.Conn, wg *sync.WaitGrou
 func (d *Daemon) handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "tick.run":
+		var p struct {
+			Wait *bool `json:"wait"`
+		}
+		if len(params) > 0 && string(bytes.TrimSpace(params)) != "null" && json.Unmarshal(params, &p) != nil {
+			return nil, errBadParams
+		}
+		if p.Wait != nil && !*p.Wait {
+			d.rpcWG.Add(1)
+			go func() {
+				defer d.rpcWG.Done()
+				_, _ = d.RunTick(ctx)
+			}()
+			return map[string]any{"triggered": true}, nil
+		}
 		return d.RunTick(ctx)
 	case "status.get":
 		return scheduler.ReadStatus(d.opts.RuntimeDir)
@@ -138,39 +152,19 @@ func (d *Daemon) handle(ctx context.Context, method string, params json.RawMessa
 }
 
 func (d *Daemon) forgeFor(ctx context.Context, cfg model.Config, r model.RepoConfig) (forge.Forge, error) {
+	st := d.schedStore()
 	if d.opts.ForgeFactory != nil {
-		return d.opts.ForgeFactory(ctx, cfg, r, d.opts.Store)
+		return d.opts.ForgeFactory(ctx, cfg, r, st)
 	}
 	if fa := cmp.Or(r.ForgeAuth, cfg.Defaults.ForgeAuth); cmp.Or(r.Forge, cfg.Defaults.Forge) == "github" && fa != "" {
-		return github.New(cfg.Auth[fa], d.opts.Store, nil)
+		return github.New(cfg.Auth[fa], st, nil)
 	}
 	return nil, errors.New("no github forge_auth")
 }
 
-func (d *Daemon) rpcHealth(ctx context.Context) (map[string]any, error) {
-	cfg, sc, forges := d.currentConfig(), harness.ScrubberOf(d.opts.Store), []map[string]any{}
-	var sec []string
-	for n, p := range cfg.Auth {
-		for _, s := range []string{p.PrivateKeySecret, p.TokenSecret} {
-			if s != "" && !slices.Contains(sec, s) {
-				sec = append(sec, s)
-			}
-		}
-		if p.Kind == "github-pat" || p.Kind == "github-app" {
-			pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			fg, err := d.forgeFor(pCtx, cfg, model.RepoConfig{Forge: "github", ForgeAuth: n})
-			var id model.Identity
-			if err == nil {
-				if err = fg.Health(pCtx, ""); err == nil {
-					id, err = fg.WhoAmI(pCtx)
-				}
-			}
-			cancel()
-			forges = append(forges, map[string]any{"profile": n, "kind": p.Kind, "ok": err == nil, "login": id.Login, "error": scrubErr(sc, err)})
-		}
-	}
-	st, err := d.opts.Store.Status(ctx, sec)
-	return map[string]any{"ok": true, "mode": cfg.Secrets.Mode, "runtime_dir": d.opts.RuntimeDir, "secrets": st, "forges": forges}, err
+func (d *Daemon) rpcHealth(ctx context.Context) (HealthPayload, error) {
+	cfg := d.currentConfig()
+	return EvaluateHealth(ctx, cfg, cfg.Secrets.Mode, d.opts.RuntimeDir, d.opts.Store, d.forgeFor)
 }
 
 func (d *Daemon) rpcCheck(ctx context.Context, raw json.RawMessage) (any, error) {

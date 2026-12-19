@@ -22,6 +22,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
+	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/mcp"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/review"
@@ -565,7 +566,10 @@ func TestSecurityBoundariesSchemaValidationAndTickTimeout(t *testing.T) {
 		}
 	}
 	assertToolResult(t, resps[runtimeFailStart-1], true)
-	assertToolResult(t, resps[runtimeFailStart], true)
+	_, emptyLogs := assertToolResult(t, resps[runtimeFailStart], false)
+	if lines, ok := emptyLogs["lines"].([]any); !ok || len(lines) != 0 {
+		t.Fatalf("auto_review_logs without daemon.log expected empty lines:[], got %+v", emptyLogs)
+	}
 	_, stoppedSt := assertToolResult(t, resps[runtimeFailStart+1], false)
 	if stoppedSt["phase"] != "stopped" {
 		t.Fatalf("expected phase=stopped when daemon down, got %v", stoppedSt)
@@ -602,13 +606,21 @@ func TestSecurityBoundariesSchemaValidationAndTickTimeout(t *testing.T) {
 				enc := json.NewEncoder(conn)
 				for {
 					var req struct {
-						ID     int64  `json:"id"`
-						Method string `json:"method"`
+						ID     int64           `json:"id"`
+						Method string          `json:"method"`
+						Params json.RawMessage `json:"params"`
 					}
 					if dec.Decode(&req) != nil {
 						return
 					}
 					if req.Method == "tick.run" {
+						var p struct {
+							Wait *bool `json:"wait"`
+						}
+						if json.Unmarshal(req.Params, &p) == nil && p.Wait != nil && !*p.Wait {
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"triggered": true}})
+							continue
+						}
 						<-release
 					}
 					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": model.StatusSnapshot{Phase: "idle", IntervalS: 60}})
@@ -633,5 +645,151 @@ func TestSecurityBoundariesSchemaValidationAndTickTimeout(t *testing.T) {
 	assertToolResult(t, tResps[1], true)  // wait=true hits bounded TickWaitMax timeout cleanly
 	if p := decodeRPC(t, tResps[2]); p.Error != nil {
 		t.Fatalf("ping after bounded tick timeout failed: %+v", p.Error)
+	}
+}
+
+func startTestMCP(t *testing.T, opts mcp.Options) (io.WriteCloser, *bufio.Reader, chan error) {
+	t.Helper()
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	opts.Stdin, opts.Stdout, opts.Stderr = inR, outW, io.Discard
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { defer func() { _ = outW.Close() }(); done <- mcp.New(opts).Serve(ctx) }()
+	return inW, bufio.NewReader(outR), done
+}
+
+func TestOversizedContentLengthRejectedCleanly(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	_ = os.WriteFile(cfgPath, []byte("version: 2\n"), 0o600)
+	for _, cl := range []string{"9223372036854775807", "2147483647"} {
+		t.Run("len_"+cl, func(t *testing.T) {
+			inW, br, done := startTestMCP(t, mcp.Options{ConfigPath: cfgPath, ConfigExplicit: true})
+			go func() { _, _ = fmt.Fprintf(inW, "Content-Length: %s\r\n\r\n", cl); _ = inW.Close() }()
+			raw, err := readLSPFrame(br)
+			if err != nil {
+				t.Fatalf("readLSPFrame: %v", err)
+			}
+			if r := decodeRPC(t, raw); r.Error == nil || r.Error.Code != -32700 {
+				t.Fatalf("expected -32700 for Content-Length %s, got %+v", cl, r)
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("Serve: %v", err)
+			}
+		})
+	}
+}
+
+func TestAutoReviewTickWaitFalseDispatchesSynchronouslyBeforeReturn(t *testing.T) {
+	base := shortMCPTmpDir(t, "ar-msync-*")
+	rtDir, cfgPath := filepath.Join(base, "rt"), filepath.Join(base, "config.yaml")
+	_ = os.MkdirAll(rtDir, 0o700)
+	_ = os.WriteFile(cfgPath, []byte(fmt.Sprintf("version: 2\nsecrets:\n  mode: ram\n  runtime_dir: %q\n", rtDir)), 0o600)
+	ln, err := net.Listen("unix", filepath.Join(rtDir, "control.sock"))
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	_ = os.Chmod(filepath.Join(rtDir, "control.sock"), 0o600)
+
+	var dispatched, gotWaitFalse atomic.Bool
+	go func() {
+		for conn, err := ln.Accept(); err == nil; conn, err = ln.Accept() {
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				for dec, enc := json.NewDecoder(c), json.NewEncoder(c); ; {
+					var req struct {
+						ID     int64
+						Method string
+						Params json.RawMessage
+					}
+					if dec.Decode(&req) != nil {
+						return
+					}
+					if req.Method == "tick.run" {
+						var p struct{ Wait *bool }
+						gotWaitFalse.Store(json.Unmarshal(req.Params, &p) == nil && p.Wait != nil && !*p.Wait)
+						time.Sleep(20 * time.Millisecond)
+						dispatched.Store(true)
+					}
+					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"triggered": true}})
+				}
+			}(conn)
+		}
+	}()
+
+	inW, br, done := startTestMCP(t, mcp.Options{ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir})
+	_, _ = inW.Write(frameNDJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "auto_review_tick", "arguments": map[string]any{"repo": "acme/api", "wait": false}}}))
+	raw, err := readNDJSONFrame(br)
+	if err != nil {
+		t.Fatalf("readNDJSONFrame: %v", err)
+	}
+	if !dispatched.Load() || !gotWaitFalse.Load() {
+		t.Fatalf("tick.run(wait:false) not dispatched synchronously before response (dispatched=%v gotWaitFalse=%v)", dispatched.Load(), gotWaitFalse.Load())
+	}
+	_ = inW.Close()
+	assertToolResult(t, raw, false)
+	if err := <-done; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+}
+
+func TestOfflineAutoReviewHealthReportsTrackersAndFaultedHarnesses(t *testing.T) {
+	base := t.TempDir()
+	rtDir := filepath.Join(base, "rt")
+	if secret.IsTmpfs("/dev/shm") {
+		shmDir, err := os.MkdirTemp("/dev/shm", "ar-mcph-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp /dev/shm: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(shmDir) })
+		rtDir = filepath.Join(shmDir, "rt")
+		ts, err := secret.NewTmpfsStore(rtDir)
+		if err != nil {
+			t.Fatalf("NewTmpfsStore: %v", err)
+		}
+		_ = ts.Set(context.Background(), "gh-pat", []byte("gh"+"p_"+strings.Repeat("OffHealth", 4)))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/graphql" {
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"login":"bot"}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"login":"bot","type":"User"}`))
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(base, "config.yaml")
+	cfgYAML := fmt.Sprintf("version: 2\nsecrets:\n  mode: ram\n  runtime_dir: %q\nauth:\n  pat:\n    kind: github-pat\n    token_secret: gh-pat\n    base_url: %q\n  claude:\n    kind: claude-code\ndefaults:\n  forge: github\n  forge_auth: pat\n  tracker: github-issues\n  harness: claude-code\n  harness_auth: claude\n  model: sonnet\nrepos:\n  - repo: acme/api\n", rtDir, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	if err := harness.LatchFault(rtDir, "claude-code", "sonnet", "", "401 expired", nil); err != nil {
+		t.Fatalf("LatchFault: %v", err)
+	}
+	if daemon.IsRunning(rtDir) {
+		t.Fatal("expected daemon.IsRunning == false")
+	}
+
+	resps, _ := runMCPSession(t, mcp.Options{ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir}, "ndjson",
+		map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": map[string]any{"name": "auto_review_health", "arguments": map[string]any{}}},
+	)
+	if len(resps) != 1 {
+		t.Fatalf("expected 1 response, got %d", len(resps))
+	}
+	_, data := assertToolResult(t, resps[0], false)
+	trackers, ok := data["trackers"].([]any)
+	if !ok || len(trackers) != 1 || trackers[0].(map[string]any)["kind"] != "github-issues" {
+		t.Fatalf("expected trackers with github-issues, got %v", data["trackers"])
+	}
+	harnesses, ok := data["harnesses"].([]any)
+	if !ok || len(harnesses) != 1 {
+		t.Fatalf("expected 1 harness entry, got %v", data["harnesses"])
+	}
+	h0 := harnesses[0].(map[string]any)
+	if h0["profile"] != "claude" || h0["faulted"] != true || h0["ok"] != false {
+		t.Fatalf("expected faulted=true ok=false for claude harness, got %v", h0)
 	}
 }

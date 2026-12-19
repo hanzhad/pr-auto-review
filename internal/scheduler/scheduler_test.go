@@ -702,7 +702,9 @@ func TestSchedulerSkipsAgyLatchedFaultByResolvedModelID(t *testing.T) {
 	sched := scheduler.New(scheduler.Options{
 		Store:         st,
 		AvailMemoryMB: func() (int, bool) { return 8192, true },
-		ForgeFactory:  func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) { return fg, nil },
+		ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+			return fg, nil
+		},
 		ReviewFunc: func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
 			dispatched.Add(1)
 			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "sha1", Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
@@ -736,3 +738,107 @@ func TestSchedulerSkipsAgyLatchedFaultByResolvedModelID(t *testing.T) {
 	}
 }
 
+func TestSchedulerRepairSlice3Regressions(t *testing.T) {
+	ctx, t1 := context.Background(), time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	newPR := func(n int) model.PullRequest {
+		return model.PullRequest{Number: n, Author: "dev", HeadSHA: fmt.Sprintf("s%d", n), HeadRef: fmt.Sprintf("f/%d", n), BaseRef: "v2", UpdatedAt: t1}
+	}
+	newSched := func(forges map[string]*fakeForge, rev func(context.Context, review.RunRequest) (review.RunResult, error)) *scheduler.Scheduler {
+		return scheduler.New(scheduler.Options{
+			Store: secret.NewMemoryStore(), AvailMemoryMB: func() (int, bool) { return 8192, true },
+			ForgeFactory: func(_ context.Context, _ model.Config, r model.RepoConfig, _ secret.Store) (forge.Forge, error) {
+				return forges[r.Repo], nil
+			},
+			ReviewFunc: rev,
+		})
+	}
+
+	t.Run("execJob_timeout_escalation_4x", func(t *testing.T) {
+		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.prs = []model.PullRequest{newPR(1)}
+		sched := newSched(map[string]*fakeForge{"acme/api": fg}, func(runCtx context.Context, req review.RunRequest) (review.RunResult, error) {
+			if dl, ok := runCtx.Deadline(); !ok || time.Until(dl) < 100*time.Millisecond {
+				return review.RunResult{}, fmt.Errorf("expected >=100ms deadline, got ok=%v rem=%v", ok, time.Until(dl))
+			}
+			time.Sleep(70 * time.Millisecond)
+			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "s1", Verdict: model.Verdict{Kind: model.VerdictClean}}, runCtx.Err()
+		})
+		cfg := testConfig(filepath.Join(t.TempDir(), "rt"), model.RepoConfig{Repo: "acme/api"})
+		cfg.Defaults.Timeout = "40ms"
+		if snap, err := sched.Tick(ctx, cfg); err != nil || snap.RecentResults["acme/api#1"].Result != "clean" {
+			t.Fatalf("expected clean under 4x timeout, err=%v rr=%+v", err, snap.RecentResults["acme/api#1"])
+		}
+	})
+
+	t.Run("non_retryable_submit_error_skips_while_review_failed_retries", func(t *testing.T) {
+		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.etag, fg.prs = `"etag-sr1"`, []model.PullRequest{newPR(1), newPR(2)}
+		var pr1Calls, pr2Calls atomic.Int32
+		sched := newSched(map[string]*fakeForge{"acme/api": fg}, func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+			if req.PR == 1 {
+				pr1Calls.Add(1)
+				return review.RunResult{Repo: req.Repo, PR: 1, HeadSHA: "s1"}, &forge.SubmitError{Kind: "github_rejected", HTTPStatus: 422, Retryable: false}
+			}
+			if pr2Calls.Add(1) == 1 {
+				return review.RunResult{Repo: req.Repo, PR: 2, HeadSHA: "s2"}, errors.New("plain review failure")
+			}
+			fg.mu.Lock()
+			fg.reviewsByPR[2] = append(fg.reviewsByPR[2], model.Review{ID: 21, Author: "bot[bot]", CommitID: "s2", State: "APPROVED", Body: markBody(t, "s2", model.VerdictClean, 0)})
+			fg.mu.Unlock()
+			return review.RunResult{Repo: req.Repo, PR: 2, HeadSHA: "s2", Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
+		})
+		cfg := testConfig(filepath.Join(t.TempDir(), "rt"), model.RepoConfig{Repo: "acme/api"})
+		snap1, err := sched.Tick(ctx, cfg)
+		if err != nil {
+			t.Fatalf("Tick 1: %v", err)
+		}
+		rr1, rr2 := snap1.RecentResults["acme/api#1"], snap1.RecentResults["acme/api#2"]
+		if rr1.ErrorKind != "github_rejected" || rr1.Retryable || rr1.HTTPStatus == nil || *rr1.HTTPStatus != 422 || rr2.ErrorKind != "review_failed" || !rr2.Retryable {
+			t.Fatalf("unexpected tick1 results rr1=%+v rr2=%+v", rr1, rr2)
+		}
+		fg.notModified = true
+		_, _ = sched.Tick(ctx, cfg)
+		fg.notModified, fg.etag = false, `"etag-sr2"`
+		if _, err := sched.Tick(ctx, cfg); err != nil || pr1Calls.Load() != 1 || pr2Calls.Load() != 2 {
+			t.Fatalf("tick3 err=%v pr1Calls=%d (want 1) pr2Calls=%d (want 2)", err, pr1Calls.Load(), pr2Calls.Load())
+		}
+	})
+
+	t.Run("invalidate_etags_preserves_malformed_cap_and_cursor", func(t *testing.T) {
+		fgAPI, fgWEB := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true}), newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fgAPI.etag, fgAPI.notModified, fgAPI.prs = `"etag-api"`, true, []model.PullRequest{newPR(11), newPR(12)}
+		fgWEB.etag, fgWEB.notModified, fgWEB.prs = `"etag-web"`, true, []model.PullRequest{newPR(21), newPR(22)}
+		forges := map[string]*fakeForge{"acme/api": fgAPI, "acme/web": fgWEB}
+		var pr11Calls atomic.Int32
+		var reviewed []string
+		sched := newSched(forges, func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+			if req.PR == 11 {
+				pr11Calls.Add(1)
+				return review.RunResult{Repo: req.Repo, PR: 11, HeadSHA: "s11"}, fmt.Errorf("%w: bad", review.ErrMalformedVerdict)
+			}
+			fg, sha := forges[req.Repo], fmt.Sprintf("s%d", req.PR)
+			fg.reviewsByPR[req.PR] = append(fg.reviewsByPR[req.PR], model.Review{ID: int64(req.PR), Author: "bot[bot]", CommitID: sha, State: "APPROVED", Body: markBody(t, sha, model.VerdictClean, 0)})
+			reviewed = append(reviewed, fmt.Sprintf("%s#%d", req.Repo, req.PR))
+			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: sha, Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
+		})
+		cfg := testConfig(filepath.Join(t.TempDir(), "rt"), model.RepoConfig{Repo: "acme/api"}, model.RepoConfig{Repo: "acme/web"})
+		cfg.SlotsPerTick, cfg.Concurrency = 1, 1
+		for i := 0; i < 3; i++ {
+			if _, err := sched.Tick(ctx, cfg); err != nil {
+				t.Fatalf("Tick %d: %v", i+1, err)
+			}
+		}
+		if fgAPI.lastIfNoneMatch != `"etag-api"` || fgWEB.lastIfNoneMatch != `"etag-web"` {
+			t.Fatalf("expected 304 ETags, got api=%q web=%q", fgAPI.lastIfNoneMatch, fgWEB.lastIfNoneMatch)
+		}
+		sched.InvalidateETags()
+		reviewed = nil
+		snap4, err := sched.Tick(ctx, cfg)
+		if err != nil || fgAPI.lastIfNoneMatch != "" || fgWEB.lastIfNoneMatch != "" || pr11Calls.Load() != 2 || snap4.RecentResults["acme/api#11"].Attempts != 2 {
+			t.Fatalf("InvalidateETags failed: err=%v api=%q web=%q calls=%d rr=%+v", err, fgAPI.lastIfNoneMatch, fgWEB.lastIfNoneMatch, pr11Calls.Load(), snap4.RecentResults["acme/api#11"])
+		}
+		if len(reviewed) != 1 || reviewed[0] != "acme/web#22" {
+			t.Fatalf("expected cursor preserved -> [acme/web#22], got %v", reviewed)
+		}
+	})
+}

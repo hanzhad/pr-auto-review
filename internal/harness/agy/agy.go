@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/model"
@@ -316,7 +317,9 @@ func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (h
 	}, &env, func() bool { return env.Error != nil && (env.Error.Code == 401 || env.Error.Code == 404) }, h.ExtractError)
 	if len(tok) > 0 {
 		if b := bytes.TrimRight(res.Harvested[agyOAuthToken], "\r\n"); len(b) > 0 && !bytes.Equal(b, tok) {
-			_ = h.store.Set(cmp.Or(ctx, context.Background()), h.profile.TokenSecret, b)
+			wCtx, cancel := context.WithTimeout(context.WithoutCancel(cmp.Or(ctx, context.Background())), 5*time.Second)
+			defer cancel()
+			_ = h.store.Set(wCtx, h.profile.TokenSecret, b)
 			h.scrubber().Add(b)
 		}
 	}

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,6 +18,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/review"
@@ -771,4 +774,114 @@ func prepFakeBwrapIfNeeded(t *testing.T) {
 		t.Fatalf("write fake bwrap: %v", err)
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestControlSockHealthIncludesTrackersAndLatchedHarnesses(t *testing.T) {
+	ctx, base := context.Background(), shortTmpDir(t, "ar-hlth-*")
+	rtDir, binDir := filepath.Join(base, "rt"), t.TempDir()
+	_ = os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\necho '2.1.0'\n"), 0o755)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	patTok, claudeTok := "gh"+"p_"+strings.Repeat("H1j2K3", 7), "sk-"+"ant-"+strings.Repeat("C4d5E6", 5)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/user":
+			_, _ = w.Write([]byte(`{"login":"bot","type":"User"}`))
+		case "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"login":"octocat"}}}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
+		}
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(base, "config.yaml")
+	_ = os.WriteFile(cfgPath, []byte(fmt.Sprintf("version: 2\ninterval: \"1h\"\nsecrets:\n  mode: ram\n  runtime_dir: %q\nauth:\n  pat:\n    kind: github-pat\n    token_secret: pat-tok\n    base_url: %q\n  claude:\n    kind: claude-code\n    token_secret: claude-tok\ndefaults:\n  forge: github\n  forge_auth: pat\n  tracker: github-issues\n  harness: claude-code\n  harness_auth: claude\n  model: sonnet\nrepos:\n  - repo: acme/api\n", rtDir, srv.URL)), 0o600)
+	st := secret.NewMemoryStore()
+	_ = st.Import(ctx, map[string][]byte{"pat-tok": []byte(patTok), "claude-tok": []byte(claudeTok)})
+	if err := harness.LatchFault(rtDir, "claude-code", "sonnet", harness.CredKey("claude-tok", st), "401 expired "+claudeTok, st.Scrubber()); err != nil {
+		t.Fatalf("LatchFault: %v", err)
+	}
+	_, _, dCtx, stop := startTestDaemon(t, daemon.Options{ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir, Store: st, AvailMemoryMB: func() (int, bool) { return 8192, true }})
+	defer stop()
+	c, err := daemon.Dial(dCtx, rtDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	var health struct {
+		OK      bool            `json:"ok"`
+		Secrets []secret.Status `json:"secrets"`
+		Forges  []struct {
+			Profile string
+			OK      bool
+		} `json:"forges"`
+		Trackers []struct {
+			Profile, Kind string
+			OK            bool
+		} `json:"trackers"`
+		Harnesses []struct {
+			Profile, Kind, Model, Error string
+			OK, Faulted                 bool
+		} `json:"harnesses"`
+	}
+	if err := c.Call(dCtx, "health.get", nil, &health); err != nil {
+		t.Fatalf("health.get: %v", err)
+	}
+	if !health.OK || len(health.Secrets) < 2 || len(health.Forges) != 1 || !health.Forges[0].OK || len(health.Trackers) != 1 || health.Trackers[0].Kind != "github-issues" || !health.Trackers[0].OK {
+		t.Fatalf("unexpected health.get payload: %+v", health)
+	}
+	if len(health.Harnesses) != 1 || health.Harnesses[0].Profile != "claude" || !health.Harnesses[0].Faulted || health.Harnesses[0].OK || strings.Contains(health.Harnesses[0].Error, claudeTok) {
+		t.Fatalf("expected faulted scrubbed harness, got %+v", health.Harnesses)
+	}
+}
+
+func TestControlSockAsyncTickRun(t *testing.T) {
+	base := shortTmpDir(t, "ar-atick-*")
+	rtDir, cfgPath := filepath.Join(base, "rt"), filepath.Join(base, "config.yaml")
+	writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
+
+	var blockTick atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+	fg.onListOpen = func() {
+		if blockTick.Load() {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+	}
+	_, evCh, dCtx, stop := startTestDaemon(t, daemon.Options{
+		ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir, Store: secret.NewMemoryStore(), AvailMemoryMB: func() (int, bool) { return 8192, true },
+		ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+			return fg, nil
+		},
+		ReviewFunc: func(context.Context, review.RunRequest) (review.RunResult, error) { return review.RunResult{}, nil },
+	})
+	defer func() { releaseOnce.Do(func() { close(release) }); stop() }()
+	waitForEvent(t, evCh, "tick.done", 5*time.Second)
+
+	blockTick.Store(true)
+	c, err := daemon.Dial(dCtx, rtDir)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	callCtx, callCancel := context.WithTimeout(dCtx, 500*time.Millisecond)
+	defer callCancel()
+	var res map[string]any
+	if err := c.Call(callCtx, "tick.run", map[string]any{"wait": false}, &res); err != nil {
+		t.Fatalf("async tick.run failed: %v", err)
+	}
+	if triggered, _ := res["triggered"].(bool); !triggered {
+		t.Fatalf("expected triggered=true immediately, got %+v", res)
+	}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("async tick.run did not trigger tick execution")
+	}
+	releaseOnce.Do(func() { close(release) })
+	waitForEvent(t, evCh, "tick.done", 5*time.Second)
 }

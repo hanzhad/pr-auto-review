@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,10 +19,8 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
-	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
-	"github.com/hanzhad/pr-auto-review/internal/harness/factory"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/scheduler"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
@@ -121,6 +118,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	return nil
 }
 
+const maxFrameBytes = 10 << 20
+
 func readFrame(br *bufio.Reader) ([]byte, string, error) {
 	for {
 		line, err := br.ReadString('\n')
@@ -139,20 +138,26 @@ func readFrame(br *bufio.Reader) ([]byte, string, error) {
 		if !ok || (!strings.EqualFold(key, "Content-Length") && !strings.EqualFold(key, "Content-Type")) {
 			return []byte(trimmed), "ndjson", nil
 		}
-		n := -1
+		n, hdrErr := -1, error(nil)
 		for h := trimmed; h != ""; {
 			if hk, hv, hOK := strings.Cut(h, ":"); hOK && strings.EqualFold(strings.TrimSpace(hk), "Content-Length") {
 				p, cErr := strconv.Atoi(strings.TrimSpace(hv))
 				if cErr != nil || p <= 0 {
-					return nil, "lsp", errors.New("invalid Content-Length")
+					hdrErr = cmp.Or(hdrErr, errors.New("invalid Content-Length"))
+				} else if p > maxFrameBytes {
+					hdrErr = cmp.Or(hdrErr, fmt.Errorf("Content-Length %d exceeds %d byte limit", p, maxFrameBytes))
+				} else {
+					n = p
 				}
-				n = p
 			}
 			hdr, rErr := br.ReadString('\n')
 			if rErr != nil {
 				return nil, "", rErr
 			}
 			h = strings.TrimRight(hdr, "\r\n")
+		}
+		if hdrErr != nil {
+			return nil, "lsp", hdrErr
 		}
 		if n <= 0 {
 			return nil, "lsp", errors.New("missing Content-Length")
@@ -318,40 +323,16 @@ func toolHealth(ctx context.Context, cfg model.Config, mode string, st secret.St
 		}
 		return resOut(sc, false, "health ok", res)
 	}
-	var secNames []string
-	forges, harnesses := []map[string]any{}, []map[string]any{}
-	for _, name := range slices.Sorted(maps.Keys(cfg.Auth)) {
-		p := cfg.Auth[name]
-		for _, sn := range []string{p.PrivateKeySecret, p.TokenSecret} {
-			if sn != "" && !slices.Contains(secNames, sn) {
-				secNames = append(secNames, sn)
-			}
-		}
-		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		if p.Kind == "github-pat" || p.Kind == "github-app" {
-			id := model.Identity{}
-			fg, fErr := github.New(p, st, nil)
-			if fErr == nil {
-				if fErr = fg.Health(pCtx, ""); fErr == nil {
-					id, fErr = fg.WhoAmI(pCtx)
-				}
-			}
-			forges = append(forges, map[string]any{"profile": name, "kind": p.Kind, "ok": fErr == nil, "login": id.Login, "error": errMsg(sc, fErr)})
-		} else if p.Kind == "claude-code" || p.Kind == "agy" {
-			h, hErr := factory.New(p, st, "")
-			if hErr == nil {
-				hErr = h.Probe(pCtx)
-			}
-			harnesses = append(harnesses, map[string]any{"profile": name, "kind": p.Kind, "ok": hErr == nil, "error": errMsg(sc, hErr)})
-		}
-		cancel()
+	hp, err := daemon.EvaluateHealth(ctx, cfg, mode, cfg.Secrets.RuntimeDir, st, nil)
+	var m map[string]any
+	if err == nil {
+		b, mErr := json.Marshal(hp)
+		err = cmp.Or(mErr, json.Unmarshal(b, &m))
 	}
-	slices.Sort(secNames)
-	statuses, err := st.Status(ctx, secNames)
 	if err != nil {
 		return errRes(sc, err)
 	}
-	return resOut(sc, false, fmt.Sprintf("mode=%s secrets=%d forges=%d", mode, len(statuses), len(forges)), map[string]any{"ok": true, "mode": mode, "runtime_dir": cfg.Secrets.RuntimeDir, "secrets": statuses, "forges": forges, "harnesses": harnesses})
+	return resOut(sc, false, fmt.Sprintf("mode=%s secrets=%d forges=%d", mode, len(hp.Secrets), len(hp.Forges)), m)
 }
 
 func toolLogs(ctx context.Context, rtDir string, sc *secret.Scrubber, lines int) toolResult {
@@ -362,13 +343,20 @@ func toolLogs(ctx context.Context, rtDir string, sc *secret.Scrubber, lines int)
 		}
 		return resOut(sc, false, fmt.Sprintf("tailed up to %d log line(s)", lines), res)
 	}
+	out := []string{}
 	_, err := os.Lstat(filepath.Join(rtDir, "daemon.log"))
-	var out []string
+	if errors.Is(err, os.ErrNotExist) {
+		return resOut(sc, false, "tailed 0 log line(s)", map[string]any{"lines": out})
+	}
 	if err == nil {
 		var lg *daemon.RotatingLog
 		if lg, err = daemon.NewRotatingLog(rtDir, daemon.DefaultMaxLogBytes); err == nil {
 			defer func() { _ = lg.Close() }()
-			out, err = lg.Tail(lines)
+			if tailed, tErr := lg.Tail(lines); tErr != nil {
+				err = tErr
+			} else if tailed != nil {
+				out = tailed
+			}
 		}
 	}
 	if err != nil {
@@ -407,16 +395,10 @@ func (s *Server) toolTick(ctx context.Context, cfg model.Config, st secret.Store
 	rtDir := cfg.Secrets.RuntimeDir
 	if daemon.IsRunning(rtDir) {
 		if !wait {
-			c, err := daemon.Dial(ctx, rtDir)
-			if err != nil {
+			var res map[string]any
+			if err := callDaemon(ctx, rtDir, min(s.opts.TickWaitMax, 15*time.Second), "tick.run", map[string]any{"wait": false}, &res); err != nil {
 				return errRes(sc, err)
 			}
-			go func() {
-				defer func() { _ = c.Close() }()
-				bgCtx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
-				defer cancel()
-				_ = c.Call(bgCtx, "tick.run", nil, nil)
-			}()
 			return resOut(sc, false, "tick triggered", map[string]any{"ok": true, "triggered": true, "wait": false})
 		}
 		var snap model.StatusSnapshot
@@ -478,12 +460,6 @@ func resOut(sc *secret.Scrubber, isErr bool, text string, data map[string]any) t
 func errRes(sc *secret.Scrubber, err error) toolResult {
 	msg := sc.Scrub(err.Error())
 	return resOut(sc, true, msg, map[string]any{"ok": false, "error": msg})
-}
-func errMsg(sc *secret.Scrubber, err error) string {
-	if err == nil {
-		return ""
-	}
-	return sc.Scrub(err.Error())
 }
 func strArg(args map[string]any, k string) string { s, _ := args[k].(string); return s }
 func scrubAny(sc *secret.Scrubber, v any) any {

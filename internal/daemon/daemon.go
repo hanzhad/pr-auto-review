@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -44,7 +45,7 @@ type Options struct {
 
 type Daemon struct {
 	opts                Options
-	tmpfs               *secret.TmpfsStore
+	tmpfs               atomic.Pointer[secret.TmpfsStore]
 	tickMu, cfgMu, evMu sync.Mutex
 	cfg                 model.Config
 	cfgJSON             string
@@ -54,6 +55,44 @@ type Daemon struct {
 	globalErr           *model.TickError
 	log                 *RotatingLog
 	conns               sync.Map
+	rpcWG               sync.WaitGroup
+}
+
+type mirrorStore struct {
+	primary secret.Store
+	tmpfs   *atomic.Pointer[secret.TmpfsStore]
+}
+
+func (m *mirrorStore) Set(ctx context.Context, name string, value []byte) error {
+	err := m.primary.Set(ctx, name, value)
+	if ts := m.tmpfs.Load(); err == nil && ts != nil {
+		return ts.Set(ctx, name, value)
+	}
+	return err
+}
+func (m *mirrorStore) Import(ctx context.Context, items map[string][]byte) error {
+	err := m.primary.Import(ctx, items)
+	if ts := m.tmpfs.Load(); err == nil && ts != nil {
+		return ts.Import(ctx, items)
+	}
+	return err
+}
+func (m *mirrorStore) Status(ctx context.Context, names []string) ([]secret.Status, error) {
+	return m.primary.Status(ctx, names)
+}
+func (m *mirrorStore) Scrubber() *secret.Scrubber { return m.primary.Scrubber() }
+func (m *mirrorStore) Resolve(ctx context.Context, name string) ([]byte, bool) {
+	return m.primary.Resolve(ctx, name)
+}
+func (m *mirrorStore) Generation(name string) uint64 { return m.primary.Generation(name) }
+func (m *mirrorStore) CredentialKey(name string) string {
+	if ck, ok := m.primary.(interface{ CredentialKey(string) string }); ok {
+		return ck.CredentialKey(name)
+	}
+	return fmt.Sprintf("gen:%d", m.primary.Generation(name))
+}
+func (d *Daemon) schedStore() secret.Store {
+	return &mirrorStore{primary: d.opts.Store, tmpfs: &d.tmpfs}
 }
 
 func New(opts Options) (*Daemon, error) {
@@ -81,7 +120,7 @@ func New(opts Options) (*Daemon, error) {
 }
 
 func (d *Daemon) resetSched() {
-	d.sched, d.lastSchedGen = scheduler.New(scheduler.Options{Store: d.opts.Store, AvailMemoryMB: d.opts.AvailMemoryMB, ForgeFactory: d.opts.ForgeFactory, ReviewFunc: d.opts.ReviewFunc}), d.secretGen.Load()
+	d.sched, d.lastSchedGen = scheduler.New(scheduler.Options{Store: d.schedStore(), AvailMemoryMB: d.opts.AvailMemoryMB, ForgeFactory: d.opts.ForgeFactory, ReviewFunc: d.opts.ReviewFunc}), d.secretGen.Load()
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
@@ -127,14 +166,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	defer func() { _ = ln.Close() }()
-	var rpcWG sync.WaitGroup
 	acceptDone := make(chan struct{})
 	go func() {
 		defer close(acceptDone)
 		for c, e := ln.Accept(); e == nil; c, e = ln.Accept() {
 			d.conns.Store(c, struct{}{})
-			rpcWG.Add(1)
-			go d.serveConn(ctx, c, &rpcWG)
+			d.rpcWG.Add(1)
+			go d.serveConn(ctx, c, &d.rpcWG)
 		}
 	}()
 	d.emit("daemon.ready", "")
@@ -145,7 +183,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			_ = ln.Close()
 			<-acceptDone
 			d.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
-			rpcWG.Wait()
+			d.rpcWG.Wait()
 			d.tickMu.Lock()
 			d.tickMu.Unlock()
 			d.emit("daemon.stop", "")
@@ -173,8 +211,8 @@ func (d *Daemon) ImportSecrets(ctx context.Context, items map[string][]byte) err
 	if err := d.opts.Store.Import(ctx, items); err != nil {
 		return err
 	}
-	if d.tmpfs != nil {
-		if err := d.tmpfs.Import(ctx, items); err != nil {
+	if ts := d.tmpfs.Load(); ts != nil {
+		if err := ts.Import(ctx, items); err != nil {
 			return err
 		}
 	}
@@ -198,8 +236,11 @@ func (d *Daemon) runTickLocked(ctx context.Context) (model.StatusSnapshot, error
 		}
 		d.cfgMu.Unlock()
 	}
-	if reset {
+	if d.sched == nil {
 		d.resetSched()
+	} else if reset {
+		d.lastSchedGen = d.secretGen.Load()
+		d.sched.InvalidateETags()
 	}
 	snap, err := d.sched.Tick(ctx, d.currentConfig())
 	if d.globalErr != nil {
@@ -264,7 +305,7 @@ func (d *Daemon) initTmpfs(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	d.tmpfs = ts
+	d.tmpfs.Store(ts)
 	secDir := filepath.Join(d.opts.RuntimeDir, "secrets")
 	if info, err := os.Lstat(secDir); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir()) {
 		return errors.New("invalid secrets dir")
