@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -229,26 +228,6 @@ repos:
 	code := cli.RunTick([]string{"--config", cfgPath, "--vps-secrets", "--json"}, &lockOut, &lockErr)
 	assertJSONErrorEnvelope(t, code, lockOut.String())
 	_ = lock.Close()
-
-	// 4. Compiled binary wiring for standalone `tick` and `status`.
-	binPath := filepath.Join(tmpRoot, "auto-review")
-	if out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/auto-review").CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/auto-review failed: %v\n%s", err, out)
-	}
-	tickBinOut, err := exec.Command(binPath, "tick", "--config", cfgPath, "--vps-secrets", "--json").CombinedOutput()
-	if err != nil {
-		t.Fatalf("binary tick failed: %v\n%s", err, tickBinOut)
-	}
-	if ok, _ := decodeJSONObject(t, string(tickBinOut))["ok"].(bool); !ok {
-		t.Fatalf("binary tick expected ok=true, got %q", tickBinOut)
-	}
-	statusBinOut, err := exec.Command(binPath, "status", "--config", cfgPath, "--vps-secrets", "--json").CombinedOutput()
-	if err != nil {
-		t.Fatalf("binary status failed: %v\n%s", err, statusBinOut)
-	}
-	if ok, _ := decodeJSONObject(t, string(statusBinOut))["ok"].(bool); !ok {
-		t.Fatalf("binary status expected ok=true, got %q", statusBinOut)
-	}
 }
 
 func TestRunStatusLivenessAndSecretScrubbing(t *testing.T) {

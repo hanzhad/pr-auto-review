@@ -24,6 +24,27 @@ import (
 var testBinary string
 
 func TestMain(m *testing.M) {
+	if envBin := os.Getenv("AUTO_REVIEW_SMOKE_BIN"); envBin != "" {
+		if !filepath.IsAbs(envBin) {
+			fmt.Fprintf(os.Stderr, "AUTO_REVIEW_SMOKE_BIN must be an absolute path: %q\n", envBin)
+			os.Exit(1)
+		}
+		info, err := os.Stat(envBin)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "AUTO_REVIEW_SMOKE_BIN stat %q: %v\n", envBin, err)
+			os.Exit(1)
+		}
+		if !info.Mode().IsRegular() {
+			fmt.Fprintf(os.Stderr, "AUTO_REVIEW_SMOKE_BIN must be a regular file: %q (mode=%v)\n", envBin, info.Mode())
+			os.Exit(1)
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
+			fmt.Fprintf(os.Stderr, "AUTO_REVIEW_SMOKE_BIN must be executable: %q (mode=%v)\n", envBin, info.Mode())
+			os.Exit(1)
+		}
+		testBinary = envBin
+		os.Exit(m.Run())
+	}
 	tmpDir, err := os.MkdirTemp("", "auto-review-test-*")
 	if err != nil {
 		panic(err)
