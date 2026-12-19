@@ -24,6 +24,7 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
 	"github.com/hanzhad/pr-auto-review/internal/tracker/githubissues"
+	"github.com/hanzhad/pr-auto-review/internal/tracker/trackertest"
 )
 
 type issueFixture struct {
@@ -706,5 +707,116 @@ func TestGitHubAppAuthHealthAndTokenScrubbing(t *testing.T) {
 		}
 	} else if !errors.Is(err, model.ErrSecretNotFound) {
 		t.Fatalf("missing secret New err = %v, want ErrSecretNotFound", err)
+	}
+}
+
+func TestGitHubIssuesZeroMatchAnd5xxContractExpectations(t *testing.T) {
+	ctx := context.Background()
+	pat := syntheticTrackerPAT("Expect5xx1")
+	mock := newTrackerMockServer(t, pat, nil, nil)
+	st := newTrackerTestStore(t, "gh-pat", pat)
+	tr, err := githubissues.New(model.AuthProfile{
+		Kind:        "github-pat",
+		TokenSecret: "gh-pat",
+		BaseURL:     mock.srv.URL,
+	}, st, mock.srv.Client())
+	if err != nil {
+		t.Fatalf("githubissues.New: %v", err)
+	}
+	if got := tr.Name(); got != "github-issues" {
+		t.Fatalf("Name() = %q, want github-issues", got)
+	}
+
+	b, err := tr.ResolveIssues(ctx, tracker.TrackerRequest{
+		Repo:    "acme/api",
+		PR:      0,
+		Title:   "Docs update only",
+		Body:    "No linked issue references.",
+		HeadRef: "docs/cleanup",
+	})
+	if err != nil {
+		t.Fatalf("ResolveIssues(zero-match): %v", err)
+	}
+	if b.Fetched != 0 || len(b.Additional) != 0 || len(b.Unreadable) != 0 || b.Markdown != "" {
+		t.Fatalf("expected empty TaskBriefing, got %+v", b)
+	}
+	mock.mu.Lock()
+	hits := mock.graphqlHits + len(mock.fetchedKeys)
+	mock.mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("zero-match ResolveIssues made %d HTTP calls, want 0", hits)
+	}
+
+	mock.mu.Lock()
+	mock.userStatus = http.StatusBadGateway
+	mock.gqlStatus = http.StatusBadGateway
+	mock.mu.Unlock()
+	err = tr.Health(ctx)
+	assertTrackerErrScrubbed(t, err, pat)
+}
+
+func TestGitHubIssuesTrackerContract(t *testing.T) {
+	pat := syntheticTrackerPAT("ContractPAT")
+	pemText := generateTrackerRSAKeyPEM(t)
+
+	cases := []struct {
+		name    string
+		profile func(string) model.AuthProfile
+		secret  string
+		secrets []string
+		secName string
+	}{
+		{
+			name:    "github-pat",
+			secName: "gh-pat",
+			secret:  pat,
+			secrets: []string{pat},
+			profile: func(base string) model.AuthProfile {
+				return model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: base}
+			},
+		},
+		{
+			name:    "github-app",
+			secName: "gh-app-key",
+			secret:  pemText,
+			secrets: []string{pemText, "tr-inst-fixture-tok"},
+			profile: func(base string) model.AuthProfile {
+				return model.AuthProfile{
+					Kind: "github-app", AppID: 42, InstallationID: 84,
+					PrivateKeySecret: "gh-app-key", BaseURL: base,
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			trackertest.RunContract(t, trackertest.ContractConfig{
+				Name: "github-issues",
+				NewAdapter: func(t *testing.T, srv *trackertest.FixtureServer) tracker.Tracker {
+					st := newTrackerTestStore(t, tc.secName, tc.secret)
+					tr, err := githubissues.New(tc.profile(srv.URL), st, srv.Client())
+					if err != nil {
+						t.Fatalf("githubissues.New(%s): %v", tc.name, err)
+					}
+					return tr
+				},
+				NewMissingSecret: func(t *testing.T, srv *trackertest.FixtureServer) tracker.Tracker {
+					tr, err := githubissues.New(tc.profile(srv.URL), secret.NewMemoryStore(), srv.Client())
+					if err != nil {
+						t.Fatalf("githubissues.New(missing %s): %v", tc.name, err)
+					}
+					return tr
+				},
+				SamplePRTitle:  "Refactor auth flow",
+				SamplePRBody:   "Closes #12\nCloses #12\nFixes other/lib#15\nPart of #21\nRefs #22\nRefs other/lib#23",
+				SampleHeadRef:  "21-auth-flow",
+				ExpectedIDs:    []string{"#12", "other/lib#15", "#21"},
+				OverflowIDs:    []string{"#22", "other/lib#23"},
+				UnreadableID:   "#44",
+				UnreadableBody: "Closes #44",
+				SecretValues:   tc.secrets,
+			})
+		})
 	}
 }
