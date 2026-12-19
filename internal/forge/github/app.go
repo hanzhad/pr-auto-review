@@ -1,6 +1,8 @@
 package github
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/rand"
@@ -143,6 +145,46 @@ func (c *appClient) Health(ctx context.Context, repo string) error {
 		return nil
 	}
 	return c.checkRepoHealth(ctx, repo, tok)
+}
+
+func (c *appClient) SubmitReview(ctx context.Context, repo string, pr int, req forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
+	if err := validateRepoPR(repo, pr); err != nil {
+		return forge.SubmitReviewResult{}, err
+	}
+	return c.submitReview(ctx, repo, pr, reviewEvent(req.Verdict.Kind), req)
+}
+
+func (c *appClient) PublishCheckRun(ctx context.Context, repo string, req forge.CheckRunRequest) error {
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return err
+	}
+	if strings.TrimSpace(req.HeadSHA) == "" {
+		return errors.New("check run head_sha is empty")
+	}
+	payload, err := json.Marshal(struct {
+		Name       string `json:"name"`
+		HeadSHA    string `json:"head_sha"`
+		Status     string `json:"status"`
+		Conclusion string `json:"conclusion,omitempty"`
+		Output     struct {
+			Title   string `json:"title"`
+			Summary string `json:"summary"`
+		} `json:"output"`
+	}{
+		Name:       cmp.Or(req.Name, "auto-review"),
+		HeadSHA:    req.HeadSHA,
+		Status:     cmp.Or(req.Status, "completed"),
+		Conclusion: req.Conclusion,
+		Output: struct {
+			Title   string `json:"title"`
+			Summary string `json:"summary"`
+		}{Title: req.Title, Summary: req.Summary},
+	})
+	if err != nil {
+		return err
+	}
+	_, _, err = c.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/check-runs", c.baseURL, repo), bytes.NewReader(payload), "", nil)
+	return err
 }
 
 func (c *appClient) cachedValidToken() (string, bool) {

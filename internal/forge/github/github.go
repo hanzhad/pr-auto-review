@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/hmac"
@@ -396,6 +397,88 @@ func (b *baseClient) scrubErr(err error, extraSecrets ...string) error {
 		msg = b.scrubExtra(msg)
 	}
 	return errors.New(msg)
+}
+
+func (c *patClient) PublishCheckRun(_ context.Context, _ string, _ forge.CheckRunRequest) error {
+	return errors.New("github-pat cannot publish check runs; github-app required")
+}
+
+func (c *patClient) SubmitReview(ctx context.Context, repo string, pr int, req forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
+	if err := validateRepoPR(repo, pr); err != nil {
+		return forge.SubmitReviewResult{}, err
+	}
+	event := reviewEvent(req.Verdict.Kind)
+	if c.profile.CommentOnly {
+		event = "COMMENT"
+	} else if event != "COMMENT" && req.PRAuthor != "" {
+		id, err := c.WhoAmI(ctx)
+		if err != nil {
+			return forge.SubmitReviewResult{}, err
+		}
+		if strings.EqualFold(req.PRAuthor, id.Login) {
+			event = "COMMENT"
+		}
+	}
+	return c.submitReview(ctx, repo, pr, event, req)
+}
+
+func reviewEvent(kind model.VerdictKind) string {
+	switch kind {
+	case model.VerdictClean:
+		return "APPROVE"
+	case model.VerdictFindings:
+		return "REQUEST_CHANGES"
+	default:
+		return "COMMENT"
+	}
+}
+
+func (b *baseClient) submitReview(ctx context.Context, repo string, pr int, event string, req forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
+	tok, err := b.tokenFn(ctx)
+	if err != nil {
+		return forge.SubmitReviewResult{}, err
+	}
+	payload, err := json.Marshal(struct {
+		CommitID string `json:"commit_id"`
+		Body     string `json:"body"`
+		Event    string `json:"event"`
+	}{CommitID: req.CommitID, Body: req.Body, Event: event})
+	if err != nil {
+		return forge.SubmitReviewResult{}, err
+	}
+	st, hdr, err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/pulls/%d/reviews", b.baseURL, repo, pr), bytes.NewReader(payload), tok, nil)
+	if err == nil {
+		return forge.SubmitReviewResult{EventPosted: event, HTTPStatus: st}, nil
+	}
+	return forge.SubmitReviewResult{}, b.classifySubmitError(ctx, repo, pr, req.CommitID, st, hdr, err)
+}
+
+func (b *baseClient) classifySubmitError(ctx context.Context, repo string, pr int, commitID string, st int, hdr http.Header, err error) error {
+	msg := err.Error()
+	switch {
+	case st == 0:
+		return &forge.SubmitError{Kind: "github_transient", HTTPStatus: 0, Retryable: true, Message: msg}
+	case st == http.StatusUnprocessableEntity:
+		kind := "github_rejected"
+		if commitID != "" {
+			if cur, gErr := b.GetPR(ctx, repo, pr); gErr == nil && cur.HeadSHA != "" && cur.HeadSHA != commitID {
+				kind = "stale_head"
+			}
+		}
+		return &forge.SubmitError{Kind: kind, HTTPStatus: st, Retryable: false, Message: msg}
+	case st == http.StatusTooManyRequests || (st == http.StatusForbidden && isRateLimitResponse(hdr, msg)):
+		return &forge.SubmitError{Kind: "github_transient", HTTPStatus: st, Retryable: true, Message: msg, Err: model.ErrRateLimited}
+	case st >= 500:
+		return &forge.SubmitError{Kind: "github_transient", HTTPStatus: st, Retryable: true, Message: msg}
+	default:
+		return &forge.SubmitError{Kind: "github_rejected", HTTPStatus: st, Retryable: false, Message: msg}
+	}
+}
+
+func isRateLimitResponse(hdr http.Header, msg string) bool {
+	return hdr.Get("Retry-After") != "" ||
+		hdr.Get("X-RateLimit-Remaining") == "0" ||
+		strings.Contains(strings.ToLower(msg), "rate limit")
 }
 
 func isFailedConclusion(c string) bool {

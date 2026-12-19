@@ -13,6 +13,9 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
+	"github.com/hanzhad/pr-auto-review/internal/harness"
+	"github.com/hanzhad/pr-auto-review/internal/harness/factory"
+	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/review"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
 	trackerfactory "github.com/hanzhad/pr-auto-review/internal/tracker/factory"
@@ -20,7 +23,7 @@ import (
 
 func RunTick(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
-		_, _ = io.WriteString(stdout, "Usage: auto-review tick [<owner/repo>] --pr <N> --dry-run [--config <path>] [--vps-secrets] [--json]\n")
+		_, _ = io.WriteString(stdout, "Usage: auto-review tick [<owner/repo>] --pr <N> [--dry-run] [--config <path>] [--vps-secrets] [--json]\n")
 		return 0
 	}
 	vals, bools, pos, err := map[string]string{}, map[string]bool{}, []string{}, error(nil)
@@ -45,7 +48,7 @@ func RunTick(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	prNum, prErr := strconv.Atoi(vals["--pr"])
-	if err == nil && (len(pos) > 1 || prErr != nil || prNum <= 0 || !bools["--dry-run"]) {
+	if err == nil && (len(pos) > 1 || prErr != nil || prNum <= 0) {
 		err = fmt.Errorf("invalid tick args (pr=%q)", vals["--pr"])
 	}
 	cfgPath, explicit, rErr := config.ResolvePath(vals["--config"])
@@ -66,9 +69,12 @@ func RunTick(args []string, stdout, stderr io.Writer) int {
 		err = fmt.Errorf("expected <owner/repo> when config has %d repos", len(cfg.Repos))
 	}
 	fName, fAuth, tName, tAuth := cfg.Defaults.Forge, cfg.Defaults.ForgeAuth, cfg.Defaults.Tracker, cfg.Defaults.TrackerAuth
+	hName, hAuth := cfg.Defaults.Harness, cfg.Defaults.HarnessAuth
 	for _, r := range cfg.Repos {
 		if strings.EqualFold(r.Repo, repo) {
 			fName, fAuth, tName, tAuth = cmp.Or(r.Forge, fName), cmp.Or(r.ForgeAuth, fAuth), cmp.Or(r.Tracker, tName), cmp.Or(r.TrackerAuth, tAuth)
+			hName, hAuth = cmp.Or(r.Harness, hName), cmp.Or(r.HarnessAuth, hAuth)
+			break
 		}
 	}
 	if tAuth == "" && tName == "github-issues" {
@@ -79,20 +85,40 @@ func RunTick(args []string, stdout, stderr io.Writer) int {
 	}
 	var tr tracker.Tracker
 	var prep review.PreparedReview
+	var runRes review.RunResult
 	if fg, fgErr := github.New(cfg.Auth[fAuth], store, nil); cmp.Or(err, fgErr) == nil {
 		if tAuth != "" {
 			tr, err = trackerfactory.New(tName, cfg.Auth[tAuth], store, nil)
 		}
-		if err == nil {
+		if err == nil && bools["--dry-run"] {
 			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
 			prep, err = review.Prepare(ctx, review.PrepareRequest{Repo: repo, PR: prNum, Config: cfg, Forge: fg, Tracker: tr})
+		} else if err == nil {
+			hProf := model.AuthProfile{Kind: hName}
+			if hAuth != "" {
+				hProf = cfg.Auth[hAuth]
+			}
+			var hr harness.Harness
+			if hr, err = factory.New(hProf, store, ""); err == nil {
+				runRes, err = review.Run(context.Background(), review.RunRequest{
+					Repo: repo, PR: prNum, Config: cfg, Store: store, Forge: fg, Tracker: tr, Harness: hr,
+				})
+			}
 		}
 	} else {
 		err = cmp.Or(err, fgErr)
 	}
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
+	}
+	if !bools["--dry-run"] {
+		return emitCLIResult(args, stdout, stderr, map[string]any{
+			"ok": true, "repo": repo, "pr": prNum, "dry_run": false, "head_sha": runRes.HeadSHA,
+			"model": runRes.Model, "verdict": string(runRes.Verdict.Kind), "findings": runRes.Verdict.Findings,
+			"event_posted": runRes.EventPosted, "check_run_posted": runRes.CheckRunPosted,
+		}, fmt.Sprintf("repo=%s pr=%d dry_run=false head=%s model=%s verdict=%s findings=%d event=%s check_run=%v\n",
+			repo, prNum, runRes.HeadSHA, runRes.Model, runRes.Verdict.Kind, runRes.Verdict.Findings, runRes.EventPosted, runRes.CheckRunPosted), sc, nil)
 	}
 	defer func() { _ = prep.Cleanup() }()
 	toS := int(prep.Timeout / time.Second)
