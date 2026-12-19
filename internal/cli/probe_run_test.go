@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,15 +21,13 @@ func TestRunProbeSandboxRunSelfCheck(t *testing.T) {
 
 	if os.Geteuid() != 0 {
 		if _, err := os.Stat("/.dockerenv"); err != nil {
-			if _, lookErr := exec.LookPath("bwrap"); lookErr != nil {
-				binDir := t.TempDir()
-				bwrapPath := filepath.Join(binDir, "bwrap")
-				script := "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n"
-				if err := os.WriteFile(bwrapPath, []byte(script), 0o755); err != nil {
-					t.Fatalf("write fake bwrap: %v", err)
-				}
-				t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			binDir := t.TempDir()
+			bwrapPath := filepath.Join(binDir, "bwrap")
+			script := "#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nif [ \"${4:-}\" = \"bwrap-probe\" ]; then\n  exit 0\nfi\nexec \"$@\"\n"
+			if err := os.WriteFile(bwrapPath, []byte(script), 0o755); err != nil {
+				t.Fatalf("write fake bwrap: %v", err)
 			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		}
 	}
 
