@@ -1,44 +1,127 @@
 # Operations Runbook
 
-## 1. Repository & Harness Credentials
+This runbook covers container deployment, `config.yaml` setup, secret delivery, repository management, and troubleshooting for `pr-auto-review` v2.
 
-All credentials are delivered over `stdin` and stored in `tmpfs` (`/run/auto-review`, mode `0600` under `0700`):
+## 1. Container Deployment (`docker`)
 
-```sh
-# Store a GitHub token for a repository
-printf '%s' "$GH_TOKEN" | bin/auto-review unlock-token --name acme-webapp
-
-# Refresh a harness credential (validates size + runs a live probe before replacing)
-printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | bin/auto-review credential set claude
-bin/auto-review credential list
-```
-
-For unattended reboot recovery, pipe secrets from [`pin-vault`](https://github.com/hanzhad/pin-vault) into `bin/auto-review unlock-token`.
-
-## 2. Managing Repositories
+1. Build and start the container:
 
 ```sh
-bin/auto-review setup owner/repo     # register, clone, and verify token access
-bin/auto-review list                 # list registered repositories
-bin/auto-review pause owner/repo     # pause reviews for a repository
-bin/auto-review resume owner/repo    # resume reviews
-bin/auto-review tick                 # run one pass across all active repositories
+docker compose up -d
 ```
 
-See `projects.example.json` for the registry structure (`interval` at top level, `paused` per repository).
-
-## 3. Reading Logs & Status
+2. Verify the sandbox perimeter and embedded prompts with `probe`:
 
 ```sh
-bin/auto-review logs -f
-bin/auto-review status --json
+docker exec -i auto-review auto-review probe --json
 ```
 
-Every tick logs a line, including idle ticks. `/run/auto-review/status.json` exposes active reviews for dashboards such as [`ops-console`](https://github.com/hanzhad/ops-console).
+3. Run operational CLI commands inside the running container:
 
-## 4. Troubleshooting
+```sh
+docker exec -i auto-review auto-review status --json
+```
 
-- **`401 token has expired`:** refresh the harness credential via `bin/auto-review credential set claude` or `bin/auto-review login claude`.
-- **No PRs are reviewed:** by default only PRs assigned to `@me` are reviewed; enable `all: true` in the registry or pass `--all`.
-- **`refusing to run in what may be a working checkout`:** a clone directory's `origin` does not match the registered repository; remove the stale clone directory or touch `<clone>.disowned` to opt out intentionally.
-- **Diff budget tests:** run `bash tests/test-auto-review-diff-budget.sh` to verify `read_budget` and `skip-if-only` behavior locally.
+Inside the container, `auto-review` automatically drops privileges from `uid 0` to `uid 10001` before executing commands or connecting to `control.sock`.
+
+## 2. Writing `config.yaml`
+
+`auto-review` resolves `config.yaml` from `--config <path>`, `AUTO_REVIEW_CONFIG`, `/var/lib/auto-review/config.yaml` (in container), or `$XDG_CONFIG_HOME/auto-review/config.yaml`.
+
+**Warning:** Never store literal tokens or private keys inside `config.yaml`. Startup validation rejects files that contain literal secrets or unknown keys.
+
+```yaml
+version: 2
+interval: 180s
+concurrency: 2
+secrets:
+  mode: ram
+auth:
+  gh_app:
+    kind: github-app
+    app_id: 12345
+    installation_id: 67890
+    private_key_secret: gh_app_key
+  claude:
+    kind: claude-code
+    token_secret: claude_oauth
+defaults:
+  forge: github
+  forge_auth: gh_app
+  tracker: github-issues
+  harness: claude-code
+  harness_auth: claude
+  model: sonnet
+repos: []
+```
+
+The daemon reloads `config.yaml` on every tick and keeps the previous valid configuration if a hand edit contains an error.
+
+## 3. Delivering Secrets (`secret set` and `secret import`)
+
+All secrets enter write-only over `stdin`. No command prints stored secret values.
+
+```sh
+# Store one secret (for example a GitHub App PEM key or PAT)
+docker exec -i auto-review auto-review secret set gh_app_key < app-private-key.pem
+
+# Store a Claude Code OAuth token
+printf '%s' "$CLAUDE_CODE_OAUTH_TOKEN" | docker exec -i auto-review auto-review secret set claude_oauth
+
+# Import multiple secrets from JSON or KEY=VALUE lines
+docker exec -i auto-review auto-review secret import --format auto < secrets.env
+```
+
+When `daemon` runs, `secret set` and `secret import` push values over `control.sock` into daemon memory and mirror them to `tmpfs` (`/run/auto-review`).
+
+### Opt-In Headless VPS Mode (`vps`)
+
+For headless VPS deployments that supply secrets via environment variables or mounted files, set `secrets.mode: "vps"` in `config.yaml` or pass `--vps-secrets`:
+
+```yaml
+secrets:
+  mode: vps
+  vps:
+    env:
+      gh_pat: GITHUB_PAT
+    files:
+      gh_app_key: /run/secrets/github_app.pem
+```
+
+When `secrets.mode` is `"ram"` (default), `auto-review` ignores `secrets.vps` mappings completely.
+
+## 4. Managing Repositories and Running Reviews
+
+Use `repo` subcommands to update `config.yaml` atomically:
+
+```sh
+auto-review repo add owner/repo --json
+auto-review repo add owner/repo --all --self-review --model opus --update --json
+auto-review repo pause owner/repo --reason "maintenance" --json
+auto-review repo resume owner/repo --json
+auto-review repo list --json
+```
+
+Run manual inspections, scheduling passes, and the MCP server:
+
+```sh
+auto-review daemon --json                # Continuous polling loop (NDJSON events)
+auto-review tick --json                  # Run one bounded scheduling pass
+auto-review tick owner/repo --pr 12 --dry-run --json
+auto-review check owner/repo 12 --json   # Exit 0=reviewed, 2=unreviewed/stale, 3=findings
+auto-review status --json                # Daemon phase, active reviews, recent results
+auto-review health --json                # Secret readiness, forge, tracker, harness probes
+auto-review probe --json                 # Prompt, git, and sandbox self-check
+auto-review mcp                          # Built-in stdio JSON-RPC 2.0 MCP server
+```
+
+## 5. Logs and Troubleshooting
+
+The daemon writes scrubbed JSON lines to `<runtime_dir>/daemon.log` (rotated at `2 MiB` with one backup file).
+MCP clients can read recent log lines via `auto_review_logs`.
+
+- **`401` or `404` latched harness fault:** `health` reports `faulted=true`. Rotate the token with `secret set` or `secret import`, or switch the configured model in `config.yaml`.
+- **`probe` or `tick` fails with `CAP_SETUID` error inside Docker:** Ensure the container keeps `SETUID` and `SETGID` capabilities, or run `daemon` so CLI commands delegate over `control.sock`.
+- **`security perimeter violation: /var/run/docker.sock exists`:** Remove the `docker.sock` mount from the container configuration immediately.
+- **No PRs reviewed with `github-pat`:** By default `github-pat` reviews only PRs assigned to the token login. Enable `review_all: true` or pass `--all` to `repo add`.
+- **Reviews remain skipped:** Verify CI status (`ci_gate: true` skips failed or pending CI) and confirm the PR does not carry the `no-review` label.
