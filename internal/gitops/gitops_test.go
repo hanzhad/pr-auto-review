@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -513,5 +515,48 @@ exec %q "$@"
 		if err != nil {
 			t.Fatalf("concurrent WorktreePrune failed (serialization broken): %v", err)
 		}
+	}
+}
+
+func TestCloneAndRunGitScrubStderrUserinfo(t *testing.T) {
+	const leak = "leakme_987654"
+	userinfoURL := "https://" + "user:" + leak + "@example.com/repo.git"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		msg := fmt.Sprintf("ERR fatal auth error for %s\n", userinfoURL)
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-advertisement")
+		_, _ = fmt.Fprintf(w, "%04x%s", len(msg)+4, msg)
+	}))
+	defer srv.Close()
+
+	_, err := gitops.Clone(context.Background(), gitops.CloneOptions{
+		CloneRoot: filepath.Join(t.TempDir(), "clones"),
+		Repo:      "acme/api",
+		RemoteURL: srv.URL + "/repo.git",
+		Token:     "tok-clone-scrub-secret",
+	})
+	if err == nil {
+		t.Fatal("expected gitops.Clone to fail on smart-HTTP ERR response")
+	}
+	if strings.Contains(err.Error(), leak) || strings.Contains(err.Error(), "tok-clone-scrub-secret") {
+		t.Fatalf("Clone error leaked secret/userinfo: %v", err)
+	}
+	if !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("Clone error missing [REDACTED] marker: %v", err)
+	}
+
+	repoDir, _ := initRepoWithCommit(t)
+	wrapDir := t.TempDir()
+	wrapScript := fmt.Sprintf("#!/bin/sh\necho 'fatal: auth failed for %s' >&2\nexit 1\n", userinfoURL)
+	if err := os.WriteFile(filepath.Join(wrapDir, "git"), []byte(wrapScript), 0o755); err != nil {
+		t.Fatalf("write git wrapper: %v", err)
+	}
+	t.Setenv("PATH", wrapDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	err = gitops.WorktreePrune(context.Background(), repoDir)
+	if err == nil {
+		t.Fatal("expected WorktreePrune to fail with wrapper")
+	}
+	if strings.Contains(err.Error(), leak) {
+		t.Fatalf("WorktreePrune error leaked userinfo: %v", err)
 	}
 }

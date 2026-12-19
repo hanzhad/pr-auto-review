@@ -259,3 +259,35 @@ func TestExecutePreservesRunErrorChainAndScrubs(t *testing.T) {
 		}
 	}
 }
+
+func TestExecuteJSONForwardsRuntimeDir(t *testing.T) {
+	runner := &stubRunner{res: sandbox.RunResult{Stdout: []byte(`{"ok":true}`)}}
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	const rtDir = "/tmp/auto-review-rt-test"
+	_, _, err := harness.ExecuteJSON(
+		context.Background(),
+		"test-harness",
+		secret.NewMemoryStore(),
+		"",
+		runner,
+		harness.InvocationRequest{
+			WorkDir:    "/tmp/w",
+			HomeDir:    "/tmp/h",
+			RuntimeDir: rtDir,
+		},
+		func([]byte) (harness.InvocationSpec, error) {
+			return harness.InvocationSpec{Binary: "fake"}, nil
+		},
+		&out,
+		func() bool { return false },
+		func(_, stderr []byte) string { return string(stderr) },
+	)
+	if err != nil {
+		t.Fatalf("ExecuteJSON failed: %v", err)
+	}
+	if !runner.called || runner.req.RuntimeDir != rtDir {
+		t.Fatalf("sandbox.RunRequest.RuntimeDir = %q, want %q", runner.req.RuntimeDir, rtDir)
+	}
+}

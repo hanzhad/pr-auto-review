@@ -410,3 +410,25 @@ func TestRepoAddGitOpsVerification(t *testing.T) {
 		assertJSONErrorEnvelope(t, code, stdout.String())
 	})
 }
+
+func TestRepoErrorScrubsUserinfo(t *testing.T) {
+	const leak = "leakme_cli_9876"
+	badURL := "https://" + "user:" + leak + "@example.com/repo.git"
+	for _, wantJSON := range []bool{false, true} {
+		args := []string{"bad-" + badURL}
+		if wantJSON {
+			args = append(args, "--json")
+		}
+		var stdout, stderr bytes.Buffer
+		if code := cli.RunRepo(args, &stdout, &stderr); code == 0 {
+			t.Fatalf("expected non-zero exit code (json=%v)", wantJSON)
+		}
+		combined := stdout.String() + stderr.String()
+		if strings.Contains(combined, leak) {
+			t.Fatalf("RunRepo leaked userinfo (json=%v): %q", wantJSON, combined)
+		}
+		if !strings.Contains(combined, "[REDACTED]") {
+			t.Fatalf("RunRepo missing [REDACTED] (json=%v): %q", wantJSON, combined)
+		}
+	}
+}

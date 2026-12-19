@@ -106,6 +106,19 @@ func runRVHelper(stdin io.Reader, script string, args ...string) ([]byte, error)
 	return cmd.Output()
 }
 
+const nosymSH = `ok(){ c="$h"; o="$IFS"; IFS=/; for x in $1; do c="$c/$x"; [ ! -L "$c" ] || { IFS="$o"; return 1; }; done; IFS="$o"; }`
+
+// SandboxHarvestScript returns the shell script used by runSandbox to harvest files without following symlinks.
+func SandboxHarvestScript() string {
+	return "set -euf\nh=\"$1\"; m=\"$2\"; shift 2\n" + nosymSH + "\n" +
+		`if [ ! -L "$h" ] && [ -d "$h" ]; then for l in "$@"; do p="$h/$l"; if ok "$l" && [ -f "$p" ]; then s=$(wc -c < "$p" | tr -d ' '); [ "$s" -le "$m" ] || s="$m"; printf '%s\t%s\n' "$l" "$s"; [ "$s" -eq 0 ] || head -c "$s" "$p"; fi; done; fi`
+}
+
+// SandboxCleanupScript returns the shell script used by runSandbox to remove a sandbox home directory without following symlinks.
+func SandboxCleanupScript() string {
+	return `h="$1"; if [ -L "$1" ]; then rm -f -- "$1"; elif [ ! -L "$h" ] && [ -d "$h" ]; then rm -rf -- "$h"/* "$h"/.[!.]* "$h"/..?* 2>/dev/null || true; rmdir -- "$h" 2>/dev/null || true; fi`
+}
+
 func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
 	if !isInsideContainer() {
 		bwrapPath, err := exec.LookPath("bwrap")
@@ -127,10 +140,9 @@ func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
 		}
 	}
 	defer func() {
-		_, _ = runRVHelper(nil, `rm -rf -- "$1"/* "$1"/.[!.]* "$1"/..?* 2>/dev/null || true; rmdir -- "$1" 2>/dev/null || true`, "rm-rv", req.HomeDir)
+		_, _ = runRVHelper(nil, SandboxCleanupScript(), "rm-rv", req.HomeDir)
 		_ = os.RemoveAll(req.HomeDir)
 	}()
-	const nosymSH = `ok(){ c="$h"; o="$IFS"; IFS=/; for x in $1; do c="$c/$x"; [ ! -L "$c" ] || { IFS="$o"; return 1; }; done; IFS="$o"; }`
 	seedScript := "set -euf\numask 077\nh=\"$1\"\n[ ! -L \"$h\" ] && mkdir -p \"$h/tmp\" && chmod 0700 \"$h\" \"$h/tmp\"\n" + nosymSH + "\n" +
 		`while IFS= read -r l && IFS= read -r m && IFS= read -r b; do ok "$l"; p="$h/$l"; mkdir -p "$(dirname "$p")"; [ -z "$b" ] && : > "$p" || printf %s "$b" | base64 -d > "$p"; chmod "$m" "$p"; done`
 	var in bytes.Buffer
@@ -142,9 +154,7 @@ func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
 	}
 	res, runErr := execSandboxed(ctx, req, rvCred, req.Binary, req.Args)
 	if len(req.HarvestFiles) > 0 {
-		harvScript := "set -euf\nh=\"$1\"; m=\"$2\"; shift 2\n" + nosymSH + "\n" +
-			`for l in "$@"; do p="$h/$l"; if ok "$l" && [ -f "$p" ]; then s=$(wc -c < "$p" | tr -d ' '); [ "$s" -le "$m" ] || s="$m"; printf '%s\t%s\n' "$l" "$s"; [ "$s" -eq 0 ] || head -c "$s" "$p"; fi; done`
-		if out, err := runRVHelper(nil, harvScript, append([]string{"harvest-rv", req.HomeDir, strconv.FormatInt(req.HarvestMaxBytes, 10)}, req.HarvestFiles...)...); err == nil {
+		if out, err := runRVHelper(nil, SandboxHarvestScript(), append([]string{"harvest-rv", req.HomeDir, strconv.FormatInt(req.HarvestMaxBytes, 10)}, req.HarvestFiles...)...); err == nil {
 			res.Harvested = map[string][]byte{}
 			for len(out) > 0 {
 				nl := bytes.IndexByte(out, '\n')

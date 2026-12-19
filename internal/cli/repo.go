@@ -29,7 +29,7 @@ func RunRepo(args []string, stdout, stderr io.Writer) int {
 	wantJSON := HasJSONFlag(args)
 	payload, text, err := runRepoSub(args)
 	if err != nil {
-		return Fail(wantJSON, stdout, stderr, err.Error())
+		return Fail(wantJSON, stdout, stderr, secret.NewScrubber().Scrub(err.Error()))
 	}
 	if payload == nil || !wantJSON {
 		_, _ = io.WriteString(stdout, text)

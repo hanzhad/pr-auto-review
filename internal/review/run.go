@@ -124,12 +124,12 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 
 		execCtx, cancel := context.WithTimeout(ctx, cmp.Or(prep.Timeout, 900*time.Second))
 		defer cancel()
+		rtDir := cmp.Or(req.Config.Secrets.RuntimeDir, config.DefaultRuntimeDir())
 		out, err := req.Harness.Execute(execCtx, harness.InvocationRequest{
-			Model: rm, Task: prep.Task, Guidance: prep.Guidance, WorkDir: matDir, HomeDir: homeDir,
+			Model: rm, Task: prep.Task, Guidance: prep.Guidance, WorkDir: matDir, HomeDir: homeDir, RuntimeDir: rtDir,
 		})
 		if err != nil {
 			if errors.Is(err, model.ErrAuthFault) {
-				rtDir := cmp.Or(req.Config.Secrets.RuntimeDir, config.DefaultRuntimeDir())
 				tokSecret := ""
 				if harnessAuth != "" {
 					tokSecret = req.Config.Auth[harnessAuth].TokenSecret

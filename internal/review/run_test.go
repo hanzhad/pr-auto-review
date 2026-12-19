@@ -228,6 +228,9 @@ func TestRunFindingsReadingPlanScopeFooterAndCheckRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review.Run: %v", err)
 	}
+	if h.lastReq.RuntimeDir != rtDir {
+		t.Fatalf("Harness.Execute RuntimeDir = %q, want %q", h.lastReq.RuntimeDir, rtDir)
+	}
 	if res.Verdict.Kind != model.VerdictFindings || res.Verdict.Findings != 1 ||
 		res.HeadSHA != headSHA || res.EventPosted != "REQUEST_CHANGES" ||
 		!res.CheckRunPosted || res.CheckConclusion != "failure" {
