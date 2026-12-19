@@ -1,20 +1,55 @@
 package sandbox
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
 
-const reviewerUID, reviewerGID = 10002, 10002
+const (
+	reviewerUID, reviewerGID       = 10002, 10002
+	defaultHarvestMaxBytes   int64 = 65536
+)
+
+type Runner interface {
+	Run(context.Context, RunRequest) (RunResult, error)
+}
+type RunnerFunc func(context.Context, RunRequest) (RunResult, error)
+
+func (f RunnerFunc) Run(ctx context.Context, req RunRequest) (RunResult, error) { return f(ctx, req) }
+
+type SeedFile struct {
+	RelPath string
+	Content []byte
+	Mode    uint32
+}
+type RunRequest struct {
+	WorkDir, MaterialDir, HomeDir, RuntimeDir, Binary string
+	Args, ExtraEnv, StripEnv                          []string
+	SeedFiles                                         map[string]SeedFile
+	HarvestFiles                                      []string
+	HarvestMaxBytes                                   int64
+}
+type RunResult struct {
+	Stdout, Stderr []byte
+	ExitCode       int
+	Harvested      map[string][]byte
+}
 
 var strippedNames = map[string]bool{
 	"CLAUDE.md": true, "CLAUDE.local.md": true, "AGENTS.md": true, "GEMINI.md": true,
@@ -216,6 +251,12 @@ func canonicalPath(raw string) (string, error) {
 
 func Probe(ctx context.Context) (ProbeResult, error) { return ProbeWith(ctx, ProbeOptions{}) }
 
+func isInsideContainer() bool {
+	_, e1 := os.Stat("/.dockerenv")
+	_, e2 := os.Stat("/run/.containerenv")
+	return e1 == nil || e2 == nil
+}
+
 func ProbeWith(ctx context.Context, opts ProbeOptions) (ProbeResult, error) {
 	mr, err := EnsureMaterialRoot(opts.MaterialRoot)
 	if err != nil {
@@ -223,9 +264,7 @@ func ProbeWith(ctx context.Context, opts ProbeOptions) (ProbeResult, error) {
 	}
 	inside := opts.InsideContainer != nil && opts.InsideContainer()
 	if opts.InsideContainer == nil {
-		_, e1 := os.Stat("/.dockerenv")
-		_, e2 := os.Stat("/run/.containerenv")
-		inside = e1 == nil || e2 == nil
+		inside = isInsideContainer()
 	}
 	if !inside {
 		lp := exec.LookPath
@@ -269,4 +308,132 @@ func prepareHostProbe(materialRoot string) (e hostProbeEnv, err error) {
 	}
 	_ = os.RemoveAll(e.base)
 	return hostProbeEnv{}, err
+}
+
+func Run(ctx context.Context, req RunRequest) (RunResult, error) {
+	if ctx = cmp.Or(ctx, context.Background()); ctx.Err() != nil {
+		return RunResult{}, ctx.Err()
+	}
+	if strings.TrimSpace(req.Binary) == "" || strings.TrimSpace(req.HomeDir) == "" || strings.TrimSpace(req.WorkDir) == "" {
+		return RunResult{}, fmt.Errorf("%w: missing field", model.ErrPerimeterFailed)
+	}
+	req.HomeDir, req.WorkDir, req.MaterialDir = filepath.Clean(req.HomeDir), filepath.Clean(req.WorkDir), filepath.Clean(cmp.Or(req.MaterialDir, req.WorkDir))
+	for _, d := range []string{req.WorkDir, req.MaterialDir} {
+		if info, err := os.Lstat(d); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return RunResult{}, fmt.Errorf("%w: invalid dir %q", model.ErrPerimeterFailed, d)
+		}
+	}
+	if info, err := os.Lstat(req.HomeDir); (err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir())) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+		return RunResult{}, fmt.Errorf("%w: invalid home %q", model.ErrPerimeterFailed, req.HomeDir)
+	}
+	if req.HarvestMaxBytes <= 0 {
+		req.HarvestMaxBytes = defaultHarvestMaxBytes
+	}
+	seeds := make(map[string]SeedFile, len(req.SeedFiles))
+	for k, sf := range req.SeedFiles {
+		rel, err := cleanRelPath(cmp.Or(sf.RelPath, k))
+		if err != nil {
+			return RunResult{}, err
+		}
+		sf.RelPath, sf.Mode = rel, cmp.Or(sf.Mode, uint32(0o600))
+		seeds[rel] = sf
+	}
+	req.SeedFiles = seeds
+	for i, h := range req.HarvestFiles {
+		var err error
+		if req.HarvestFiles[i], err = cleanRelPath(h); err != nil {
+			return RunResult{}, err
+		}
+	}
+	return runSandbox(ctx, req)
+}
+
+func cleanRelPath(raw string) (string, error) {
+	if c := path.Clean(raw); raw != "" && !strings.HasPrefix(raw, "/") && !strings.ContainsAny(raw, "\\\x00\r\n\t") && c != "." && c != ".." && !strings.HasPrefix(c, "../") && !strings.HasPrefix(c, "/") {
+		return c, nil
+	}
+	return "", fmt.Errorf("%w: invalid path %q", model.ErrPerimeterFailed, raw)
+}
+
+func buildRunEnv(homeDir string, extraEnv, stripEnv []string) []string {
+	env := []string{"PATH=" + cmp.Or(os.Getenv("PATH"), "/usr/local/bin:/usr/bin:/bin"), "LANG=" + cmp.Or(os.Getenv("LANG"), "C.UTF-8"), "LC_ALL=" + cmp.Or(os.Getenv("LC_ALL"), "C.UTF-8")}
+	for _, kv := range extraEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "HOME" && k != "TMPDIR" && !slices.Contains(stripEnv, k) {
+			env = append(env, kv)
+		}
+	}
+	return append(env, "HOME="+homeDir, "TMPDIR="+filepath.Join(homeDir, "tmp"))
+}
+
+func noSymlinkTarget(root, rel string) (string, bool) {
+	cur := root
+	for _, part := range strings.Split(rel, "/") {
+		cur = filepath.Join(cur, part)
+		if info, err := os.Lstat(cur); (err == nil && info.Mode()&os.ModeSymlink != 0) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+			return "", false
+		}
+	}
+	return cur, true
+}
+
+func runLocalWrapped(ctx context.Context, req RunRequest, wrapperBin string, wrapperArgs []string) (RunResult, error) {
+	defer func() { _ = os.RemoveAll(req.HomeDir) }()
+	if err := errors.Join(os.MkdirAll(filepath.Join(req.HomeDir, "tmp"), 0o700), os.Chmod(req.HomeDir, 0o700), os.Chmod(filepath.Join(req.HomeDir, "tmp"), 0o700)); err != nil {
+		return RunResult{}, err
+	}
+	for _, sf := range req.SeedFiles {
+		t, ok := noSymlinkTarget(req.HomeDir, sf.RelPath)
+		if !ok {
+			return RunResult{}, fmt.Errorf("%w: symlink %q", model.ErrPerimeterFailed, sf.RelPath)
+		}
+		if err := errors.Join(os.MkdirAll(filepath.Dir(t), 0o700), os.WriteFile(t, sf.Content, fs.FileMode(sf.Mode)), os.Chmod(t, fs.FileMode(sf.Mode))); err != nil {
+			return RunResult{}, err
+		}
+	}
+	res, runErr := execSandboxed(ctx, req, nil, wrapperBin, wrapperArgs)
+	res.Harvested = map[string][]byte{}
+	for _, rel := range req.HarvestFiles {
+		p, ok := noSymlinkTarget(req.HomeDir, rel)
+		info, err := os.Lstat(p)
+		if !ok || err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		if f, err := os.Open(p); err == nil {
+			if data, err := io.ReadAll(io.LimitReader(f, req.HarvestMaxBytes)); err == nil {
+				res.Harvested[rel] = data
+			}
+			_ = f.Close()
+		}
+	}
+	return res, runErr
+}
+
+func execSandboxed(ctx context.Context, req RunRequest, cred *syscall.Credential, bin string, args []string) (RunResult, error) {
+	var stdout, stderr bytes.Buffer
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir, cmd.WaitDelay, cmd.Env, cmd.Stdout, cmd.Stderr = req.WorkDir, 2*time.Second, buildRunEnv(req.HomeDir, req.ExtraEnv, req.StripEnv), &stdout, &stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred, Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		if cred == nil {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		k := exec.Command("/bin/sh", "-c", `kill -KILL "-$1" 2>/dev/null || true`, "kill-rv", fmt.Sprint(cmd.Process.Pid))
+		k.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
+		return k.Run()
+	}
+	runErr := cmd.Run()
+	res := RunResult{Stdout: stdout.Bytes(), Stderr: stderr.Bytes()}
+	if runErr != nil {
+		res.ExitCode = -1
+		if ee := (*exec.ExitError)(nil); errors.As(runErr, &ee) {
+			res.ExitCode = ee.ExitCode()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			runErr = fmt.Errorf("%w: %v", ctxErr, runErr)
+		}
+	}
+	return res, runErr
 }

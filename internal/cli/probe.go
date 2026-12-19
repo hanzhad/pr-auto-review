@@ -57,19 +57,30 @@ func RunProbe(args []string, stdout, stderr io.Writer) int {
 }
 
 func probeSandbox() (sandbox.ProbeResult, error) {
-	if mr, err := sandbox.EnsureMaterialRoot(""); err != nil {
-		return sandbox.ProbeResult{}, err
-	} else if src, err := os.MkdirTemp("", "auto-review-probe-mat-*"); err != nil {
-		return sandbox.ProbeResult{}, err
-	} else {
-		defer func() { _ = os.RemoveAll(src) }()
-		if _, cl, err := sandbox.PrepareMaterial(src, mr); err != nil {
-			return sandbox.ProbeResult{}, err
-		} else {
-			_ = cl()
-		}
+	res, err := sandbox.Probe(context.Background())
+	if err != nil || !res.SandboxOK {
+		return res, err
 	}
-	return sandbox.Probe(context.Background())
+	tmpBase, err := os.MkdirTemp("", "auto-review-probe-run-*")
+	if err != nil {
+		return sandbox.ProbeResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(tmpBase) }()
+	_ = os.Chmod(tmpBase, 0o755)
+	matDir, cl, err := sandbox.PrepareMaterial(tmpBase, res.MaterialRoot)
+	if err != nil {
+		return sandbox.ProbeResult{}, err
+	}
+	defer func() { _ = cl() }()
+	runRes, err := sandbox.Run(context.Background(), sandbox.RunRequest{
+		WorkDir: matDir, MaterialDir: matDir, HomeDir: filepath.Join(tmpBase, "rv-home"),
+		Binary: "/bin/sh", Args: []string{"-c", `cat "$HOME/in.txt" > "$HOME/out.txt"`},
+		SeedFiles: map[string]sandbox.SeedFile{"in.txt": {RelPath: "in.txt", Content: []byte("probe-ok")}}, HarvestFiles: []string{"out.txt"},
+	})
+	if err != nil || string(runRes.Harvested["out.txt"]) != "probe-ok" {
+		return sandbox.ProbeResult{}, fmt.Errorf("sandbox run self-check failed: %v", err)
+	}
+	return res, nil
 }
 
 func probeGit() (string, bool, error) {
