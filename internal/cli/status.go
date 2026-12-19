@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 
+	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/scheduler"
 )
@@ -22,7 +24,12 @@ func RunStatus(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
 	}
-	snap, err := scheduler.ReadStatus(cfg.Secrets.RuntimeDir)
+	var snap model.StatusSnapshot
+	if daemon.IsRunning(cfg.Secrets.RuntimeDir) {
+		err = callDaemon(cfg.Secrets.RuntimeDir, 30*time.Second, "status.get", nil, &snap)
+	} else {
+		snap, err = scheduler.ReadStatus(cfg.Secrets.RuntimeDir)
+	}
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", store.Scrubber(), err)
 	}

@@ -9,10 +9,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
+	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
 type repoView struct {
@@ -77,7 +80,13 @@ func runRepoSub(args []string) (map[string]any, string, error) {
 	var cfg model.Config
 	if sub == "add" {
 		if !bools["--no-verify"] {
-			if err := verifyRepoGitOps(pos[0]); err != nil {
+			if cfg, cErr := config.LoadOrDefault(cfgPath, explicit); cErr == nil && daemon.IsRunning(cfg.Secrets.RuntimeDir) {
+				if err := callDaemon(cfg.Secrets.RuntimeDir, 30*time.Second, "repo.verify", map[string]any{
+					"repo": pos[0], "forge": vals["--forge"], "forge_auth": vals["--forge-auth"],
+				}, nil); err != nil {
+					return nil, "", errors.New(secret.NewScrubber().Scrub(err.Error()))
+				}
+			} else if err := verifyRepoGitOps(pos[0]); err != nil {
 				return nil, "", err
 			}
 		}

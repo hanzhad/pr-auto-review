@@ -22,6 +22,7 @@ Usage:
   auto-review <command> [flags]
 
 Commands:
+  daemon    Run continuous review loop and control.sock RPC server
   repo      Manage configured repositories (add, pause, resume, list)
   secret    Store write-only secrets (set, import)
   health    Check runtime directory, secret readiness, and forge profiles
@@ -107,6 +108,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "--help", "-h", "help":
 		_, _ = io.WriteString(stdout, usageText)
 		return 0
+	case "daemon":
+		return cli.RunDaemon(rest, stdout, stderr)
 	case "repo":
 		return cli.RunRepo(rest, stdout, stderr)
 	case "secret":

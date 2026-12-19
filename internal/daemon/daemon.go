@@ -33,6 +33,7 @@ type Event struct {
 type Options struct {
 	ConfigPath, RuntimeDir, MaterialRoot, CloneRoot string
 	ConfigExplicit, VPSMode                         bool
+	Interval                                        time.Duration
 	Store                                           secret.Store
 	AvailMemoryMB                                   func() (int, bool)
 	ForgeFactory                                    func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error)
@@ -231,6 +232,9 @@ func (d *Daemon) emit(name, errMsg string) {
 
 func (d *Daemon) currentConfig() model.Config { d.cfgMu.Lock(); defer d.cfgMu.Unlock(); return d.cfg }
 func (d *Daemon) interval() time.Duration {
+	if d.opts.Interval > 0 {
+		return d.opts.Interval
+	}
 	iv, _ := time.ParseDuration(d.currentConfig().Interval)
 	return cmp.Or(iv, 180*time.Second)
 }

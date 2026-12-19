@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
@@ -49,7 +50,21 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
 	}
-	sc, forgeName, forgeAuth := store.Scrubber(), cfg.Defaults.Forge, cfg.Defaults.ForgeAuth
+	sc := store.Scrubber()
+	if !bools["--briefing"] && daemon.IsRunning(cfg.Secrets.RuntimeDir) {
+		var res checkResult
+		if err := callDaemon(cfg.Secrets.RuntimeDir, 30*time.Second, "check.run", map[string]any{"repo": repo, "pr": prNum}, &res); err != nil {
+			return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
+		}
+		code := 0
+		if !res.Reviewed {
+			code = 2
+		} else if res.Verdict == string(model.VerdictFindings) {
+			code = 3
+		}
+		return emitCheckResult(args, stdout, res, code)
+	}
+	forgeName, forgeAuth := cfg.Defaults.Forge, cfg.Defaults.ForgeAuth
 	trackerName, trackerAuth := cfg.Defaults.Tracker, cfg.Defaults.TrackerAuth
 	for _, r := range cfg.Repos {
 		if strings.EqualFold(r.Repo, repo) {
@@ -92,21 +107,25 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 							return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
 						}
 					}
-					if HasJSONFlag(args) {
-						WriteJSON(stdout, res)
-					} else {
-						fmt.Fprintf(stdout, "repo=%s pr=%d head=%s reviewed=%v verdict=%s findings=%d stale=%v review_sha=%s\n",
-							res.Repo, res.PR, res.HeadSHA, res.Reviewed, res.Verdict, res.Findings, res.Stale, res.ReviewSHA)
-						if res.Briefing != nil && res.Briefing.Markdown != "" {
-							fmt.Fprintf(stdout, "\n%s\n", res.Briefing.Markdown)
-						}
-					}
-					return code
+					return emitCheckResult(args, stdout, res, code)
 				}
 			}
 		}
 	}
 	return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
+}
+
+func emitCheckResult(args []string, stdout io.Writer, res checkResult, code int) int {
+	if HasJSONFlag(args) {
+		WriteJSON(stdout, res)
+	} else {
+		fmt.Fprintf(stdout, "repo=%s pr=%d head=%s reviewed=%v verdict=%s findings=%d stale=%v review_sha=%s\n",
+			res.Repo, res.PR, res.HeadSHA, res.Reviewed, res.Verdict, res.Findings, res.Stale, res.ReviewSHA)
+		if res.Briefing != nil && res.Briefing.Markdown != "" {
+			fmt.Fprintf(stdout, "\n%s\n", res.Briefing.Markdown)
+		}
+	}
+	return code
 }
 
 func evaluateCheck(repo string, pr model.PullRequest, login string, reviews []model.Review) (checkResult, int) {
