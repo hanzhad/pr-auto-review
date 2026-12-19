@@ -708,3 +708,49 @@ func TestGitHubAppAuthHealthAndTokenScrubbing(t *testing.T) {
 		t.Fatalf("missing secret New err = %v, want ErrSecretNotFound", err)
 	}
 }
+
+func TestGitHubIssuesZeroMatchAnd5xxContractExpectations(t *testing.T) {
+	ctx := context.Background()
+	pat := syntheticTrackerPAT("Expect5xx1")
+	mock := newTrackerMockServer(t, pat, nil, nil)
+	st := newTrackerTestStore(t, "gh-pat", pat)
+	tr, err := githubissues.New(model.AuthProfile{
+		Kind:        "github-pat",
+		TokenSecret: "gh-pat",
+		BaseURL:     mock.srv.URL,
+	}, st, mock.srv.Client())
+	if err != nil {
+		t.Fatalf("githubissues.New: %v", err)
+	}
+	if got := tr.Name(); got != "github-issues" {
+		t.Fatalf("Name() = %q, want github-issues", got)
+	}
+
+	b, err := tr.ResolveIssues(ctx, tracker.TrackerRequest{
+		Repo:    "acme/api",
+		PR:      0,
+		Title:   "Docs update only",
+		Body:    "No linked issue references.",
+		HeadRef: "docs/cleanup",
+	})
+	if err != nil {
+		t.Fatalf("ResolveIssues(zero-match): %v", err)
+	}
+	if b.Fetched != 0 || len(b.Additional) != 0 || len(b.Unreadable) != 0 || b.Markdown != "" {
+		t.Fatalf("expected empty TaskBriefing, got %+v", b)
+	}
+	mock.mu.Lock()
+	hits := mock.graphqlHits + len(mock.fetchedKeys)
+	mock.mu.Unlock()
+	if hits != 0 {
+		t.Fatalf("zero-match ResolveIssues made %d HTTP calls, want 0", hits)
+	}
+
+	mock.mu.Lock()
+	mock.userStatus = http.StatusBadGateway
+	mock.gqlStatus = http.StatusBadGateway
+	mock.mu.Unlock()
+	err = tr.Health(ctx)
+	assertTrackerErrScrubbed(t, err, pat)
+}
+

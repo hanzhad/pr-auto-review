@@ -733,3 +733,49 @@ func TestHealthAndTokenScrubbing(t *testing.T) {
 		assertLinearErrScrubbed(t, err, apiKey)
 	})
 }
+
+func TestLinearZeroMatchAnd5xxContractExpectations(t *testing.T) {
+	ctx := context.Background()
+	apiKey := syntheticLinearAPIKey("Expect5xx2")
+	mock := newLinearMockServer(t, apiKey, nil)
+	st := newLinearStore(t, "lin-sec", apiKey)
+	tr, err := linear.New(model.AuthProfile{
+		Kind:        "linear",
+		TokenSecret: "lin-sec",
+		Endpoint:    mock.srv.URL,
+	}, st, mock.srv.Client())
+	if err != nil {
+		t.Fatalf("linear.New: %v", err)
+	}
+	if got := tr.Name(); got != "linear" {
+		t.Fatalf("Name() = %q, want linear", got)
+	}
+
+	b, err := tr.ResolveIssues(ctx, tracker.TrackerRequest{
+		Repo:    "acme/api",
+		PR:      7,
+		Title:   "Docs update only",
+		Body:    "No Linear issue keys here.",
+		HeadRef: "docs/cleanup",
+	})
+	if err != nil {
+		t.Fatalf("ResolveIssues(zero-match): %v", err)
+	}
+	if b.Fetched != 0 || len(b.Additional) != 0 || len(b.Unreadable) != 0 || b.Markdown != "" {
+		t.Fatalf("expected empty TaskBriefing, got %+v", b)
+	}
+	mock.mu.Lock()
+	calls := mock.viewerCalls + len(mock.requested) + len(mock.authHeaders)
+	mock.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("zero-match ResolveIssues made %d HTTP calls, want 0", calls)
+	}
+
+	mock.mu.Lock()
+	mock.viewerStatus = http.StatusBadGateway
+	mock.viewerErr = "upstream 502 " + apiKey
+	mock.mu.Unlock()
+	err = tr.Health(ctx)
+	assertLinearErrScrubbed(t, err, apiKey)
+}
+
