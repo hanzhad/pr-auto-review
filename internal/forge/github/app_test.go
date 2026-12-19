@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
@@ -812,4 +813,37 @@ func TestGitHubAppContractExpectations(t *testing.T) {
 	if _, err := fg.GetPR(ctx, "acme/../evil", 7); err == nil || hits.Load() != before {
 		t.Fatalf("GetPR(traversal) expected pre-HTTP error, hits=%d", hits.Load()-before)
 	}
+}
+
+func TestGitHubAppContract(t *testing.T) {
+	_, pkcs1PEM, pkcs8PEM := generateAppKeys(t)
+	instTok1, instTok2 := syntheticInstToken("1"), syntheticInstToken("2")
+	var st *secret.MemoryStore
+	forgetest.RunContract(t, forgetest.ContractConfig{
+		Name:                          "github-app",
+		SupportsCheckRun:              true,
+		SupportsSelfPRCommentFallback: false,
+		ExpectedLogin:                 "review-app[bot]",
+		ExpectedAppSlug:               "review-app",
+		ExpectIsApp:                   true,
+		ExpectedGitToken:              instTok1,
+		SecretValues:                  []string{pkcs1PEM, pkcs8PEM, instTok1, instTok2},
+		NewAdapter: func(t *testing.T, srv *forgetest.FixtureServer) forge.Forge {
+			st = newTestStore(t, "app-key", pkcs1PEM)
+			fg, err := github.New(model.AuthProfile{
+				Kind: "github-app", AppID: 42, InstallationID: 84, PrivateKeySecret: "app-key", BaseURL: srv.URL,
+			}, st, srv.Client())
+			if err != nil {
+				t.Fatalf("github.New: %v", err)
+			}
+			return fg
+		},
+		RotateSecret: func(t *testing.T, srv *forgetest.FixtureServer) (string, string) {
+			if err := st.Set(context.Background(), "app-key", []byte(pkcs8PEM)); err != nil {
+				t.Fatalf("store.Set: %v", err)
+			}
+			srv.SetAuth("", "rotated-app", instTok2)
+			return "rotated-app[bot]", instTok2
+		},
+	})
 }

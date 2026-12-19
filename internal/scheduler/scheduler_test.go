@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
@@ -22,119 +23,10 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
-type fakeForge struct {
-	mu          sync.Mutex
-	identity    model.Identity
-	prs         []model.PullRequest
-	etag        string
-	notModified bool
-	rateLimit   model.RateLimitInfo
-	ciBySHA     map[string]model.CIStatus
-	reviewsByPR map[int][]model.Review
-	baseMerges  map[string]bool
-
-	listOpenCalls   int
-	lastListOpts    forge.ListOptions
-	lastIfNoneMatch string
-	getPRCalls      map[int]int
-	getCICalls      map[string]int
-	listReviewCalls map[int]int
-	submitCalls     int
-}
-
-func newFakeForge(id model.Identity) *fakeForge {
-	return &fakeForge{
-		identity:        id,
-		ciBySHA:         map[string]model.CIStatus{},
-		reviewsByPR:     map[int][]model.Review{},
-		baseMerges:      map[string]bool{},
-		getPRCalls:      map[int]int{},
-		getCICalls:      map[string]int{},
-		listReviewCalls: map[int]int{},
-	}
-}
-
-func (f *fakeForge) Name() string {
-	if f.identity.IsApp {
-		return "github-app"
-	}
-	return "github-pat"
-}
-
-func (f *fakeForge) WhoAmI(context.Context) (model.Identity, error) { return f.identity, nil }
-func (f *fakeForge) GitToken(context.Context) (string, error)       { return "tok", nil }
-func (f *fakeForge) Health(context.Context, string) error           { return nil }
-
-func (f *fakeForge) GetPR(_ context.Context, _ string, pr int) (model.PullRequest, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.getPRCalls[pr]++
-	for _, p := range f.prs {
-		if p.Number == pr {
-			return p, nil
-		}
-	}
-	return model.PullRequest{}, fmt.Errorf("pr %d not found", pr)
-}
-
-func (f *fakeForge) GetCIStatus(_ context.Context, _ string, sha string) (model.CIStatus, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.getCICalls[sha]++
-	if st, ok := f.ciBySHA[sha]; ok {
-		return st, nil
-	}
-	return model.CIStatus{State: model.CISettled}, nil
-}
-
-func (f *fakeForge) ListReviews(_ context.Context, _ string, pr int) ([]model.Review, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.listReviewCalls[pr]++
-	return append([]model.Review(nil), f.reviewsByPR[pr]...), nil
-}
-
-func (f *fakeForge) ListReviewComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-
-func (f *fakeForge) ListIssueComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-
-func (f *fakeForge) SubmitReview(context.Context, string, int, forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
-	f.mu.Lock()
-	f.submitCalls++
-	f.mu.Unlock()
-	return forge.SubmitReviewResult{EventPosted: "APPROVE", HTTPStatus: 200}, nil
-}
-
-func (f *fakeForge) PublishCheckRun(context.Context, string, forge.CheckRunRequest) error {
-	return nil
-}
-
-func (f *fakeForge) ListOpenPRs(_ context.Context, _ string, opts forge.ListOptions, etag string) (forge.PRListResult, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.listOpenCalls++
-	f.lastListOpts = opts
-	f.lastIfNoneMatch = etag
-	if f.notModified && etag != "" && etag == f.etag {
-		return forge.PRListResult{ETag: f.etag, NotModified: true, RateLimit: f.rateLimit}, nil
-	}
-	out := make([]model.PullRequest, 0, len(f.prs))
-	for _, pr := range f.prs {
-		if opts.Assignee == "" || containsFold(pr.Assignees, opts.Assignee) {
-			out = append(out, pr)
-		}
-	}
-	return forge.PRListResult{PRs: out, ETag: f.etag, RateLimit: f.rateLimit}, nil
-}
-
-func (f *fakeForge) OnlyBaseMergesSince(_ context.Context, _, _, oldSHA, newSHA string) (bool, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.baseMerges[oldSHA+".."+newSHA], nil
+func newFakeForge(id model.Identity) *forgetest.FakeForge {
+	fg := forgetest.NewFakeForge(id)
+	fg.DefaultCI = model.CISettled
+	return fg
 }
 
 func containsFold(items []string, target string) bool {
@@ -191,16 +83,16 @@ func TestSchedulerETag304ReuseCIPendingAndUpdatedAt(t *testing.T) {
 		}
 
 		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-		fg.etag = `"etag-1"`
-		fg.rateLimit = model.RateLimitInfo{CoreLimit: 5000, CoreRemaining: 4990, CoreResetAt: 1700001000}
-		fg.prs = []model.PullRequest{
+		fg.ETag = `"etag-1"`
+		fg.RateLimit = model.RateLimitInfo{CoreLimit: 5000, CoreRemaining: 4990, CoreResetAt: 1700001000}
+		fg.PRs = []model.PullRequest{
 			{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f1", BaseRef: "v2", UpdatedAt: t1},
 			{Number: 2, Author: "dev", HeadSHA: "sha2", HeadRef: "f2", BaseRef: "v2", UpdatedAt: t1},
 			{Number: 3, Author: "dev", HeadSHA: "sha3", HeadRef: "f3", BaseRef: "v2", UpdatedAt: t1},
 			{Number: 4, Author: "dev", HeadSHA: "sha4", HeadRef: "f4", BaseRef: "v2", UpdatedAt: t1},
 			{Number: 5, Author: "dev", HeadSHA: "sha5", HeadRef: "f5", BaseRef: "v2", UpdatedAt: t1},
 		}
-		fg.ciBySHA["sha1"] = model.CIStatus{State: model.CIPending}
+		fg.CIBySHA["sha1"] = model.CIStatus{State: model.CIPending}
 
 		var availMB atomic.Int32
 		availMB.Store(500) // Below MemoryFloorMB=1500 on tick 1.
@@ -233,12 +125,12 @@ func TestSchedulerETag304ReuseCIPendingAndUpdatedAt(t *testing.T) {
 					return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "sha3"}, fmt.Errorf("%w: unrecognized", review.ErrMalformedVerdict)
 				}
 				sha := fmt.Sprintf("sha%d", req.PR)
-				fg.mu.Lock()
-				fg.reviewsByPR[req.PR] = append(fg.reviewsByPR[req.PR], model.Review{
+				fg.Mu.Lock()
+				fg.ReviewsByPR[req.PR] = append(fg.ReviewsByPR[req.PR], model.Review{
 					ID: int64(req.PR * 100), Author: "bot[bot]", CommitID: sha, State: "APPROVED",
 					Body: markBody(t, sha, model.VerdictClean, 0),
 				})
-				fg.mu.Unlock()
+				fg.Mu.Unlock()
 				return review.RunResult{
 					Repo: req.Repo, PR: req.PR, HeadSHA: sha, Model: "sonnet",
 					Verdict: model.Verdict{Kind: model.VerdictClean}, EventPosted: "APPROVE",
@@ -263,9 +155,9 @@ func TestSchedulerETag304ReuseCIPendingAndUpdatedAt(t *testing.T) {
 		mu.Unlock()
 
 		// Latch fault before Tick 2; flip to 304 Not Modified and restore memory.
-		fg.mu.Lock()
-		fg.notModified = true
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		fg.NotModified = true
+		fg.Mu.Unlock()
 		availMB.Store(16384)
 		if err := harness.LatchFault(rtDir, "claude-code", "sonnet", harness.CredKey("claude-oauth", st), "401 expired", st.Scrubber()); err != nil {
 			t.Fatalf("LatchFault: %v", err)
@@ -289,8 +181,8 @@ func TestSchedulerETag304ReuseCIPendingAndUpdatedAt(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Tick 3 (304 post-fault): %v", err)
 		}
-		if fg.submitCalls != 0 {
-			t.Fatalf("malformed verdict must not call SubmitReview directly, got %d", fg.submitCalls)
+		if fg.SubmitCalls != 0 {
+			t.Fatalf("malformed verdict must not call SubmitReview directly, got %d", fg.SubmitCalls)
 		}
 		rr3, ok := snap3.RecentResults["acme/api#3"]
 		if !ok || rr3.ErrorKind != "malformed_verdict" || !rr3.Retryable || rr3.Attempts != 1 {
@@ -298,19 +190,19 @@ func TestSchedulerETag304ReuseCIPendingAndUpdatedAt(t *testing.T) {
 		}
 
 		// Tick 4 (304): PR #1 CI becomes settled; PR #2 retries and succeeds; PR #3 retries (attempt 2 -> Retryable: false); PR #5 (deferred) runs.
-		fg.mu.Lock()
-		fg.ciBySHA["sha1"] = model.CIStatus{State: model.CISettled}
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		fg.CIBySHA["sha1"] = model.CIStatus{State: model.CISettled}
+		fg.Mu.Unlock()
 		cfg.SlotsPerTick = 4
 		snap4, err := sched.Tick(ctx, cfg)
 		if err != nil {
 			t.Fatalf("Tick 4 (304): %v", err)
 		}
-		fg.mu.Lock()
-		pr1GetCalls := fg.getPRCalls[1]
-		pr1CICalls := fg.getCICalls["sha1"]
-		lastINM := fg.lastIfNoneMatch
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		pr1GetCalls := fg.GetPRCallsByPR[1]
+		pr1CICalls := fg.GetCICalls["sha1"]
+		lastINM := fg.LastIfNoneMatch
+		fg.Mu.Unlock()
 		if lastINM != `"etag-1"` || pr1GetCalls == 0 || pr1CICalls < 2 {
 			t.Fatalf("expected 304 CIPending re-check (If-None-Match=%q getPR=%d getCI=%d)", lastINM, pr1GetCalls, pr1CICalls)
 		}
@@ -340,9 +232,9 @@ func TestSchedulerETag304ReuseCIPendingAndUpdatedAt(t *testing.T) {
 		rtDir := filepath.Join(t.TempDir(), "rt")
 		st := secret.NewMemoryStore()
 		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-		fg.etag = `"etag-a"`
-		fg.prs = []model.PullRequest{{Number: 7, Author: "dev", HeadSHA: "sha7", HeadRef: "feat/x", BaseRef: "v2", UpdatedAt: t1}}
-		fg.reviewsByPR[7] = []model.Review{{ID: 1, Author: "bot[bot]", CommitID: "sha7", State: "APPROVED", Body: markBody(t, "sha7", model.VerdictClean, 0)}}
+		fg.ETag = `"etag-a"`
+		fg.PRs = []model.PullRequest{{Number: 7, Author: "dev", HeadSHA: "sha7", HeadRef: "feat/x", BaseRef: "v2", UpdatedAt: t1}}
+		fg.ReviewsByPR[7] = []model.Review{{ID: 1, Author: "bot[bot]", CommitID: "sha7", State: "APPROVED", Body: markBody(t, "sha7", model.VerdictClean, 0)}}
 
 		var reviewsExecuted int
 		sched := scheduler.New(scheduler.Options{
@@ -363,31 +255,31 @@ func TestSchedulerETag304ReuseCIPendingAndUpdatedAt(t *testing.T) {
 			t.Fatalf("Tick 1: %v", err)
 		}
 		// Tick 2: 200 OK with unchanged HeadSHA + UpdatedAt skips ListReviews.
-		fg.mu.Lock()
-		fg.etag = `"etag-b"`
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		fg.ETag = `"etag-b"`
+		fg.Mu.Unlock()
 		if _, err := sched.Tick(ctx, cfg); err != nil {
 			t.Fatalf("Tick 2: %v", err)
 		}
-		fg.mu.Lock()
-		callsAfterUnchanged := fg.listReviewCalls[7]
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		callsAfterUnchanged := fg.ListReviewCalls[7]
+		fg.Mu.Unlock()
 		if callsAfterUnchanged != 1 || reviewsExecuted != 0 {
 			t.Fatalf("expected ListReviews=1 and reviewsExecuted=0 when UpdatedAt unchanged, got calls=%d exec=%d", callsAfterUnchanged, reviewsExecuted)
 		}
 
 		// Tick 3: 200 OK with moved UpdatedAt and DISMISSED review re-fetches ListReviews and triggers re-review.
-		fg.mu.Lock()
-		fg.etag = `"etag-c"`
-		fg.prs[0].UpdatedAt = t2
-		fg.reviewsByPR[7][0].State = "DISMISSED"
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		fg.ETag = `"etag-c"`
+		fg.PRs[0].UpdatedAt = t2
+		fg.ReviewsByPR[7][0].State = "DISMISSED"
+		fg.Mu.Unlock()
 		if _, err := sched.Tick(ctx, cfg); err != nil {
 			t.Fatalf("Tick 3: %v", err)
 		}
-		fg.mu.Lock()
-		callsAfterDismiss := fg.listReviewCalls[7]
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		callsAfterDismiss := fg.ListReviewCalls[7]
+		fg.Mu.Unlock()
 		if callsAfterDismiss != 2 || reviewsExecuted != 1 {
 			t.Fatalf("expected ListReviews=2 and reviewsExecuted=1 after dismissal, got calls=%d exec=%d", callsAfterDismiss, reviewsExecuted)
 		}
@@ -402,7 +294,7 @@ func TestSchedulerDedupSkipGatesAndAssigneeFilter(t *testing.T) {
 		rtDir := filepath.Join(t.TempDir(), "rt")
 		st := secret.NewMemoryStore()
 		fg := newFakeForge(model.Identity{Login: "Alice", IsApp: false})
-		fg.prs = []model.PullRequest{
+		fg.PRs = []model.PullRequest{
 			{Number: 1, Author: "dev", HeadSHA: "s1", HeadRef: "f/1", BaseRef: "v2", UpdatedAt: t1, IsDraft: true, Assignees: []string{"alice"}},
 			{Number: 2, Author: "dev", HeadSHA: "s2", HeadRef: "wip/skip", BaseRef: "v2", UpdatedAt: t1, Assignees: []string{"alice"}},
 			{Number: 3, Author: "dev", HeadSHA: "s3", HeadRef: "f/3", BaseRef: "v2", UpdatedAt: t1, Labels: []string{"no-review"}, Assignees: []string{"alice"}},
@@ -415,16 +307,16 @@ func TestSchedulerDedupSkipGatesAndAssigneeFilter(t *testing.T) {
 			{Number: 10, Author: "dev", HeadSHA: "s10", HeadRef: "f/10", BaseRef: "v2", UpdatedAt: t1, Assignees: []string{"alice"}},
 		}
 		// #6: valid MachineMark at HeadSHA -> deduped.
-		fg.reviewsByPR[6] = []model.Review{{ID: 61, Author: "alice", CommitID: "s6", State: "COMMENTED", Body: markBody(t, "s6", model.VerdictClean, 0)}}
+		fg.ReviewsByPR[6] = []model.Review{{ID: 61, Author: "alice", CommitID: "s6", State: "COMMENTED", Body: markBody(t, "s6", model.VerdictClean, 0)}}
 		// #7: legacy footer at HeadSHA -> deduped.
-		fg.reviewsByPR[7] = []model.Review{{ID: 71, Author: "ALICE", CommitID: "s7", State: "COMMENTED", Body: "Automated review. Not an approval."}}
+		fg.ReviewsByPR[7] = []model.Review{{ID: 71, Author: "ALICE", CommitID: "s7", State: "COMMENTED", Body: "Automated review. Not an approval."}}
 		// #8: old review on s8old, OnlyBaseMergesSince(s8old..s8new) == true -> skipped.
-		fg.reviewsByPR[8] = []model.Review{{ID: 81, Author: "alice", CommitID: "s8old", State: "APPROVED", Body: markBody(t, "s8old", model.VerdictClean, 0)}}
-		fg.baseMerges["s8old..s8new"] = true
+		fg.ReviewsByPR[8] = []model.Review{{ID: 81, Author: "alice", CommitID: "s8old", State: "APPROVED", Body: markBody(t, "s8old", model.VerdictClean, 0)}}
+		fg.BaseMerges["s8old..s8new"] = true
 		// #9: CIFailed with ci_gate=true -> skipped.
-		fg.ciBySHA["s9"] = model.CIStatus{State: model.CIFailed}
+		fg.CIBySHA["s9"] = model.CIStatus{State: model.CIFailed}
 		// #10: prior malformed mark at s10 -> ignored in dedup, MUST be reviewed!
-		fg.reviewsByPR[10] = []model.Review{{ID: 101, Author: "alice", CommitID: "s10", State: "COMMENTED", Body: markBody(t, "s10", model.VerdictMalformed, 0)}}
+		fg.ReviewsByPR[10] = []model.Review{{ID: 101, Author: "alice", CommitID: "s10", State: "COMMENTED", Body: markBody(t, "s10", model.VerdictMalformed, 0)}}
 
 		var mu sync.Mutex
 		var gotPRs []int
@@ -459,8 +351,8 @@ func TestSchedulerDedupSkipGatesAndAssigneeFilter(t *testing.T) {
 		if len(gotPRs) != 1 || gotPRs[0] != 10 {
 			t.Fatalf("expected only PR #10 reviewed, got %v", gotPRs)
 		}
-		if fg.lastListOpts.Assignee != "Alice" {
-			t.Fatalf("expected github-pat to filter by Assignee=Alice, got %q", fg.lastListOpts.Assignee)
+		if fg.LastListOpts.Assignee != "Alice" {
+			t.Fatalf("expected github-pat to filter by Assignee=Alice, got %q", fg.LastListOpts.Assignee)
 		}
 
 		// Flip self_review=true, ci_gate=false, review_all=true, OnlyBaseMergesSince=false -> #5, #8, #9 now run!
@@ -468,17 +360,17 @@ func TestSchedulerDedupSkipGatesAndAssigneeFilter(t *testing.T) {
 		selfTrue := true
 		ciFalse := false
 		revAll := true
-		fg.mu.Lock()
-		fg.baseMerges["s8old..s8new"] = false
-		fg.mu.Unlock()
+		fg.Mu.Lock()
+		fg.BaseMerges["s8old..s8new"] = false
+		fg.Mu.Unlock()
 		cfg.Repos[0].SelfReview = &selfTrue
 		cfg.Repos[0].CIGate = &ciFalse
 		cfg.Repos[0].ReviewAll = &revAll
 		if _, err := sched.Tick(ctx, cfg); err != nil {
 			t.Fatalf("Tick(relaxed): %v", err)
 		}
-		if fg.lastListOpts.Assignee != "" {
-			t.Fatalf("expected review_all=true to pass empty Assignee, got %q", fg.lastListOpts.Assignee)
+		if fg.LastListOpts.Assignee != "" {
+			t.Fatalf("expected review_all=true to pass empty Assignee, got %q", fg.LastListOpts.Assignee)
 		}
 		if len(gotPRs) != 3 {
 			t.Fatalf("expected PRs [5 8 9] reviewed, got %v", gotPRs)
@@ -499,8 +391,8 @@ func TestSchedulerDedupSkipGatesAndAssigneeFilter(t *testing.T) {
 		if _, err := sched.Tick(ctx, cfg); err != nil {
 			t.Fatalf("Tick(app): %v", err)
 		}
-		if fg.lastListOpts.Assignee != "" {
-			t.Fatalf("github-app must leave ListOptions.Assignee empty, got %q", fg.lastListOpts.Assignee)
+		if fg.LastListOpts.Assignee != "" {
+			t.Fatalf("github-app must leave ListOptions.Assignee empty, got %q", fg.LastListOpts.Assignee)
 		}
 	})
 }
@@ -511,10 +403,10 @@ func TestSchedulerRoundRobinCursorConcurrencyIsolationAndStatusLock(t *testing.T
 
 	t.Run("persistent_round_robin_cursor", func(t *testing.T) {
 		rtDir := filepath.Join(t.TempDir(), "rt")
-		forges := map[string]*fakeForge{}
+		forges := map[string]*forgetest.FakeForge{}
 		for i, repo := range []string{"acme/api", "acme/web", "other/lib"} {
 			fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-			fg.prs = []model.PullRequest{{Number: i + 1, Author: "dev", HeadSHA: fmt.Sprintf("sha-%d", i+1), HeadRef: "f", BaseRef: "v2", UpdatedAt: t1}}
+			fg.PRs = []model.PullRequest{{Number: i + 1, Author: "dev", HeadSHA: fmt.Sprintf("sha-%d", i+1), HeadRef: "f", BaseRef: "v2", UpdatedAt: t1}}
 			forges[repo] = fg
 		}
 
@@ -565,7 +457,7 @@ func TestSchedulerRoundRobinCursorConcurrencyIsolationAndStatusLock(t *testing.T
 	t.Run("bounded_concurrency_panic_isolation_and_atomic_status", func(t *testing.T) {
 		rtDir := filepath.Join(t.TempDir(), "rt")
 		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-		fg.prs = []model.PullRequest{
+		fg.PRs = []model.PullRequest{
 			{Number: 1, Author: "dev", HeadSHA: "s1", HeadRef: "f/1", BaseRef: "v2", UpdatedAt: t1},
 			{Number: 2, Author: "dev", HeadSHA: "s2", HeadRef: "f/2", BaseRef: "v2", UpdatedAt: t1},
 			{Number: 3, Author: "dev", HeadSHA: "s3", HeadRef: "f/3", BaseRef: "v2", UpdatedAt: t1},
@@ -705,7 +597,7 @@ func TestSchedulerSkipsAgyLatchedFaultByResolvedModelID(t *testing.T) {
 	}
 
 	fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.prs = []model.PullRequest{
+	fg.PRs = []model.PullRequest{
 		{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2", UpdatedAt: time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)},
 	}
 
@@ -754,7 +646,7 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 	newPR := func(n int) model.PullRequest {
 		return model.PullRequest{Number: n, Author: "dev", HeadSHA: fmt.Sprintf("s%d", n), HeadRef: fmt.Sprintf("f/%d", n), BaseRef: "v2", UpdatedAt: t1}
 	}
-	newSched := func(forges map[string]*fakeForge, rev func(context.Context, review.RunRequest) (review.RunResult, error)) *scheduler.Scheduler {
+	newSched := func(forges map[string]*forgetest.FakeForge, rev func(context.Context, review.RunRequest) (review.RunResult, error)) *scheduler.Scheduler {
 		return scheduler.New(scheduler.Options{
 			Store: secret.NewMemoryStore(), AvailMemoryMB: func() (int, bool) { return 8192, true },
 			ForgeFactory: func(_ context.Context, _ model.Config, r model.RepoConfig, _ secret.Store) (forge.Forge, error) {
@@ -766,8 +658,8 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 
 	t.Run("execJob_timeout_escalation_4x", func(t *testing.T) {
 		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-		fg.prs = []model.PullRequest{newPR(1)}
-		sched := newSched(map[string]*fakeForge{"acme/api": fg}, func(runCtx context.Context, req review.RunRequest) (review.RunResult, error) {
+		fg.PRs = []model.PullRequest{newPR(1)}
+		sched := newSched(map[string]*forgetest.FakeForge{"acme/api": fg}, func(runCtx context.Context, req review.RunRequest) (review.RunResult, error) {
 			dl, ok := runCtx.Deadline()
 			if !ok {
 				return review.RunResult{}, errors.New("expected runCtx deadline")
@@ -787,9 +679,9 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 
 	t.Run("non_retryable_submit_error_skips_while_review_failed_retries", func(t *testing.T) {
 		fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-		fg.etag, fg.prs = `"etag-sr1"`, []model.PullRequest{newPR(1), newPR(2)}
+		fg.ETag, fg.PRs = `"etag-sr1"`, []model.PullRequest{newPR(1), newPR(2)}
 		var pr1Calls, pr2Calls atomic.Int32
-		sched := newSched(map[string]*fakeForge{"acme/api": fg}, func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+		sched := newSched(map[string]*forgetest.FakeForge{"acme/api": fg}, func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
 			if req.PR == 1 {
 				pr1Calls.Add(1)
 				return review.RunResult{Repo: req.Repo, PR: 1, HeadSHA: "s1"}, &forge.SubmitError{Kind: "github_rejected", HTTPStatus: 422, Retryable: false}
@@ -797,9 +689,9 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 			if pr2Calls.Add(1) == 1 {
 				return review.RunResult{Repo: req.Repo, PR: 2, HeadSHA: "s2"}, errors.New("plain review failure")
 			}
-			fg.mu.Lock()
-			fg.reviewsByPR[2] = append(fg.reviewsByPR[2], model.Review{ID: 21, Author: "bot[bot]", CommitID: "s2", State: "APPROVED", Body: markBody(t, "s2", model.VerdictClean, 0)})
-			fg.mu.Unlock()
+			fg.Mu.Lock()
+			fg.ReviewsByPR[2] = append(fg.ReviewsByPR[2], model.Review{ID: 21, Author: "bot[bot]", CommitID: "s2", State: "APPROVED", Body: markBody(t, "s2", model.VerdictClean, 0)})
+			fg.Mu.Unlock()
 			return review.RunResult{Repo: req.Repo, PR: 2, HeadSHA: "s2", Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
 		})
 		cfg := testConfig(filepath.Join(t.TempDir(), "rt"), model.RepoConfig{Repo: "acme/api"})
@@ -811,9 +703,9 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 		if rr1.ErrorKind != "github_rejected" || rr1.Retryable || rr1.HTTPStatus == nil || *rr1.HTTPStatus != 422 || rr2.ErrorKind != "review_failed" || !rr2.Retryable {
 			t.Fatalf("unexpected tick1 results rr1=%+v rr2=%+v", rr1, rr2)
 		}
-		fg.notModified = true
+		fg.NotModified = true
 		_, _ = sched.Tick(ctx, cfg)
-		fg.notModified, fg.etag = false, `"etag-sr2"`
+		fg.NotModified, fg.ETag = false, `"etag-sr2"`
 		if _, err := sched.Tick(ctx, cfg); err != nil || pr1Calls.Load() != 1 || pr2Calls.Load() != 2 {
 			t.Fatalf("tick3 err=%v pr1Calls=%d (want 1) pr2Calls=%d (want 2)", err, pr1Calls.Load(), pr2Calls.Load())
 		}
@@ -821,9 +713,9 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 
 	t.Run("invalidate_etags_preserves_malformed_cap_and_cursor", func(t *testing.T) {
 		fgAPI, fgWEB := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true}), newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-		fgAPI.etag, fgAPI.notModified, fgAPI.prs = `"etag-api"`, true, []model.PullRequest{newPR(11), newPR(12)}
-		fgWEB.etag, fgWEB.notModified, fgWEB.prs = `"etag-web"`, true, []model.PullRequest{newPR(21), newPR(22)}
-		forges := map[string]*fakeForge{"acme/api": fgAPI, "acme/web": fgWEB}
+		fgAPI.ETag, fgAPI.NotModified, fgAPI.PRs = `"etag-api"`, true, []model.PullRequest{newPR(11), newPR(12)}
+		fgWEB.ETag, fgWEB.NotModified, fgWEB.PRs = `"etag-web"`, true, []model.PullRequest{newPR(21), newPR(22)}
+		forges := map[string]*forgetest.FakeForge{"acme/api": fgAPI, "acme/web": fgWEB}
 		var pr11Calls atomic.Int32
 		var reviewed []string
 		sched := newSched(forges, func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
@@ -832,7 +724,7 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 				return review.RunResult{Repo: req.Repo, PR: 11, HeadSHA: "s11"}, fmt.Errorf("%w: bad", review.ErrMalformedVerdict)
 			}
 			fg, sha := forges[req.Repo], fmt.Sprintf("s%d", req.PR)
-			fg.reviewsByPR[req.PR] = append(fg.reviewsByPR[req.PR], model.Review{ID: int64(req.PR), Author: "bot[bot]", CommitID: sha, State: "APPROVED", Body: markBody(t, sha, model.VerdictClean, 0)})
+			fg.ReviewsByPR[req.PR] = append(fg.ReviewsByPR[req.PR], model.Review{ID: int64(req.PR), Author: "bot[bot]", CommitID: sha, State: "APPROVED", Body: markBody(t, sha, model.VerdictClean, 0)})
 			reviewed = append(reviewed, fmt.Sprintf("%s#%d", req.Repo, req.PR))
 			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: sha, Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
 		})
@@ -843,14 +735,14 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 				t.Fatalf("Tick %d: %v", i+1, err)
 			}
 		}
-		if fgAPI.lastIfNoneMatch != `"etag-api"` || fgWEB.lastIfNoneMatch != `"etag-web"` {
-			t.Fatalf("expected 304 ETags, got api=%q web=%q", fgAPI.lastIfNoneMatch, fgWEB.lastIfNoneMatch)
+		if fgAPI.LastIfNoneMatch != `"etag-api"` || fgWEB.LastIfNoneMatch != `"etag-web"` {
+			t.Fatalf("expected 304 ETags, got api=%q web=%q", fgAPI.LastIfNoneMatch, fgWEB.LastIfNoneMatch)
 		}
 		sched.InvalidateETags()
 		reviewed = nil
 		snap4, err := sched.Tick(ctx, cfg)
-		if err != nil || fgAPI.lastIfNoneMatch != "" || fgWEB.lastIfNoneMatch != "" || pr11Calls.Load() != 2 || snap4.RecentResults["acme/api#11"].Attempts != 2 {
-			t.Fatalf("InvalidateETags failed: err=%v api=%q web=%q calls=%d rr=%+v", err, fgAPI.lastIfNoneMatch, fgWEB.lastIfNoneMatch, pr11Calls.Load(), snap4.RecentResults["acme/api#11"])
+		if err != nil || fgAPI.LastIfNoneMatch != "" || fgWEB.LastIfNoneMatch != "" || pr11Calls.Load() != 2 || snap4.RecentResults["acme/api#11"].Attempts != 2 {
+			t.Fatalf("InvalidateETags failed: err=%v api=%q web=%q calls=%d rr=%+v", err, fgAPI.LastIfNoneMatch, fgWEB.LastIfNoneMatch, pr11Calls.Load(), snap4.RecentResults["acme/api#11"])
 		}
 		if len(reviewed) != 1 || reviewed[0] != "acme/web#22" {
 			t.Fatalf("expected cursor preserved -> [acme/web#22], got %v", reviewed)

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
@@ -626,4 +627,32 @@ func TestGitHubPATContractExpectations(t *testing.T) {
 	if err := fg.PublishCheckRun(ctx, "acme/api", forge.CheckRunRequest{HeadSHA: "sha1", Name: "auto-review"}); err == nil {
 		t.Fatal("github-pat PublishCheckRun expected error")
 	}
+}
+
+func TestGitHubPATContract(t *testing.T) {
+	tok1, tok2 := syntheticPAT("a"), syntheticPAT("b")
+	var st *secret.MemoryStore
+	forgetest.RunContract(t, forgetest.ContractConfig{
+		Name:                          "github-pat",
+		SupportsCheckRun:              false,
+		SupportsSelfPRCommentFallback: true,
+		ExpectedLogin:                 "alice",
+		ExpectedGitToken:              tok1,
+		SecretValues:                  []string{tok1, tok2},
+		NewAdapter: func(t *testing.T, srv *forgetest.FixtureServer) forge.Forge {
+			st = newTestStore(t, "gh-pat", tok1)
+			fg, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+			if err != nil {
+				t.Fatalf("github.New: %v", err)
+			}
+			return fg
+		},
+		RotateSecret: func(t *testing.T, srv *forgetest.FixtureServer) (string, string) {
+			if err := st.Set(context.Background(), "gh-pat", []byte(tok2)); err != nil {
+				t.Fatalf("store.Set: %v", err)
+			}
+			srv.SetAuth("bob", "", tok2)
+			return "bob", tok2
+		},
+	})
 }

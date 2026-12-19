@@ -18,6 +18,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/review"
 	"github.com/hanzhad/pr-auto-review/internal/scheduler"
@@ -401,9 +402,9 @@ func TestDaemonConfigReloadETagInvalidationAndEvents(t *testing.T) {
 	}
 
 	fg := newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.etag = `"etag-1"`
-	fg.notModified = true
-	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+	fg.ETag = `"etag-1"`
+	fg.NotModified = true
+	fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
 
 	var mu sync.Mutex
 	var modelsSeen []string
@@ -449,9 +450,9 @@ func TestDaemonConfigReloadETagInvalidationAndEvents(t *testing.T) {
 	if _, err := d.RunTick(dCtx); err != nil {
 		t.Fatalf("RunTick 2: %v", err)
 	}
-	fg.mu.Lock()
-	was304, inm := fg.lastWas304, fg.lastIfNoneMatch
-	fg.mu.Unlock()
+	fg.Mu.Lock()
+	was304, inm := fg.LastWas304, fg.LastIfNoneMatch
+	fg.Mu.Unlock()
 	if !was304 || inm != `"etag-1"` {
 		t.Fatalf("expected 304 with If-None-Match=\"etag-1\", got was304=%v inm=%q", was304, inm)
 	}
@@ -461,9 +462,9 @@ func TestDaemonConfigReloadETagInvalidationAndEvents(t *testing.T) {
 	if _, err := d.RunTick(dCtx); err != nil {
 		t.Fatalf("RunTick after valid reload: %v", err)
 	}
-	fg.mu.Lock()
-	was304, inm = fg.lastWas304, fg.lastIfNoneMatch
-	fg.mu.Unlock()
+	fg.Mu.Lock()
+	was304, inm = fg.LastWas304, fg.LastIfNoneMatch
+	fg.Mu.Unlock()
 	if was304 || inm != "" {
 		t.Fatalf("config change must invalidate ETag: got was304=%v inm=%q", was304, inm)
 	}
@@ -485,9 +486,9 @@ func TestDaemonConfigReloadETagInvalidationAndEvents(t *testing.T) {
 	if _, err := d.RunTick(dCtx); err != nil {
 		t.Fatalf("RunTick after secret rotation: %v", err)
 	}
-	fg.mu.Lock()
-	was304, inm = fg.lastWas304, fg.lastIfNoneMatch
-	fg.mu.Unlock()
+	fg.Mu.Lock()
+	was304, inm = fg.LastWas304, fg.LastIfNoneMatch
+	fg.Mu.Unlock()
 	if was304 || inm != "" {
 		t.Fatalf("secret rotation must invalidate ETag: got was304=%v inm=%q", was304, inm)
 	}
@@ -497,16 +498,16 @@ func TestDaemonConfigReloadETagInvalidationAndEvents(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(badYAML), 0o600); err != nil {
 		t.Fatalf("write invalid config: %v", err)
 	}
-	fg.mu.Lock()
-	callsBeforeBad := fg.listOpenCalls
-	fg.mu.Unlock()
+	fg.Mu.Lock()
+	callsBeforeBad := fg.ListCalls
+	fg.Mu.Unlock()
 	snap, err := d.RunTick(dCtx)
 	if err != nil {
 		t.Fatalf("RunTick on invalid config reload: %v", err)
 	}
-	fg.mu.Lock()
-	callsAfterBad := fg.listOpenCalls
-	fg.mu.Unlock()
+	fg.Mu.Lock()
+	callsAfterBad := fg.ListCalls
+	fg.Mu.Unlock()
 	if callsAfterBad <= callsBeforeBad {
 		t.Fatalf("expected previous valid config to keep polling on invalid reload")
 	}
@@ -593,8 +594,8 @@ func TestDaemonTickMuSerialization(t *testing.T) {
 	t.Cleanup(func() { unblock1(); unblock2() })
 
 	fg := newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
-	fg.onListOpen = func() {
+	fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+	fg.OnListOpen = func() {
 		cur := inFlight.Add(1)
 		for {
 			prev := maxInFlight.Load()
@@ -781,67 +782,10 @@ func TestDaemonLogCloseRace(t *testing.T) {
 	}
 }
 
-type daemonFakeForge struct {
-	mu              sync.Mutex
-	identity        model.Identity
-	prs             []model.PullRequest
-	etag            string
-	notModified     bool
-	listOpenCalls   int
-	lastIfNoneMatch string
-	lastWas304      bool
-	onListOpen      func()
-}
-
-func newDaemonFakeForge(id model.Identity) *daemonFakeForge {
-	return &daemonFakeForge{identity: id}
-}
-
-func (f *daemonFakeForge) Name() string                                   { return "github-app" }
-func (f *daemonFakeForge) WhoAmI(context.Context) (model.Identity, error) { return f.identity, nil }
-func (f *daemonFakeForge) GitToken(context.Context) (string, error)       { return "tok", nil }
-func (f *daemonFakeForge) Health(context.Context, string) error           { return nil }
-func (f *daemonFakeForge) GetPR(context.Context, string, int) (model.PullRequest, error) {
-	return model.PullRequest{}, nil
-}
-func (f *daemonFakeForge) GetCIStatus(context.Context, string, string) (model.CIStatus, error) {
-	return model.CIStatus{State: model.CISettled}, nil
-}
-func (f *daemonFakeForge) ListReviews(context.Context, string, int) ([]model.Review, error) {
-	return nil, nil
-}
-func (f *daemonFakeForge) ListReviewComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-func (f *daemonFakeForge) ListIssueComments(context.Context, string, int) ([]model.Comment, error) {
-	return nil, nil
-}
-func (f *daemonFakeForge) SubmitReview(context.Context, string, int, forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
-	return forge.SubmitReviewResult{EventPosted: "APPROVE", HTTPStatus: 200}, nil
-}
-func (f *daemonFakeForge) PublishCheckRun(context.Context, string, forge.CheckRunRequest) error {
-	return nil
-}
-func (f *daemonFakeForge) OnlyBaseMergesSince(context.Context, string, string, string, string) (bool, error) {
-	return false, nil
-}
-func (f *daemonFakeForge) ListOpenPRs(_ context.Context, _ string, _ forge.ListOptions, etag string) (forge.PRListResult, error) {
-	f.mu.Lock()
-	cb := f.onListOpen
-	f.listOpenCalls++
-	f.lastIfNoneMatch = etag
-	hit304 := f.notModified && etag != "" && etag == f.etag
-	f.lastWas304 = hit304
-	curETag := f.etag
-	prs := append([]model.PullRequest(nil), f.prs...)
-	f.mu.Unlock()
-	if cb != nil {
-		cb()
-	}
-	if hit304 {
-		return forge.PRListResult{ETag: curETag, NotModified: true}, nil
-	}
-	return forge.PRListResult{PRs: prs, ETag: curETag}, nil
+func newDaemonFakeForge(id model.Identity) *forgetest.FakeForge {
+	fg := forgetest.NewFakeForge(id)
+	fg.DefaultCI = model.CISettled
+	return fg
 }
 
 func writeTestConfigYAML(t *testing.T, path, rtDir, interval, modelName, repo string) {
@@ -934,8 +878,8 @@ func TestDaemonReloadAndRotationPreserveMalformedCap(t *testing.T) {
 	st := secret.NewMemoryStore()
 	_ = st.Set(ctx, "pat-tok", []byte("gh"+"p_"+strings.Repeat("M1n2O3", 7)))
 	fg := newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.etag, fg.notModified = `"etag-cap"`, true
-	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+	fg.ETag, fg.NotModified = `"etag-cap"`, true
+	fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
 
 	var calls atomic.Int32
 	d, evCh, dCtx, stop := startTestDaemon(t, daemon.Options{
@@ -954,12 +898,12 @@ func TestDaemonReloadAndRotationPreserveMalformedCap(t *testing.T) {
 		t.Fatalf("before reload: err=%v calls=%d rr=%+v", err, calls.Load(), snap2.RecentResults["acme/api#1"])
 	}
 	writeTestConfigYAML(t, cfgPath, rtDir, "1h", "opus", "acme/api")
-	if _, err := d.RunTick(dCtx); err != nil || fg.lastIfNoneMatch != "" || calls.Load() != 2 {
-		t.Fatalf("config reload: err=%v inm=%q calls=%d", err, fg.lastIfNoneMatch, calls.Load())
+	if _, err := d.RunTick(dCtx); err != nil || fg.LastIfNoneMatch != "" || calls.Load() != 2 {
+		t.Fatalf("config reload: err=%v inm=%q calls=%d", err, fg.LastIfNoneMatch, calls.Load())
 	}
 	_ = d.SetSecret(dCtx, "pat-tok", []byte("gh"+"p_"+strings.Repeat("R4t5Y6", 7)))
-	if _, err := d.RunTick(dCtx); err != nil || fg.lastIfNoneMatch != "" || calls.Load() != 2 {
-		t.Fatalf("secret rotation: err=%v inm=%q calls=%d", err, fg.lastIfNoneMatch, calls.Load())
+	if _, err := d.RunTick(dCtx); err != nil || fg.LastIfNoneMatch != "" || calls.Load() != 2 {
+		t.Fatalf("secret rotation: err=%v inm=%q calls=%d", err, fg.LastIfNoneMatch, calls.Load())
 	}
 }
 
@@ -982,7 +926,7 @@ func TestDaemonTmpfsStoreMirrorsReviewAndForgeWrites(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
 	fg := newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+	fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
 
 	var forgeStore secret.Store
 	_, evCh, _, stop := startTestDaemon(t, daemon.Options{
