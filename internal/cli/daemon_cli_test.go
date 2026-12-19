@@ -134,16 +134,63 @@ repos:
 	}
 }
 
-func waitUntil(t *testing.T, timeout time.Duration, desc string, fn func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if fn() {
-			return
+type ndjsonEventWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	partial []byte
+	ch      chan daemon.Event
+}
+
+func newNDJSONEventWriter() *ndjsonEventWriter {
+	return &ndjsonEventWriter{ch: make(chan daemon.Event, 64)}
+}
+
+func (w *ndjsonEventWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf.Write(p)
+	w.partial = append(w.partial, p...)
+	for {
+		idx := bytes.IndexByte(w.partial, '\n')
+		if idx < 0 {
+			break
 		}
-		time.Sleep(15 * time.Millisecond)
+		line := bytes.TrimSpace(w.partial[:idx])
+		w.partial = w.partial[idx+1:]
+		if len(line) == 0 {
+			continue
+		}
+		var ev daemon.Event
+		if json.Unmarshal(line, &ev) == nil && ev.Event != "" {
+			select {
+			case w.ch <- ev:
+			default:
+			}
+		}
 	}
-	t.Fatalf("timed out waiting for %s", desc)
+	return len(p), nil
+}
+
+func (w *ndjsonEventWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func waitNDJSONEvent(t *testing.T, w *ndjsonEventWriter, name string, timeout time.Duration) {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case ev := <-w.ch:
+			if ev.Event == name {
+				return
+			}
+		case <-timer.C:
+			t.Fatalf("timed out waiting for %s NDJSON event (out=%q)", name, w.String())
+		}
+	}
 }
 
 func TestRunDaemonHelpFlagsAndErrors(t *testing.T) {
@@ -202,7 +249,8 @@ func TestRunDaemonContextNDJSONEventsReloadAndCleanup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var evBuf, errBuf syncBuf
+	evBuf := newNDJSONEventWriter()
+	var errBuf syncBuf
 	done := make(chan int, 1)
 	go func() {
 		done <- cli.RunDaemonContext(ctx, []string{
@@ -210,7 +258,7 @@ func TestRunDaemonContextNDJSONEventsReloadAndCleanup(t *testing.T) {
 			"--runtime-dir", rtDir,
 			"--interval", "40ms",
 			"--json",
-		}, &evBuf, &errBuf)
+		}, evBuf, &errBuf)
 	}()
 
 	hasEvent := func(name string) bool {
@@ -226,12 +274,11 @@ func TestRunDaemonContextNDJSONEventsReloadAndCleanup(t *testing.T) {
 		return false
 	}
 
-	waitUntil(t, 5*time.Second, "daemon.ready NDJSON event", func() bool {
-		return hasEvent("daemon.ready") && daemon.IsRunning(rtDir)
-	})
-	waitUntil(t, 5*time.Second, "tick.done NDJSON event", func() bool {
-		return hasEvent("tick.done")
-	})
+	waitNDJSONEvent(t, evBuf, "daemon.ready", 5*time.Second)
+	if !daemon.IsRunning(rtDir) {
+		t.Fatalf("daemon not running after daemon.ready (out=%q err=%q)", evBuf.String(), errBuf.String())
+	}
+	waitNDJSONEvent(t, evBuf, "tick.done", 5*time.Second)
 
 	sockPath := filepath.Join(rtDir, "control.sock")
 	info, err := os.Lstat(sockPath)
@@ -244,18 +291,18 @@ func TestRunDaemonContextNDJSONEventsReloadAndCleanup(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte("version: 2\nbad_"+leakTok+": true\n"), 0o600); err != nil {
 		t.Fatalf("write bad config: %v", err)
 	}
-	waitUntil(t, 5*time.Second, "config.reload_error NDJSON event", func() bool {
-		return hasEvent("config.reload_error")
-	})
+	waitNDJSONEvent(t, evBuf, "config.reload_error", 5*time.Second)
 	writeDaemonCLIConfig(t, cfgPath, rtDir, "", "1h")
 
 	cancel()
+	exitTimer := time.NewTimer(5 * time.Second)
+	defer exitTimer.Stop()
 	select {
 	case code := <-done:
 		if code != 0 {
 			t.Fatalf("RunDaemonContext exited %d (out=%q err=%q)", code, evBuf.String(), errBuf.String())
 		}
-	case <-time.After(5 * time.Second):
+	case <-exitTimer.C:
 		t.Fatal("timed out waiting for RunDaemonContext exit")
 	}
 

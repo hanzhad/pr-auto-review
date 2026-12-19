@@ -64,10 +64,17 @@ func TestMCPMainSubprocessFramingAndControlSock(t *testing.T) {
 		t.Fatalf("write config: %v", err)
 	}
 
+	evCh := make(chan daemon.Event, 16)
 	d, err := daemon.New(daemon.Options{
 		ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir, Store: secret.NewMemoryStore(),
 		AvailMemoryMB: func() (int, bool) { return 8192, true },
 		ReviewFunc:    func(context.Context, review.RunRequest) (review.RunResult, error) { return review.RunResult{}, nil },
+		OnEvent: func(ev daemon.Event) {
+			select {
+			case evCh <- ev:
+			default:
+			}
+		},
 	})
 	if err != nil {
 		t.Fatalf("daemon.New: %v", err)
@@ -77,12 +84,19 @@ func TestMCPMainSubprocessFramingAndControlSock(t *testing.T) {
 	go func() { runDone <- d.Run(dCtx) }()
 	t.Cleanup(func() { cancel(); <-runDone })
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if daemon.IsRunning(rtDir) {
-			break
+	readyTimer := time.NewTimer(5 * time.Second)
+	defer readyTimer.Stop()
+	for ready := false; !ready; {
+		select {
+		case ev := <-evCh:
+			if ev.Event == "daemon.ready" {
+				ready = true
+			}
+		case err := <-runDone:
+			t.Fatalf("daemon exited prematurely: %v", err)
+		case <-readyTimer.C:
+			t.Fatal("timed out waiting for daemon.ready")
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 	if !daemon.IsRunning(rtDir) {
 		t.Fatal("daemon not running")
