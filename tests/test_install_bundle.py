@@ -27,6 +27,26 @@ REQUIRED_PLUGIN_FILES = (
     "skills/pr-auto-review/SKILL.md",
 )
 
+V2_MCP_TOOLS_ALLOW = (
+    "auto_review_status",
+    "auto_review_list",
+    "auto_review_health",
+    "auto_review_logs",
+)
+V2_MCP_TOOLS_ASK = (
+    "auto_review_repo_add",
+    "auto_review_repo_pause",
+    "auto_review_repo_resume",
+    "auto_review_tick",
+)
+V2_MCP_TOOLS = V2_MCP_TOOLS_ALLOW + V2_MCP_TOOLS_ASK
+OBSOLETE_V1_MCP_REFS = (
+    "auto_review_setup",
+    "auto_review_toggle",
+    "auto_review_mcp.py",
+    "unlock-token",
+)
+
 
 def _load_scan_module() -> Any:
     spec = importlib.util.spec_from_file_location("scan", SCAN_PATH)
@@ -90,6 +110,8 @@ class PluginBundleTests(unittest.TestCase):
         self.assertTrue(plugin_meta.get("version"))
         self.assertIsInstance(plugin_meta.get("description"), str)
         self.assertTrue(plugin_meta.get("description"))
+        self.assertEqual(plugin_meta.get("mcpServers"), "./mcp_config.json")
+        self.assertIn("./skills/pr-auto-review", plugin_meta.get("skills", []))
 
         mcp_cfg = json.loads(_read_clean_text(PLUGIN_DIR / "mcp_config.json"))
         entry = _server_entry(mcp_cfg)
@@ -105,15 +127,17 @@ class PluginBundleTests(unittest.TestCase):
         self.assertRegex(frontmatter, r"(?m)^name:\s*pr-auto-review\s*$")
         self.assertRegex(frontmatter, r"(?m)^description:\s*\S+")
 
-        for tool in (
-            "auto_review_status",
-            "auto_review_list",
-            "auto_review_setup",
-            "auto_review_toggle",
+        for label, doc_text in (
+            ("SKILL.md", skill_text),
+            ("plugin/README.md", _read_clean_text(PLUGIN_DIR / "README.md")),
         ):
-            self.assertIn(tool, skill_text)
-        for excluded in ("unlock-token", "credential", "login"):
-            self.assertIn(excluded, skill_text)
+            for tool in V2_MCP_TOOLS:
+                self.assertIn(tool, doc_text, f"{label} missing v2 MCP tool {tool}")
+            for boundary in ("allow", "ask", "secret set", "secret import"):
+                self.assertIn(boundary, doc_text, f"{label} missing boundary {boundary!r}")
+            self.assertIn("cli-only", doc_text.lower(), f"{label} missing cli-only section")
+            for obsolete in OBSOLETE_V1_MCP_REFS:
+                self.assertNotIn(obsolete, doc_text, f"{label} still references obsolete v1 symbol {obsolete!r}")
 
 
 class InstallScriptTests(unittest.TestCase):
@@ -182,6 +206,13 @@ class InstallScriptTests(unittest.TestCase):
                 "local", "--target", str(target), "--check", "--json", home=Path(tmpdir)
             )
             self.assertEqual(check_clean.returncode, 0, check_clean.stderr or check_clean.stdout)
+
+            custom_bin = _run_install(
+                "local", "--local-bin", "/opt/bin/auto-review", "--dry-run", "--json", home=Path(tmpdir)
+            )
+            self.assertEqual(custom_bin.returncode, 0, custom_bin.stderr or custom_bin.stdout)
+            custom_entry = _server_entry(json.loads(custom_bin.stdout)["snippets"]["antigravity"])
+            self.assertEqual(custom_entry, {"command": "/opt/bin/auto-review", "args": ["mcp"]})
 
     def test_ssh_install_renders_batchmode_ssh(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
