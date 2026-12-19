@@ -159,9 +159,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
         self.assertNotIn("write-all", text)
         top_perms = _extract_top_block(text, "permissions")
-        if top_perms:
-            self.assertNotIn("write", top_perms, "top-level permissions must not grant write")
-            self.assertRegex(top_perms, r"\bcontents:\s*read\b")
+        self.assertTrue(top_perms, "release.yml must declare top-level permissions: contents: read")
+        self.assertNotIn("write", top_perms, "top-level permissions must not grant write")
+        self.assertRegex(top_perms, r"\bcontents:\s*read\b")
 
         jobs = _extract_jobs(text)
         self.assertTrue(jobs, "release.yml defines no jobs")
@@ -171,6 +171,33 @@ class ReleaseWorkflowTests(unittest.TestCase):
             if re.search(r"(?m)^\s+permissions:\s*(?:\n\s+[a-z-]+:\s*[a-z]+\s*)*?\bcontents:\s*write\b", block)
         ]
         self.assertEqual(len(write_jobs), 1, f"expected contents: write on one release job, got {write_jobs!r}")
+
+        pkg_write_jobs = [
+            name
+            for name, block in jobs.items()
+            if re.search(r"(?m)^\s+permissions:\s*(?:\n\s+[a-z-]+:\s*[a-z]+\s*)*?\bpackages:\s*write\b", block)
+        ]
+        self.assertEqual(
+            len(pkg_write_jobs),
+            1,
+            f"expected packages: write on one GHCR publish job, got {pkg_write_jobs!r}",
+        )
+        ghcr_job = jobs[pkg_write_jobs[0]]
+        self.assertIn("ghcr.io", ghcr_job, "GHCR publish job must target ghcr.io")
+        self.assertTrue(
+            "docker/login-action" in ghcr_job or "docker login" in ghcr_job,
+            "GHCR publish job must log in to ghcr.io",
+        )
+        has_build_push_action = "docker/build-push-action" in ghcr_job and bool(
+            re.search(r"(?m)^\s+push:\s*true\b", ghcr_job)
+        )
+        has_docker_cli_push = bool(
+            re.search(r"\bdocker\s+build\b", ghcr_job) and re.search(r"\bdocker\s+push\b", ghcr_job)
+        )
+        self.assertTrue(
+            has_build_push_action or has_docker_cli_push,
+            "GHCR publish job must build and push the Dockerfile container image",
+        )
 
         self.assertIn("CGO_ENABLED=0", text)
         for token in ("linux", "darwin", "amd64", "arm64", "./cmd/auto-review"):
