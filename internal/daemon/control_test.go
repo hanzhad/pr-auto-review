@@ -784,11 +784,14 @@ func TestControlSockHealthIncludesTrackersAndLatchedHarnesses(t *testing.T) {
 	patTok, claudeTok := "gh"+"p_"+strings.Repeat("H1j2K3", 7), "sk-"+"ant-"+strings.Repeat("C4d5E6", 5)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/user" {
+		switch r.URL.Path {
+		case "/user":
 			_, _ = w.Write([]byte(`{"login":"bot","type":"User"}`))
-			return
+		case "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"viewer":{"login":"octocat"}}}`))
+		default:
+			_, _ = w.Write([]byte(`[]`))
 		}
-		_, _ = w.Write([]byte(`[]`))
 	}))
 	defer srv.Close()
 

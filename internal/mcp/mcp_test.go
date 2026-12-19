@@ -605,13 +605,21 @@ func TestSecurityBoundariesSchemaValidationAndTickTimeout(t *testing.T) {
 				enc := json.NewEncoder(conn)
 				for {
 					var req struct {
-						ID     int64  `json:"id"`
-						Method string `json:"method"`
+						ID     int64           `json:"id"`
+						Method string          `json:"method"`
+						Params json.RawMessage `json:"params"`
 					}
 					if dec.Decode(&req) != nil {
 						return
 					}
 					if req.Method == "tick.run" {
+						var p struct {
+							Wait *bool `json:"wait"`
+						}
+						if json.Unmarshal(req.Params, &p) == nil && p.Wait != nil && !*p.Wait {
+							_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"triggered": true}})
+							continue
+						}
 						<-release
 					}
 					_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": model.StatusSnapshot{Phase: "idle", IntervalS: 60}})
