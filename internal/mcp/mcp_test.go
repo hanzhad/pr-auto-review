@@ -22,7 +22,6 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
-	"github.com/hanzhad/pr-auto-review/internal/forge"
 	"github.com/hanzhad/pr-auto-review/internal/mcp"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/review"
