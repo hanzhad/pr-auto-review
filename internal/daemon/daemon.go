@@ -89,8 +89,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	defer func() { _ = lock.Close() }()
 	sock := filepath.Join(d.opts.RuntimeDir, "control.sock")
-	if info, e := os.Lstat(sock); e == nil && ((info.Mode()&os.ModeSocket == 0 && !info.Mode().IsRegular()) || os.Remove(sock) != nil) {
-		return errors.New("stale control.sock invalid")
+	if info, e := os.Lstat(sock); e == nil {
+		if info.Mode()&os.ModeSocket == 0 && !info.Mode().IsRegular() {
+			return errors.New("stale control.sock invalid")
+		}
+		if err = os.Remove(sock); err != nil {
+			return err
+		}
 	}
 	defer func() { _ = os.Remove(sock) }()
 	lg, err := NewRotatingLog(d.opts.RuntimeDir, DefaultMaxLogBytes)
