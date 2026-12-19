@@ -843,3 +843,106 @@ func (b *syncBuffer) String() string {
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
+
+func startTestDaemon(t *testing.T, opts daemon.Options) (*daemon.Daemon, chan daemon.Event, context.Context, func()) {
+	t.Helper()
+	evCh := make(chan daemon.Event, 24)
+	opts.OnEvent = func(ev daemon.Event) {
+		select {
+		case evCh <- ev:
+		default:
+		}
+	}
+	d, err := daemon.New(opts)
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+	dCtx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- d.Run(dCtx) }()
+	waitForEvent(t, evCh, "daemon.ready", 5*time.Second)
+	return d, evCh, dCtx, func() { cancel(); <-done }
+}
+
+func TestDaemonReloadAndRotationPreserveMalformedCap(t *testing.T) {
+	ctx, base := context.Background(), shortTmpDir(t, "ar-cap-*")
+	rtDir, cfgPath := filepath.Join(base, "rt"), filepath.Join(base, "config.yaml")
+	writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
+	st := secret.NewMemoryStore()
+	_ = st.Set(ctx, "pat-tok", []byte("gh"+"p_"+strings.Repeat("M1n2O3", 7)))
+	fg := newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+	fg.etag, fg.notModified = `"etag-cap"`, true
+	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+
+	var calls atomic.Int32
+	d, evCh, dCtx, stop := startTestDaemon(t, daemon.Options{
+		ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir, Store: st, AvailMemoryMB: func() (int, bool) { return 8192, true },
+		ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+			return fg, nil
+		},
+		ReviewFunc: func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+			calls.Add(1)
+			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "sha1"}, fmt.Errorf("%w: bad", review.ErrMalformedVerdict)
+		},
+	})
+	defer stop()
+	waitForEvent(t, evCh, "tick.done", 5*time.Second)
+	if snap2, err := d.RunTick(dCtx); err != nil || calls.Load() != 2 || snap2.RecentResults["acme/api#1"].Attempts != 2 {
+		t.Fatalf("before reload: err=%v calls=%d rr=%+v", err, calls.Load(), snap2.RecentResults["acme/api#1"])
+	}
+	writeTestConfigYAML(t, cfgPath, rtDir, "1h", "opus", "acme/api")
+	if _, err := d.RunTick(dCtx); err != nil || fg.lastIfNoneMatch != "" || calls.Load() != 2 {
+		t.Fatalf("config reload: err=%v inm=%q calls=%d", err, fg.lastIfNoneMatch, calls.Load())
+	}
+	_ = d.SetSecret(dCtx, "pat-tok", []byte("gh"+"p_"+strings.Repeat("R4t5Y6", 7)))
+	if _, err := d.RunTick(dCtx); err != nil || fg.lastIfNoneMatch != "" || calls.Load() != 2 {
+		t.Fatalf("secret rotation: err=%v inm=%q calls=%d", err, fg.lastIfNoneMatch, calls.Load())
+	}
+}
+
+func TestDaemonTmpfsStoreMirrorsReviewAndForgeWrites(t *testing.T) {
+	if runtime.GOOS != "linux" || !secret.IsTmpfs("/dev/shm") {
+		return
+	}
+	ctx := context.Background()
+	shmRoot, err := os.MkdirTemp("/dev/shm", "ar-dmir-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp /dev/shm: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(shmRoot) })
+	rtDir := filepath.Join(shmRoot, "rt")
+	ts, err := secret.NewTmpfsStore(rtDir)
+	if err != nil {
+		t.Fatalf("NewTmpfsStore: %v", err)
+	}
+	_ = ts.Set(ctx, "agy-oauth", []byte("initial-agy-oauth-token"))
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
+	fg := newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+	fg.prs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
+
+	var forgeStore secret.Store
+	_, evCh, _, stop := startTestDaemon(t, daemon.Options{
+		ConfigPath: cfgPath, ConfigExplicit: true, RuntimeDir: rtDir, Store: secret.NewMemoryStore(), AvailMemoryMB: func() (int, bool) { return 8192, true },
+		ForgeFactory: func(_ context.Context, _ model.Config, _ model.RepoConfig, st secret.Store) (forge.Forge, error) {
+			forgeStore = st
+			return fg, nil
+		},
+		ReviewFunc: func(rCtx context.Context, req review.RunRequest) (review.RunResult, error) {
+			err := req.Store.Set(rCtx, "agy-oauth", []byte("refreshed-agy-oauth-token"))
+			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "sha1", Verdict: model.Verdict{Kind: model.VerdictClean}}, err
+		},
+	})
+	defer stop()
+	waitForEvent(t, evCh, "tick.done", 5*time.Second)
+
+	if v, ok := ts.Resolve(ctx, "agy-oauth"); !ok || string(v) != "refreshed-agy-oauth-token" {
+		t.Fatalf("TmpfsStore missing ReviewFunc writeback: (%q, %v)", string(v), ok)
+	}
+	if err := forgeStore.Set(ctx, "pat-tok", []byte("refreshed-pat-token")); err != nil {
+		t.Fatalf("forgeStore.Set: %v", err)
+	}
+	if v, ok := ts.Resolve(ctx, "pat-tok"); !ok || string(v) != "refreshed-pat-token" {
+		t.Fatalf("TmpfsStore missing ForgeFactory writeback: (%q, %v)", string(v), ok)
+	}
+}

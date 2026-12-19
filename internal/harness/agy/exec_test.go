@@ -24,11 +24,15 @@ type fakeRunner struct {
 	req    sandbox.RunRequest
 	res    sandbox.RunResult
 	err    error
+	onRun  func()
 }
 
 func (f *fakeRunner) Run(_ context.Context, req sandbox.RunRequest) (sandbox.RunResult, error) {
 	f.called = true
 	f.req = req
+	if f.onRun != nil {
+		f.onRun()
+	}
 	return f.res, f.err
 }
 
@@ -289,6 +293,22 @@ func TestExecuteTokenSeedHarvestAndStoreUpdate(t *testing.T) {
 		diskData, err := os.ReadFile(tokFile)
 		if err != nil || strings.TrimSpace(string(diskData)) != initialTok {
 			t.Fatalf("host VPS file must remain unchanged, got %q (err=%v)", string(diskData), err)
+		}
+	})
+
+	t.Run("harvested_token_written_back_when_ctx_canceled", func(t *testing.T) {
+		store := secret.NewMemoryStore()
+		_ = store.Set(ctx, "agy-oauth", []byte(initialTok))
+		genBefore := store.Generation("agy-oauth")
+		runCtx, cancel := context.WithCancel(context.Background())
+		runner := &fakeRunner{onRun: cancel, err: context.Canceled, res: sandbox.RunResult{Harvested: map[string][]byte{tokenRel: []byte(refreshedTok)}}}
+		h, err := agy.New(model.AuthProfile{Kind: "agy", TokenSecret: "agy-oauth"}, store, "", runner)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		_, _ = h.Execute(runCtx, harness.InvocationRequest{Model: harness.ResolvedModel{Alias: "auto", ID: "gemini-4-hydrogen-high"}, Task: "t", WorkDir: "/tmp/w", HomeDir: "/tmp/h"})
+		if got, ok := store.Resolve(context.Background(), "agy-oauth"); runCtx.Err() == nil || !ok || string(got) != refreshedTok || store.Generation("agy-oauth") <= genBefore {
+			t.Fatalf("harvested writeback on canceled ctx failed: ctxErr=%v got=(%q,%v) gen=%d>%d", runCtx.Err(), string(got), ok, store.Generation("agy-oauth"), genBefore)
 		}
 	})
 }
