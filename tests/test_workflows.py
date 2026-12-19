@@ -112,6 +112,7 @@ class CIWorkflowTests(unittest.TestCase):
         self.assertIn("github.event_name", docker_job)
         self.assertIn('run="true"', docker_job)
         self.assertIn("docs/.*", docker_job)
+        self.assertIn("AUTO_REVIEW_SMOKE_BIN=/usr/local/bin/auto-review", docker_job)
         self.assertIn("GO_WANT_PRIVDROP_HELPER=1", docker_job)
         self.assertIn("TestDropToGateUIDSubprocess", docker_job)
         self.assertRegex(docker_job, r"\bgo\s+test\s+-c\b[^\n]*\./cmd/auto-review")

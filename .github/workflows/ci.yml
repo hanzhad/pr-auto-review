@@ -155,6 +155,7 @@ jobs:
             --tmpfs /home/rv:rw,size=512m,mode=0700,uid=10002,gid=10002 \
             --tmpfs /var/lib/auto-review:rw,size=64m,mode=0700,uid=10001,gid=10001 \
             --tmpfs /var/cache/auto-review-material:rw,size=64m,mode=0755,uid=10001,gid=10001 \
+            -e AUTO_REVIEW_SMOKE_BIN=/usr/local/bin/auto-review \
             -e GO_WANT_PRIVDROP_HELPER=1 \
             -v "$PWD/dist/privdrop.test:/usr/local/bin/privdrop.test:ro" \
             --entrypoint /usr/local/bin/privdrop.test \
