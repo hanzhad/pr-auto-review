@@ -71,11 +71,7 @@ func AcquireDaemonLock(rtDir string) (io.Closer, error) {
 	if err := secret.EnsureRuntimeDir(rtDir); err != nil {
 		return nil, err
 	}
-	if f, err := tryLock(rtDir, os.O_CREATE|os.O_RDWR); err != nil {
-		return nil, err
-	} else {
-		return daemonLock{f}, nil
-	}
+	return tryLock(rtDir, os.O_CREATE|os.O_RDWR)
 }
 func ReadStatus(rtDir string) (model.StatusSnapshot, error) {
 	out := model.StatusSnapshot{Phase: "stopped", Active: []model.ActiveReview{}, Queued: []model.QueuedPR{}}
@@ -91,8 +87,8 @@ func ReadStatus(rtDir string) (model.StatusSnapshot, error) {
 	} else if err != nil || json.Unmarshal(data, &out) != nil {
 		return out, cmp.Or(err, errors.New("invalid status.json"))
 	}
-	if f, err := tryLock(rtDir, os.O_RDWR); err == nil {
-		_ = errors.Join(flockUnlock(f.Fd()), f.Close())
+	if l, err := tryLock(rtDir, os.O_RDWR); err == nil {
+		_ = l.Close()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return out, nil
 	}
@@ -125,9 +121,7 @@ func (s *Scheduler) Tick(ctx context.Context, cfg model.Config) (model.StatusSna
 	for off := range enabled {
 		idx := (startIdx + off) % len(enabled)
 		jobs, rl, err := s.pollRepo(ctx, cfg, rtDir, enabled[idx], idx)
-		if rl != nil {
-			snap.RateLimit = rl
-		}
+		snap.RateLimit = cmp.Or(rl, snap.RateLimit)
 		if err != nil {
 			snap.TickErrors[enabled[idx].Repo] = model.TickError{ErrorKind: "poll_failed", Reason: sc.Scrub(err.Error()), At: nowUTC()}
 		} else {
@@ -217,6 +211,15 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			return !slices.ContainsFunc(res.PRs, func(p model.PullRequest) bool { return p.Number == n })
 		})
 	}
+	hProf := cmp.Or(cfg.Auth[cmp.Or(r.HarnessAuth, d.HarnessAuth)], model.AuthProfile{Kind: cmp.Or(r.Harness, d.Harness)})
+	hName, modID := cmp.Or(hProf.Kind, r.Harness, d.Harness), mod
+	if h, hErr := factory.New(hProf, s.opts.Store, ""); hErr == nil {
+		hName = h.Name()
+		if rm, rErr := h.ResolveModel(cmp.Or(mod, h.DefaultModel())); rErr == nil {
+			modID = rm.ID
+		}
+	}
+	_, fault, fErr := harness.ActiveFault(rtDir, hName, modID, harness.CredKey(hProf.TokenSecret, s.opts.Store))
 	var jobs []reviewJob
 	for _, pr := range rc.openPRs {
 		if pr.IsDraft || review.MatchesAnyGlob(pr.HeadRef, skipBr) || (skipBots && pr.AuthorIsBot) || (!selfRev && strings.EqualFold(pr.Author, id.Login)) || slices.ContainsFunc(pr.Labels, func(l string) bool {
@@ -250,9 +253,7 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		if ci.State == model.CIPending {
 			rc.ciPending[pr.Number] = true
 			continue
-		}
-		delete(rc.ciPending, pr.Number)
-		if _, fault, fErr := harness.ActiveFault(rtDir, cmp.Or(r.Harness, d.Harness), mod, harness.CredKey(cfg.Auth[cmp.Or(r.HarnessAuth, d.HarnessAuth)].TokenSecret, s.opts.Store)); (ci.State == model.CIFailed && ciGate) || (fErr == nil && fault) {
+		} else if delete(rc.ciPending, pr.Number); (ci.State == model.CIFailed && ciGate) || (fErr == nil && fault) {
 			continue
 		}
 		jobs = append(jobs, reviewJob{r, idx, pr, fg})
@@ -313,13 +314,10 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 		}
 	}
 	if s.recentResults[key] = rr; len(s.recentResults) > 500 {
-		oldK := ""
-		for k, v := range s.recentResults {
-			if oldK == "" || v.At < s.recentResults[oldK].At {
-				oldK = k
-			}
+		for k := range s.recentResults {
+			delete(s.recentResults, k)
+			break
 		}
-		delete(s.recentResults, oldK)
 	}
 	snap.RecentResults, snap.LastRepo, snap.LastPR, snap.Result, snap.FinishedAt = maps.Clone(s.recentResults), job.r.Repo, job.pr.Number, rr.Result, rr.At
 	_ = writeJSON(rtDir, "status.json", *snap)
@@ -338,13 +336,10 @@ func classifyReviews(reviews []model.Review, login, headSHA string) (bool, strin
 		if !strings.EqualFold(rv.Author, login) || strings.EqualFold(rv.State, "DISMISSED") {
 			continue
 		}
-		if mark, err := prompt.ParseMachineMark(rv.Body); err == nil {
-			if mark.Verdict == string(model.VerdictMalformed) || (sha != "" && mark.SHA != "" && mark.SHA != sha) {
-				continue
-			}
-			sha = cmp.Or(sha, mark.SHA)
-		} else if !prompt.IsAutomatedReview(rv.Body) {
+		if mark, err := prompt.ParseMachineMark(rv.Body); (err == nil && (mark.Verdict == string(model.VerdictMalformed) || (sha != "" && mark.SHA != "" && mark.SHA != sha))) || (err != nil && !prompt.IsAutomatedReview(rv.Body)) {
 			continue
+		} else if err == nil {
+			sha = cmp.Or(sha, mark.SHA)
 		}
 		if sha != "" && sha == headSHA {
 			return true, sha
@@ -353,20 +348,20 @@ func classifyReviews(reviews []model.Review, login, headSHA string) (bool, strin
 	}
 	return false, lastSHA
 }
-func tryLock(rtDir string, flags int) (*os.File, error) {
+func tryLock(rtDir string, flags int) (io.Closer, error) {
 	p := filepath.Join(rtDir, "daemon.lock")
 	if err := checkReg(p); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(p, flags, 0o600)
-	if err == nil {
-		if err = flockTryEx(f.Fd()); err == nil {
-			return f, nil
-		}
-		_ = f.Close()
-		err = fmt.Errorf("daemon lock held: %w", err)
+	if err != nil {
+		return nil, err
 	}
-	return nil, err
+	if err = flockTryEx(f.Fd()); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("daemon lock held: %w", err)
+	}
+	return daemonLock{f}, nil
 }
 func writeJSON(dir, name string, v any) error {
 	b, err := json.Marshal(v)
