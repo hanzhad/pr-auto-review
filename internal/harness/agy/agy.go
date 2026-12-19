@@ -267,12 +267,16 @@ func (*Harness) ParseVerdict(reviewText string) model.Verdict {
 
 type agyEnvelope struct {
 	Response string `json:"response"`
+	Result   string `json:"result"`
 	Error    *struct {
 		Type, Message string
 		Code          int
 	} `json:"error"`
 	DeniedActions []json.RawMessage `json:"denied_actions"`
-	Stats         struct {
+	Usage         struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Stats struct {
 		OutputTokens int `json:"outputTokens"`
 		Models       map[string]struct {
 			Tokens struct {
@@ -294,10 +298,14 @@ func (h *Harness) ExtractError(stdout, stderr []byte) string {
 func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (harness.ReviewOutput, error) {
 	var env agyEnvelope
 	res, tok, err := harness.ExecuteJSON(ctx, "agy", h.store, h.profile.TokenSecret, h.runner, req, func(tok []byte) (harness.InvocationSpec, error) {
-		cfg, _ := json.Marshal(map[string]any{"permissions": map[string]any{
-			"allow": []string{"read_file(" + req.WorkDir + ")", "read_file(" + filepath.Join(req.HomeDir, "tmp") + ")"},
-			"deny":  []string{"command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"},
-		}})
+		cfg, _ := json.Marshal(map[string]any{
+			"trustedWorkspaces": []string{req.WorkDir},
+			"toolPermission":    "request-review",
+			"permissions": map[string]any{
+				"allow": []string{"read_file(" + req.WorkDir + ")", "read_file(" + filepath.Join(req.HomeDir, "tmp") + ")"},
+				"deny":  []string{"command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"},
+			},
+		})
 		seeds := map[string]harness.SeedFile{agySettings: {RelPath: agySettings, Content: cfg, Mode: 0o600}}
 		var harvest []string
 		var hMax int64
@@ -333,11 +341,16 @@ func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (h
 	for _, m := range env.Stats.Models {
 		sum += m.Tokens.Candidates
 	}
-	if outTokens := max(env.Stats.OutputTokens, sum); strings.TrimSpace(env.Response) == "" || outTokens < 1 {
+	text := cmp.Or(env.Response, env.Result)
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
 		return harness.ReviewOutput{}, errors.New("agy: empty output")
-	} else {
-		return harness.ReviewOutput{RawResult: env.Response, OutputTokens: outTokens, Harvested: res.Harvested}, nil
 	}
+	outTokens := max(env.Usage.OutputTokens, env.Stats.OutputTokens, sum)
+	if outTokens < 1 {
+		outTokens = len(trimmed)
+	}
+	return harness.ReviewOutput{RawResult: text, OutputTokens: outTokens, Harvested: res.Harvested}, nil
 }
 
 func buildProbeEnv() []string {
