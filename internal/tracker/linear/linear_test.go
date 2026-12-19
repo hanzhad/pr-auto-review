@@ -17,6 +17,7 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
 	"github.com/hanzhad/pr-auto-review/internal/tracker/linear"
+	"github.com/hanzhad/pr-auto-review/internal/tracker/trackertest"
 )
 
 type linearIssueFixture struct {
@@ -779,3 +780,51 @@ func TestLinearZeroMatchAnd5xxContractExpectations(t *testing.T) {
 	assertLinearErrScrubbed(t, err, apiKey)
 }
 
+func TestLinearTrackerContract(t *testing.T) {
+	apiKey := syntheticLinearAPIKey("ContractAPI")
+	oauthTok := syntheticLinearOAuthToken("ContractOAuth")
+
+	cases := []struct {
+		name  string
+		token string
+		oauth bool
+	}{
+		{name: "api-key", token: apiKey, oauth: false},
+		{name: "oauth", token: oauthTok, oauth: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			trackertest.RunContract(t, trackertest.ContractConfig{
+				Name: "linear",
+				NewAdapter: func(t *testing.T, srv *trackertest.FixtureServer) tracker.Tracker {
+					st := newLinearStore(t, "lin-sec", tc.token)
+					tr, err := linear.New(model.AuthProfile{
+						Kind: "linear", TokenSecret: "lin-sec", Endpoint: srv.URL, OAuth: tc.oauth,
+					}, st, srv.Client())
+					if err != nil {
+						t.Fatalf("linear.New(%s): %v", tc.name, err)
+					}
+					return tr
+				},
+				NewMissingSecret: func(t *testing.T, srv *trackertest.FixtureServer) tracker.Tracker {
+					tr, err := linear.New(model.AuthProfile{
+						Kind: "linear", TokenSecret: "lin-sec", Endpoint: srv.URL, OAuth: tc.oauth,
+					}, secret.NewMemoryStore(), srv.Client())
+					if err != nil {
+						t.Fatalf("linear.New(missing %s): %v", tc.name, err)
+					}
+					return tr
+				},
+				SamplePRTitle:  "[ENG-12] Migrate OPS2-34",
+				SamplePRBody:   "Refs ENG-12, QA-56, INFRA-77, SEC-88.",
+				SampleHeadRef:  "feat/QA-56-PLAT-90",
+				ExpectedIDs:    []string{"ENG-12", "OPS2-34", "QA-56"},
+				OverflowIDs:    []string{"INFRA-77", "SEC-88", "PLAT-90"},
+				UnreadableID:   "ENG-44",
+				UnreadableBody: "ENG-44",
+				SecretValues:   []string{tc.token},
+			})
+		})
+	}
+}
