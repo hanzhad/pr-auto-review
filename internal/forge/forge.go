@@ -6,7 +6,7 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
 
-// Forge defines repository hosting operations required through M7b.
+// Forge defines repository hosting operations required through M8a.
 type Forge interface {
 	Name() string
 	WhoAmI(ctx context.Context) (model.Identity, error)
@@ -18,7 +18,20 @@ type Forge interface {
 	ListIssueComments(ctx context.Context, repo string, pr int) ([]model.Comment, error)
 	SubmitReview(ctx context.Context, repo string, pr int, req SubmitReviewRequest) (SubmitReviewResult, error)
 	PublishCheckRun(ctx context.Context, repo string, req CheckRunRequest) error
+	ListOpenPRs(ctx context.Context, repo string, opts ListOptions, etag string) (PRListResult, error)
+	OnlyBaseMergesSince(ctx context.Context, repo, base, oldSHA, newSHA string) (bool, error)
 	Health(ctx context.Context, repo string) error
+}
+
+type ListOptions struct {
+	Assignee string
+	PerPage  int
+}
+type PRListResult struct {
+	PRs         []model.PullRequest
+	ETag        string
+	NotModified bool
+	RateLimit   model.RateLimitInfo
 }
 
 type SubmitReviewRequest struct {

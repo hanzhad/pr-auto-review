@@ -13,6 +13,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -206,6 +208,91 @@ func (b *baseClient) GetPR(ctx context.Context, repo string, pr int) (model.Pull
 	}, nil
 }
 
+type rawPR struct {
+	Number            int
+	Title, Body       string
+	Draft             bool      `json:"draft"`
+	UpdatedAt         time.Time `json:"updated_at"`
+	User              struct{ Login, Type string }
+	Head, Base        struct{ SHA, Ref string }
+	Labels, Assignees []struct{ Name, Login string }
+}
+
+func (r rawPR) toModel() model.PullRequest {
+	p := model.PullRequest{Number: r.Number, Title: r.Title, Body: r.Body, Author: r.User.Login, AuthorIsBot: strings.EqualFold(r.User.Type, "Bot") || strings.HasSuffix(r.User.Login, "[bot]"), IsDraft: r.Draft, HeadSHA: r.Head.SHA, HeadRef: r.Head.Ref, BaseRef: r.Base.Ref, UpdatedAt: r.UpdatedAt}
+	for _, l := range r.Labels {
+		p.Labels = append(p.Labels, l.Name)
+	}
+	for _, a := range r.Assignees {
+		p.Assignees = append(p.Assignees, a.Login)
+	}
+	return p
+}
+
+func (b *baseClient) ListOpenPRs(ctx context.Context, repo string, opts forge.ListOptions, etag string) (forge.PRListResult, error) {
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return forge.PRListResult{}, err
+	}
+	nextURL, out := fmt.Sprintf("%s/repos/%s/pulls?state=open&per_page=%d&sort=updated&direction=desc", b.baseURL, repo, cmp.Or(opts.PerPage, 100)), forge.PRListResult{}
+	for page := 0; nextURL != "" && page < 100; page++ {
+		var raw []rawPR
+		st, hdr, err := b.doReq(ctx, http.MethodGet, nextURL, nil, "", etag, &raw)
+		if err != nil {
+			return forge.PRListResult{}, err
+		}
+		if remS := hdr.Get("X-RateLimit-Remaining"); page == 0 || remS != "" {
+			lim, _ := strconv.Atoi(hdr.Get("X-RateLimit-Limit"))
+			rem, _ := strconv.Atoi(remS)
+			rst, _ := strconv.ParseInt(hdr.Get("X-RateLimit-Reset"), 10, 64)
+			out.RateLimit = model.RateLimitInfo{CoreLimit: lim, CoreRemaining: rem, CoreResetAt: rst, Throttled: remS == "0"}
+		}
+		if page == 0 {
+			if out.ETag, etag = cmp.Or(hdr.Get("ETag"), etag), ""; st == http.StatusNotModified {
+				out.NotModified = true
+				return out, nil
+			}
+		}
+		for _, item := range raw {
+			if pr := item.toModel(); opts.Assignee == "" || slices.ContainsFunc(pr.Assignees, func(a string) bool { return strings.EqualFold(a, opts.Assignee) }) {
+				out.PRs = append(out.PRs, pr)
+			}
+		}
+		nextURL = b.resolveNextLink(hdr.Get("Link"))
+	}
+	return out, nil
+}
+
+func (b *baseClient) OnlyBaseMergesSince(ctx context.Context, repo, base, oldSHA, newSHA string) (bool, error) {
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(base) == "" || strings.TrimSpace(oldSHA) == "" || strings.TrimSpace(newSHA) == "" || oldSHA == newSHA {
+		return false, nil
+	}
+	var cmpResp struct {
+		Commits []struct{ Parents []struct{ SHA string } }
+	}
+	if _, _, err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/compare/%s...%s", b.baseURL, repo, url.PathEscape(oldSHA), url.PathEscape(newSHA)), nil, "", &cmpResp); err != nil || len(cmpResp.Commits) == 0 {
+		return false, err
+	}
+	onBase := map[string]bool{}
+	for _, c := range cmpResp.Commits {
+		if len(c.Parents) < 2 {
+			return false, nil
+		}
+		for _, p := range c.Parents[1:] {
+			if !onBase[p.SHA] {
+				var stResp struct{ Status string }
+				if _, _, err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/compare/%s...%s", b.baseURL, repo, url.PathEscape(base), url.PathEscape(p.SHA)), nil, "", &stResp); err != nil || (stResp.Status != "identical" && stResp.Status != "behind") {
+					return false, err
+				}
+				onBase[p.SHA] = true
+			}
+		}
+	}
+	return true, nil
+}
+
 func (b *baseClient) GetCIStatus(ctx context.Context, repo, headSHA string) (model.CIStatus, error) {
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return model.CIStatus{}, err
@@ -327,6 +414,10 @@ func (b *baseClient) listComments(ctx context.Context, repo string, pr int, reso
 }
 
 func (b *baseClient) doJSON(ctx context.Context, method, rawURL string, reqBody io.Reader, tok string, dst any) (int, http.Header, error) {
+	return b.doReq(ctx, method, rawURL, reqBody, tok, "", dst)
+}
+
+func (b *baseClient) doReq(ctx context.Context, method, rawURL string, reqBody io.Reader, tok, etag string, dst any) (int, http.Header, error) {
 	if tok == "" {
 		var err error
 		if tok, err = b.tokenFn(ctx); err != nil {
@@ -342,11 +433,17 @@ func (b *baseClient) doJSON(ctx context.Context, method, rawURL string, reqBody 
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "pr-auto-review/2.0")
+	if etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
 		return 0, nil, b.scrubErr(err, tok)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified && etag != "" {
+		return resp.StatusCode, resp.Header, nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return resp.StatusCode, resp.Header, b.scrubErr(err, tok)

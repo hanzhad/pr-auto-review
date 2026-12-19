@@ -17,13 +17,14 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/harness/factory"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/review"
+	"github.com/hanzhad/pr-auto-review/internal/scheduler"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
 	trackerfactory "github.com/hanzhad/pr-auto-review/internal/tracker/factory"
 )
 
 func RunTick(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help") {
-		_, _ = io.WriteString(stdout, "Usage: auto-review tick [<owner/repo>] --pr <N> [--dry-run] [--config <path>] [--vps-secrets] [--json]\n")
+		_, _ = io.WriteString(stdout, "Usage: auto-review tick [<owner/repo>] [--pr <N> [--dry-run]] [--config <path>] [--vps-secrets] [--json]\n")
 		return 0
 	}
 	vals, bools, pos, err := map[string]string{}, map[string]bool{}, []string{}, error(nil)
@@ -48,7 +49,7 @@ func RunTick(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	prNum, prErr := strconv.Atoi(vals["--pr"])
-	if err == nil && (len(pos) > 1 || prErr != nil || prNum <= 0) {
+	if err == nil && ((vals["--pr"] == "" && (len(pos) > 0 || bools["--dry-run"])) || (vals["--pr"] != "" && (len(pos) > 1 || prErr != nil || prNum <= 0))) {
 		err = fmt.Errorf("invalid tick args (pr=%q)", vals["--pr"])
 	}
 	cfgPath, explicit, rErr := config.ResolvePath(vals["--config"])
@@ -59,7 +60,17 @@ func RunTick(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return emitCLIResult(args, stdout, stderr, nil, "", nil, err)
 	}
-	sc, repo := store.Scrubber(), ""
+	sc := store.Scrubber()
+	if vals["--pr"] == "" {
+		lock, lErr := scheduler.AcquireDaemonLock(cfg.Secrets.RuntimeDir)
+		var snap model.StatusSnapshot
+		if lErr == nil {
+			defer func() { _ = lock.Close() }()
+			snap, lErr = scheduler.New(scheduler.Options{Store: store}).Tick(context.Background(), cfg)
+		}
+		return emitCLIResult(args, stdout, stderr, map[string]any{"ok": true, "phase": snap.Phase, "queued": len(snap.Queued), "reviewed": len(snap.RecentResults), "errors": len(snap.TickErrors)}, fmt.Sprintf("tick complete results=%d errors=%d queued=%d\n", len(snap.RecentResults), len(snap.TickErrors), len(snap.Queued)), sc, lErr)
+	}
+	repo := ""
 	if len(pos) == 1 {
 		repo = pos[0]
 		_, _, err = gitops.ValidateRepoSlug(repo)
