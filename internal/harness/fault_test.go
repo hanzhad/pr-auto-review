@@ -31,6 +31,15 @@ func (*stubHarness) Probe(context.Context) error {
 func (*stubHarness) ResolveModel(raw string) (harness.ResolvedModel, error) {
 	return harness.ResolvedModel{Alias: raw, ID: raw}, nil
 }
+func (*stubHarness) Execute(context.Context, harness.InvocationRequest) (harness.ReviewOutput, error) {
+	return harness.ReviewOutput{}, nil
+}
+func (*stubHarness) ParseVerdict(reviewText string) model.Verdict {
+	return harness.ParseVerdict(reviewText)
+}
+func (*stubHarness) ExtractError(stdout, stderr []byte) string {
+	return harness.PlainError(nil, stdout, stderr)
+}
 
 var _ harness.Harness = (*stubHarness)(nil)
 

@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -41,4 +42,29 @@ func probeHost(ctx context.Context, materialRoot string, lookPath func(string) (
 		}
 		return ProbeResult{MaterialRoot: materialRoot, SandboxOK: true, UID: os.Geteuid(), Mode: "sandbox-exec"}, nil
 	}
+}
+
+func runSandbox(ctx context.Context, req RunRequest) (RunResult, error) {
+	if isInsideContainer() {
+		return RunResult{}, fmt.Errorf("%w: container mode unsupported on darwin", model.ErrPerimeterFailed)
+	}
+	sbExec, err := exec.LookPath("sandbox-exec")
+	if err != nil {
+		return RunResult{}, fmt.Errorf("%w: %w", model.ErrPerimeterFailed, err)
+	}
+	profDir, err := os.MkdirTemp("", "auto-review-sb-*")
+	if err != nil {
+		return RunResult{}, err
+	}
+	defer func() { _ = os.RemoveAll(profDir) }()
+	profileFile := filepath.Join(profDir, "reviewer.sb")
+	userHome, _ := os.UserHomeDir()
+	args, bErr := BuildSandboxExecArgs(SandboxExecOptions{
+		ProfilePath: profileFile, HomeDir: req.HomeDir, TmpDir: filepath.Join(req.HomeDir, "tmp"),
+		RuntimeDir: cmp.Or(req.RuntimeDir, filepath.Join(profDir, "tokens")), UserHome: cmp.Or(userHome, req.HomeDir), Binary: req.Binary, Args: req.Args,
+	})
+	if err := cmp.Or(os.WriteFile(profileFile, assets.SandboxProfile, 0o600), bErr); err != nil {
+		return RunResult{}, fmt.Errorf("%w: %v", model.ErrPerimeterFailed, err)
+	}
+	return runLocalWrapped(ctx, req, sbExec, args)
 }

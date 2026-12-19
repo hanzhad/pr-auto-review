@@ -4,21 +4,27 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
 const (
-	harnessName  = "agy"
-	defaultModel = "auto"
+	harnessName   = "agy"
+	defaultModel  = "auto"
+	agyCfgDir     = ".gemini/antigravity-cli"
+	agySettings   = agyCfgDir + "/settings.json"
+	agyOAuthToken = agyCfgDir + "/antigravity-oauth-token"
 )
 
 var (
@@ -142,10 +148,11 @@ type Harness struct {
 	profile model.AuthProfile
 	store   secret.Store
 	binary  string
+	runner  sandbox.Runner
 }
 
 // New constructs an Antigravity harness adapter.
-func New(profile model.AuthProfile, store secret.Store, binary string) (harness.Harness, error) {
+func New(profile model.AuthProfile, store secret.Store, binary string, runners ...sandbox.Runner) (harness.Harness, error) {
 	if profile.Kind != harnessName {
 		return nil, fmt.Errorf("agy: invalid profile kind %q", profile.Kind)
 	}
@@ -156,6 +163,7 @@ func New(profile model.AuthProfile, store secret.Store, binary string) (harness.
 		profile: profile,
 		store:   store,
 		binary:  cmp.Or(strings.TrimSpace(binary), "agy"),
+		runner:  harness.SelectRunner(runners),
 	}, nil
 }
 
@@ -251,11 +259,82 @@ func (h *Harness) Probe(ctx context.Context) error {
 	return nil
 }
 
-func (h *Harness) scrubber() *secret.Scrubber {
-	if h.store != nil && h.store.Scrubber() != nil {
-		return h.store.Scrubber()
+func (h *Harness) scrubber() *secret.Scrubber { return harness.ScrubberOf(h.store) }
+func (*Harness) ParseVerdict(reviewText string) model.Verdict {
+	return harness.ParseVerdict(reviewText)
+}
+
+type agyEnvelope struct {
+	Response string `json:"response"`
+	Error    *struct {
+		Type, Message string
+		Code          int
+	} `json:"error"`
+	DeniedActions []json.RawMessage `json:"denied_actions"`
+	Stats         struct {
+		OutputTokens int `json:"outputTokens"`
+		Models       map[string]struct {
+			Tokens struct {
+				Candidates int `json:"candidates"`
+			} `json:"tokens"`
+		} `json:"models"`
+	} `json:"stats"`
+}
+
+func (h *Harness) ExtractError(stdout, stderr []byte) string {
+	sc := h.scrubber()
+	var env agyEnvelope
+	if len(stdout) > 0 && json.Unmarshal(stdout, &env) == nil && env.Error != nil {
+		return sc.Scrub(fmt.Sprintf("%d %s: %s", env.Error.Code, env.Error.Type, env.Error.Message))
 	}
-	return secret.NewScrubber()
+	return harness.PlainError(sc, stdout, stderr)
+}
+
+func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (harness.ReviewOutput, error) {
+	var env agyEnvelope
+	res, tok, err := harness.ExecuteJSON(ctx, "agy", h.store, h.profile.TokenSecret, h.runner, req, func(tok []byte) (harness.InvocationSpec, error) {
+		cfg, _ := json.Marshal(map[string]any{"permissions": map[string]any{
+			"allow": []string{"read_file(" + req.WorkDir + ")", "read_file(" + filepath.Join(req.HomeDir, "tmp") + ")"},
+			"deny":  []string{"command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"},
+		}})
+		seeds := map[string]harness.SeedFile{agySettings: {RelPath: agySettings, Content: cfg, Mode: 0o600}}
+		var harvest []string
+		var hMax int64
+		if len(tok) > 0 {
+			seeds[agyOAuthToken] = harness.SeedFile{RelPath: agyOAuthToken, Content: tok, Mode: 0o600}
+			harvest, hMax = []string{agyOAuthToken}, 65536
+		}
+		p := req.Task
+		if req.Guidance != "" {
+			p = req.Guidance + "\n\n" + req.Task
+		}
+		args := []string{"-p", p, "--model", cmp.Or(req.Model.ID, req.Model.Alias, defaultModel)}
+		if req.Model.Effort != "" {
+			args = append(args, "--effort", req.Model.Effort)
+		}
+		return harness.InvocationSpec{Binary: h.binary, Args: append(args, "--disable-slash-commands", "--output-format", "json"), StripEnv: harness.CommonStripEnv, SeedFiles: seeds, HarvestFiles: harvest, HarvestMaxBytes: hMax}, nil
+	}, &env, func() bool { return env.Error != nil && (env.Error.Code == 401 || env.Error.Code == 404) }, h.ExtractError)
+	if len(tok) > 0 {
+		if b := bytes.TrimRight(res.Harvested[agyOAuthToken], "\r\n"); len(b) > 0 && !bytes.Equal(b, tok) {
+			_ = h.store.Set(cmp.Or(ctx, context.Background()), h.profile.TokenSecret, b)
+			h.scrubber().Add(b)
+		}
+	}
+	if err != nil {
+		return harness.ReviewOutput{}, err
+	}
+	if env.Error != nil || len(env.DeniedActions) > 0 {
+		return harness.ReviewOutput{}, fmt.Errorf("agy: %s", h.ExtractError(res.Stdout, res.Stderr))
+	}
+	var sum int
+	for _, m := range env.Stats.Models {
+		sum += m.Tokens.Candidates
+	}
+	if outTokens := max(env.Stats.OutputTokens, sum); strings.TrimSpace(env.Response) == "" || outTokens < 1 {
+		return harness.ReviewOutput{}, errors.New("agy: empty output")
+	} else {
+		return harness.ReviewOutput{RawResult: env.Response, OutputTokens: outTokens, Harvested: res.Harvested}, nil
+	}
 }
 
 func buildProbeEnv() []string {

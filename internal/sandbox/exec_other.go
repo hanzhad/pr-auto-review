@@ -20,3 +20,7 @@ func probeContainer(context.Context, string) (ProbeResult, error) {
 func probeHost(_ context.Context, materialRoot string, _ func(string) (string, error)) (ProbeResult, error) {
 	return ProbeResult{MaterialRoot: materialRoot, SandboxOK: false, UID: os.Geteuid(), Mode: "unsupported"}, nil
 }
+
+func runSandbox(context.Context, RunRequest) (RunResult, error) {
+	return RunResult{}, fmt.Errorf("%w: sandbox unsupported on this platform", model.ErrPerimeterFailed)
+}

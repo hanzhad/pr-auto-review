@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	assets "github.com/hanzhad/pr-auto-review"
 	"github.com/hanzhad/pr-auto-review/internal/diff"
@@ -57,19 +59,38 @@ func RunProbe(args []string, stdout, stderr io.Writer) int {
 }
 
 func probeSandbox() (sandbox.ProbeResult, error) {
-	if mr, err := sandbox.EnsureMaterialRoot(""); err != nil {
+	res, err := sandbox.Probe(context.Background())
+	if err != nil || !res.SandboxOK {
+		return res, err
+	}
+	tmpBase, err := os.MkdirTemp("", "auto-review-probe-run-*")
+	if err != nil {
 		return sandbox.ProbeResult{}, err
-	} else if src, err := os.MkdirTemp("", "auto-review-probe-mat-*"); err != nil {
+	}
+	defer func() { _ = os.RemoveAll(tmpBase) }()
+	_ = os.Chmod(tmpBase, 0o755)
+	matDir, cl, err := sandbox.PrepareMaterial(tmpBase, res.MaterialRoot)
+	if err != nil {
 		return sandbox.ProbeResult{}, err
-	} else {
-		defer func() { _ = os.RemoveAll(src) }()
-		if _, cl, err := sandbox.PrepareMaterial(src, mr); err != nil {
-			return sandbox.ProbeResult{}, err
-		} else {
-			_ = cl()
+	}
+	defer func() { _ = cl() }()
+	rvBase, rv := os.TempDir(), filepath.Join("/home", "rv")
+	if info, err := os.Lstat(rv); err == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == 10002 {
+			rvBase = rv
 		}
 	}
-	return sandbox.Probe(context.Background())
+	rvHome := filepath.Join(rvBase, fmt.Sprintf("auto-review-probe-rv-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	defer func() { _ = os.RemoveAll(rvHome) }()
+	runRes, err := sandbox.Run(context.Background(), sandbox.RunRequest{
+		WorkDir: matDir, MaterialDir: matDir, HomeDir: rvHome,
+		Binary: "/bin/sh", Args: []string{"-c", `cat "$HOME/in.txt" > "$HOME/out.txt"`},
+		SeedFiles: map[string]sandbox.SeedFile{"in.txt": {Content: []byte("probe-ok")}}, HarvestFiles: []string{"out.txt"},
+	})
+	if err != nil || string(runRes.Harvested["out.txt"]) != "probe-ok" {
+		return sandbox.ProbeResult{}, fmt.Errorf("sandbox run self-check failed: %v", err)
+	}
+	return res, nil
 }
 
 func probeGit() (string, bool, error) {

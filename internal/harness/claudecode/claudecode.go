@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -39,10 +41,11 @@ type Harness struct {
 	profile model.AuthProfile
 	store   secret.Store
 	binary  string
+	runner  sandbox.Runner
 }
 
 // New constructs a Claude Code harness adapter.
-func New(profile model.AuthProfile, store secret.Store, binary string) (harness.Harness, error) {
+func New(profile model.AuthProfile, store secret.Store, binary string, runners ...sandbox.Runner) (harness.Harness, error) {
 	if profile.Kind != harnessName {
 		return nil, fmt.Errorf("claudecode: invalid profile kind %q", profile.Kind)
 	}
@@ -53,6 +56,7 @@ func New(profile model.AuthProfile, store secret.Store, binary string) (harness.
 		profile: profile,
 		store:   store,
 		binary:  cmp.Or(strings.TrimSpace(binary), "claude"),
+		runner:  harness.SelectRunner(runners),
 	}, nil
 }
 
@@ -115,11 +119,69 @@ func (h *Harness) Probe(ctx context.Context) error {
 	return nil
 }
 
-func (h *Harness) scrubber() *secret.Scrubber {
-	if h.store != nil && h.store.Scrubber() != nil {
-		return h.store.Scrubber()
+func (h *Harness) scrubber() *secret.Scrubber { return harness.ScrubberOf(h.store) }
+func (*Harness) ParseVerdict(reviewText string) model.Verdict {
+	return harness.ParseVerdict(reviewText)
+}
+
+type claudeEnvelope struct {
+	Type           string  `json:"type"`
+	Subtype        string  `json:"subtype"`
+	IsError        bool    `json:"is_error"`
+	APIErrorStatus *int    `json:"api_error_status"`
+	Result         string  `json:"result"`
+	TotalCostUSD   float64 `json:"total_cost_usd"`
+	Usage          struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	ModelUsage map[string]struct {
+		OutputTokens int `json:"outputTokens"`
+	} `json:"modelUsage"`
+}
+
+func (h *Harness) ExtractError(stdout, stderr []byte) string {
+	sc := h.scrubber()
+	var env claudeEnvelope
+	if len(stdout) > 0 && json.Unmarshal(stdout, &env) == nil && (env.IsError || env.APIErrorStatus != nil) {
+		if msg := strings.TrimSpace(env.Result); env.APIErrorStatus != nil {
+			return sc.Scrub(fmt.Sprintf("status %d: %s", *env.APIErrorStatus, msg))
+		} else if msg != "" {
+			return sc.Scrub(msg)
+		}
 	}
-	return secret.NewScrubber()
+	return harness.PlainError(sc, stdout, stderr)
+}
+
+func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (harness.ReviewOutput, error) {
+	var env claudeEnvelope
+	res, _, err := harness.ExecuteJSON(ctx, "claudecode", h.store, h.profile.TokenSecret, h.runner, req, func(tok []byte) (harness.InvocationSpec, error) {
+		strip := slices.DeleteFunc(slices.Clone(harness.CommonStripEnv), func(k string) bool { return len(tok) > 0 && k == "CLAUDE_CODE_OAUTH_TOKEN" })
+		var extra []string
+		if len(tok) > 0 {
+			extra = []string{"CLAUDE_CODE_OAUTH_TOKEN=" + string(tok)}
+		}
+		return harness.InvocationSpec{
+			Binary: h.binary, ExtraEnv: extra, StripEnv: strip,
+			Args: []string{"-p", req.Task, "--model", cmp.Or(req.Model.ID, req.Model.Alias, defaultModel), "--append-system-prompt", req.Guidance, "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`, "--output-format", "json"},
+		}, nil
+	}, &env, func() bool {
+		return env.APIErrorStatus != nil && (*env.APIErrorStatus == 401 || *env.APIErrorStatus == 404)
+	}, h.ExtractError)
+	if err != nil {
+		return harness.ReviewOutput{}, err
+	}
+	if env.IsError || env.Type != "result" || env.Subtype != "success" || strings.TrimSpace(env.Result) == "" {
+		return harness.ReviewOutput{}, fmt.Errorf("claudecode: invalid output (%s)", h.ExtractError(res.Stdout, res.Stderr))
+	}
+	var sum int
+	for _, m := range env.ModelUsage {
+		sum += m.OutputTokens
+	}
+	if outTokens := max(env.Usage.OutputTokens, sum); outTokens < 1 {
+		return harness.ReviewOutput{}, errors.New("claudecode: zero output tokens")
+	} else {
+		return harness.ReviewOutput{RawResult: env.Result, OutputTokens: outTokens, CostUSD: env.TotalCostUSD, Harvested: res.Harvested}, nil
+	}
 }
 
 func buildProbeEnv(oauthToken string) []string {
