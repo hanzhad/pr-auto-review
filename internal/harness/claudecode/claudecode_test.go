@@ -12,7 +12,9 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/claudecode"
+	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -271,5 +273,74 @@ func TestProbeErrorsAndScrubbing(t *testing.T) {
 		if err := h.Probe(cctx); err == nil {
 			t.Fatal("Probe with canceled context expected error")
 		}
+	})
+}
+
+func TestClaudeCodeContractExpectations(t *testing.T) {
+	h, err := claudecode.New(model.AuthProfile{Kind: "claude-code"}, secret.NewMemoryStore(), "")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if h.Name() != "claude-code" || len(h.Aliases()) == 0 || !slices.Contains(h.Models(), h.DefaultModel()) {
+		t.Fatalf("unexpected metadata: name=%q aliases=%v def=%q", h.Name(), h.Aliases(), h.DefaultModel())
+	}
+	def, err := h.ResolveModel("")
+	if err != nil || def.ID == "" {
+		t.Fatalf("ResolveModel(\"\") = %+v, err=%v", def, err)
+	}
+	if _, err := h.ResolveModel("invalid-claude-model"); err == nil {
+		t.Fatal("ResolveModel(invalid-claude-model) expected error")
+	}
+	for _, tc := range []struct {
+		text string
+		want model.VerdictKind
+	}{
+		{"**No findings.** — ok", model.VerdictClean},
+		{"**2 findings.** — two issues", model.VerdictFindings},
+		{"**Skipped — low-risk paths only.**", model.VerdictSkippedLowRisk},
+		{"**Skipped — generated files only.**", model.VerdictSkippedGenerated},
+		{"unstructured", model.VerdictMalformed},
+	} {
+		if got := h.ParseVerdict(tc.text); got.Kind != tc.want {
+			t.Fatalf("ParseVerdict(%q).Kind = %q, want %q", tc.text, got.Kind, tc.want)
+		}
+	}
+}
+
+func TestClaudeCodeHarnessContract(t *testing.T) {
+	oauthSec := "claude-contract-oauth-" + strings.Repeat("C7", 8)
+
+	harnesstest.RunContract(t, harnesstest.ContractConfig{
+		Name:            "claude-code",
+		ExpectedAliases: []string{"claude"},
+		DefaultModel:    "sonnet",
+		InvalidModel:    "invalid-claude-model",
+		NewAdapter: func(t *testing.T, r sandbox.Runner, store secret.Store) harness.Harness {
+			if err := store.Set(context.Background(), "claude-oauth", []byte(oauthSec)); err != nil {
+				t.Fatalf("store.Set: %v", err)
+			}
+			h, err := claudecode.New(model.AuthProfile{Kind: "claude-code", TokenSecret: "claude-oauth"}, store, "", r)
+			if err != nil {
+				t.Fatalf("claudecode.New: %v", err)
+			}
+			return h
+		},
+		SeedSuccess: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout: []byte(`{"type":"result","subtype":"success","is_error":false,"result":"**No findings.** — clean\n","total_cost_usd":0.02,"usage":{"output_tokens":120}}`),
+			}, nil)
+		},
+		SeedAuthFault: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout:   []byte(fmt.Sprintf(`{"type":"result","is_error":true,"api_error_status":401,"result":"unauthorized %s"}`, oauthSec)),
+				Stderr:   []byte("token=" + oauthSec),
+				ExitCode: 1,
+			}, errors.New("exit status 1"))
+		},
+		ExpectedExtraEnv:      []string{"CLAUDE_CODE_OAUTH_TOKEN=" + oauthSec},
+		ExpectedStripEnv:      []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "GITHUB_TOKEN", "LINEAR_API_KEY"},
+		ExpectedArgSubstrings: []string{"--model", "sonnet", "--output-format", "json"},
+		SecretValues:          []string{oauthSec},
+		ExpectCost:            true,
 	})
 }

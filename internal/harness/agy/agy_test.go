@@ -12,7 +12,9 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/agy"
+	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -427,5 +429,77 @@ func TestProbeErrorsAndScrubbing(t *testing.T) {
 		if err := h.Probe(cctx); err == nil {
 			t.Fatal("Probe with canceled context expected error")
 		}
+	})
+}
+
+func TestAgyContractExpectations(t *testing.T) {
+	h, err := agy.New(model.AuthProfile{Kind: "agy"}, secret.NewMemoryStore(), "")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if h.Name() != "agy" || len(h.Aliases()) == 0 || !slices.Contains(h.Models(), h.DefaultModel()) {
+		t.Fatalf("unexpected metadata: name=%q aliases=%v def=%q", h.Name(), h.Aliases(), h.DefaultModel())
+	}
+	def, err := h.ResolveModel("")
+	if err != nil || def.ID == "" {
+		t.Fatalf("ResolveModel(\"\") = %+v, err=%v", def, err)
+	}
+	if _, err := h.ResolveModel("invalid-agy-model"); err == nil {
+		t.Fatal("ResolveModel(invalid-agy-model) expected error")
+	}
+	for _, tc := range []struct {
+		text string
+		want model.VerdictKind
+	}{
+		{"**No findings.** — ok", model.VerdictClean},
+		{"**2 findings.** — two issues", model.VerdictFindings},
+		{"**Skipped — low-risk paths only.**", model.VerdictSkippedLowRisk},
+		{"**Skipped — generated files only.**", model.VerdictSkippedGenerated},
+		{"unstructured", model.VerdictMalformed},
+	} {
+		if got := h.ParseVerdict(tc.text); got.Kind != tc.want {
+			t.Fatalf("ParseVerdict(%q).Kind = %q, want %q", tc.text, got.Kind, tc.want)
+		}
+	}
+}
+
+func TestAgyHarnessContract(t *testing.T) {
+	oauthSec := "agy-contract-oauth-" + strings.Repeat("K4", 8)
+
+	harnesstest.RunContract(t, harnesstest.ContractConfig{
+		Name:            "agy",
+		ExpectedAliases: []string{"antigravity"},
+		DefaultModel:    "auto",
+		InvalidModel:    "invalid-agy-model",
+		NewAdapter: func(t *testing.T, r sandbox.Runner, store secret.Store) harness.Harness {
+			if err := store.Set(context.Background(), "agy-oauth", []byte(oauthSec)); err != nil {
+				t.Fatalf("store.Set: %v", err)
+			}
+			h, err := agy.New(model.AuthProfile{Kind: "agy", TokenSecret: "agy-oauth"}, store, "", r)
+			if err != nil {
+				t.Fatalf("agy.New: %v", err)
+			}
+			return h
+		},
+		SeedSuccess: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout: []byte(`{"response":"**No findings.** — clean\n","stats":{"outputTokens":120}}`),
+			}, nil)
+		},
+		SeedAuthFault: func(s *harnesstest.StubRunner) {
+			s.SetExec(sandbox.RunResult{
+				Stdout:   []byte(fmt.Sprintf(`{"error":{"type":"AuthError","code":401,"message":"unauthorized %s"}}`, oauthSec)),
+				Stderr:   []byte("token=" + oauthSec),
+				ExitCode: 1,
+			}, errors.New("exit status 1"))
+		},
+		ExpectedStripEnv: []string{"GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "LINEAR_API_KEY"},
+		ExpectedSeedFiles: []string{
+			".gemini/antigravity-cli/settings.json",
+			".gemini/antigravity-cli/antigravity-oauth-token",
+		},
+		ExpectedHarvestFiles:  []string{".gemini/antigravity-cli/antigravity-oauth-token"},
+		ExpectedArgSubstrings: []string{"--model", "gemini-4-hydrogen-high", "--output-format", "json"},
+		SecretValues:          []string{oauthSec},
 	})
 }

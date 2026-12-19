@@ -12,6 +12,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/forge"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
+	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/review"
@@ -70,38 +71,6 @@ func (f *fakeForge) ListOpenPRs(context.Context, string, forge.ListOptions, stri
 }
 func (f *fakeForge) OnlyBaseMergesSince(context.Context, string, string, string, string) (bool, error) {
 	return false, nil
-}
-
-type fakeHarness struct {
-	execCount int
-	lastReq   harness.InvocationRequest
-	onExecute func(harness.InvocationRequest)
-	out       harness.ReviewOutput
-	err       error
-}
-
-func (*fakeHarness) Name() string         { return "claude-code" }
-func (*fakeHarness) Aliases() []string    { return []string{"claude"} }
-func (*fakeHarness) Models() []string     { return []string{"sonnet", "haiku"} }
-func (*fakeHarness) DefaultModel() string { return "sonnet" }
-func (*fakeHarness) ResolveModel(raw string) (harness.ResolvedModel, error) {
-	if raw == "" {
-		raw = "sonnet"
-	}
-	return harness.ResolvedModel{Alias: raw, ID: raw}, nil
-}
-func (*fakeHarness) Probe(context.Context) error { return nil }
-func (h *fakeHarness) Execute(_ context.Context, req harness.InvocationRequest) (harness.ReviewOutput, error) {
-	h.execCount++
-	h.lastReq = req
-	if h.onExecute != nil {
-		h.onExecute(req)
-	}
-	return h.out, h.err
-}
-func (*fakeHarness) ParseVerdict(text string) model.Verdict { return harness.ParseVerdict(text) }
-func (*fakeHarness) ExtractError(stdout, stderr []byte) string {
-	return harness.PlainError(nil, stdout, stderr)
 }
 
 func initCustomBareFixture(t *testing.T, baseFiles, prFiles map[string]string) (bareDir, headSHA string) {
@@ -200,9 +169,9 @@ func TestRunFindingsReadingPlanScopeFooterAndCheckRun(t *testing.T) {
 		"| closely | `src/app.go` |",
 		"</details>",
 	}, "\n")
-	h := &fakeHarness{
-		out: harness.ReviewOutput{RawResult: rawReview, OutputTokens: 88, CostUSD: 0.02},
-		onExecute: func(req harness.InvocationRequest) {
+	h := &harnesstest.FakeHarness{
+		Out: harness.ReviewOutput{RawResult: rawReview, OutputTokens: 88, CostUSD: 0.02},
+		OnExecute: func(req harness.InvocationRequest) {
 			if _, err := os.Stat(filepath.Join(req.WorkDir, ".git")); !os.IsNotExist(err) {
 				t.Errorf("material dir must exclude .git")
 			}
@@ -228,8 +197,8 @@ func TestRunFindingsReadingPlanScopeFooterAndCheckRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review.Run: %v", err)
 	}
-	if h.lastReq.RuntimeDir != rtDir {
-		t.Fatalf("Harness.Execute RuntimeDir = %q, want %q", h.lastReq.RuntimeDir, rtDir)
+	if h.LastReq.RuntimeDir != rtDir {
+		t.Fatalf("Harness.Execute RuntimeDir = %q, want %q", h.LastReq.RuntimeDir, rtDir)
 	}
 	if res.Verdict.Kind != model.VerdictFindings || res.Verdict.Findings != 1 ||
 		res.HeadSHA != headSHA || res.EventPosted != "REQUEST_CHANGES" ||
@@ -277,7 +246,7 @@ func TestRunCleanAndCheckRunToggle(t *testing.T) {
 			fg := &fakeForge{pr: model.PullRequest{
 				Number: 7, Title: "Clean PR", Author: "dev", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
 			}}
-			h := &fakeHarness{out: harness.ReviewOutput{
+			h := &harnesstest.FakeHarness{Out: harness.ReviewOutput{
 				RawResult: "thinking...\nAUTO-REVIEW-BEGIN\n**No findings.** — looks clean.\n", OutputTokens: 15,
 			}}
 			res, err := review.Run(context.Background(), review.RunRequest{
@@ -322,7 +291,7 @@ func TestRunMalformedVerdictNeverPosts(t *testing.T) {
 			fg := &fakeForge{pr: model.PullRequest{
 				Number: 7, Title: "Malformed", Author: "dev", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
 			}}
-			h := &fakeHarness{out: harness.ReviewOutput{RawResult: tc.raw, OutputTokens: 10}}
+			h := &harnesstest.FakeHarness{Out: harness.ReviewOutput{RawResult: tc.raw, OutputTokens: 10}}
 
 			res, err := review.Run(context.Background(), review.RunRequest{
 				Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
@@ -376,7 +345,7 @@ func TestRunSkipIfOnlyAndGeneratedOnly(t *testing.T) {
 			fg := &fakeForge{pr: model.PullRequest{
 				Number: 7, Title: tc.name, Author: "dev", HeadSHA: headSHA, HeadRef: "feat/run-test", BaseRef: "v2",
 			}}
-			h := &fakeHarness{}
+			h := &harnesstest.FakeHarness{}
 			res, err := review.Run(context.Background(), review.RunRequest{
 				Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
 				Config: cfg, Store: secret.NewMemoryStore(), Forge: fg, Harness: h,
@@ -384,8 +353,8 @@ func TestRunSkipIfOnlyAndGeneratedOnly(t *testing.T) {
 			if err != nil {
 				t.Fatalf("review.Run: %v", err)
 			}
-			if h.execCount != 0 {
-				t.Fatalf("expected Harness.Execute not to be called, got %d calls", h.execCount)
+			if h.ExecCount != 0 {
+				t.Fatalf("expected Harness.Execute not to be called, got %d calls", h.ExecCount)
 			}
 			if res.Verdict.Kind != tc.wantKind {
 				t.Fatalf("Verdict.Kind = %q, want %q", res.Verdict.Kind, tc.wantKind)
@@ -425,8 +394,9 @@ func TestRunLatchesAuthFaultAndScrubs(t *testing.T) {
 	fg := &fakeForge{pr: model.PullRequest{
 		Number: 7, Title: "Auth fault", Author: "dev", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
 	}}
-	h := &fakeHarness{
-		err: fmt.Errorf("%w: status 401 unauthorized token=%s", model.ErrAuthFault, oauthTok),
+	h := &harnesstest.FakeHarness{
+		Store: store,
+		Err:   fmt.Errorf("%w: status 401 unauthorized token=%s", model.ErrAuthFault, oauthTok),
 	}
 
 	_, err := review.Run(context.Background(), review.RunRequest{
