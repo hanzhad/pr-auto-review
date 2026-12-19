@@ -1,6 +1,6 @@
 # pr-auto-review Plugin
 
-This plugin connects coding agents to the `pr-auto-review` stdio MCP server.
+This plugin connects coding agents to the `auto-review mcp` stdio server.
 
 ## Installation
 
@@ -16,14 +16,14 @@ Install over SSH for a remote host:
 python3 scripts/install.py --ssh <host>
 ```
 
-Use `--client claude`, `--client cursor`, or `--client all` to target other MCP clients.
+Pass `--client claude`, `--client cursor`, or `--client all` to target other MCP clients.
 
 ## MCP Tools
 
-- `allow` (read-only): `auto_review_status`, `auto_review_list`
-- `ask` (state-changing): `auto_review_setup`, `auto_review_toggle`
+- `allow` (read-only): `auto_review_status`, `auto_review_list`, `auto_review_health`, `auto_review_logs`
+- `ask` (state-changing): `auto_review_repo_add`, `auto_review_repo_pause`, `auto_review_repo_resume`, `auto_review_tick`
 
-## Security Boundaries
+## CLI-Only Security Boundaries
 
-Credential, token, and daemon lifecycle commands remain CLI-only:
-`token`, `claude-token`, `credential`, `login`, `unlock-token`, `tick`, `set-global`, `up`, `down`.
+Secret and daemon lifecycle commands remain CLI-only:
+`secret set`, `secret import`, `daemon`, `token`, `claude-token`, `credential`, `login`.

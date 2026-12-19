@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import os
@@ -17,7 +18,6 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO_ROOT / "plugin"
 INSTALL_SCRIPT = REPO_ROOT / "scripts" / "install.py"
-MCP_SERVER_PATH = REPO_ROOT / "mcp" / "auto_review_mcp.py"
 README_PATH = REPO_ROOT / "README.md"
 SCAN_PATH = REPO_ROOT / "scripts" / "scan.py"
 
@@ -26,6 +26,26 @@ REQUIRED_PLUGIN_FILES = (
     "README.md",
     "mcp_config.json",
     "skills/pr-auto-review/SKILL.md",
+)
+
+V2_MCP_TOOLS_ALLOW = (
+    "auto_review_status",
+    "auto_review_list",
+    "auto_review_health",
+    "auto_review_logs",
+)
+V2_MCP_TOOLS_ASK = (
+    "auto_review_repo_add",
+    "auto_review_repo_pause",
+    "auto_review_repo_resume",
+    "auto_review_tick",
+)
+V2_MCP_TOOLS = V2_MCP_TOOLS_ALLOW + V2_MCP_TOOLS_ASK
+OBSOLETE_V1_MCP_REFS = (
+    "auto_review_setup",
+    "auto_review_toggle",
+    "auto_review_mcp.py",
+    "unlock-token",
 )
 
 
@@ -91,16 +111,13 @@ class PluginBundleTests(unittest.TestCase):
         self.assertTrue(plugin_meta.get("version"))
         self.assertIsInstance(plugin_meta.get("description"), str)
         self.assertTrue(plugin_meta.get("description"))
+        self.assertEqual(plugin_meta.get("mcpServers"), "./mcp_config.json")
+        self.assertIn("./skills/pr-auto-review", plugin_meta.get("skills", []))
 
         mcp_cfg = json.loads(_read_clean_text(PLUGIN_DIR / "mcp_config.json"))
         entry = _server_entry(mcp_cfg)
-        command = entry.get("command")
-        args = entry.get("args")
-        self.assertIsInstance(command, str)
-        self.assertTrue(command)
-        self.assertNotEqual(Path(command).name, "ssh")
-        self.assertIsInstance(args, list)
-        self.assertTrue(any("mcp" in str(a) for a in args), f"unexpected args: {args!r}")
+        self.assertEqual(entry.get("command"), "auto-review")
+        self.assertEqual(entry.get("args"), ["mcp"])
 
     def test_skill_markdown_frontmatter_and_boundaries(self) -> None:
         skill_text = _read_clean_text(PLUGIN_DIR / "skills/pr-auto-review/SKILL.md")
@@ -111,15 +128,17 @@ class PluginBundleTests(unittest.TestCase):
         self.assertRegex(frontmatter, r"(?m)^name:\s*pr-auto-review\s*$")
         self.assertRegex(frontmatter, r"(?m)^description:\s*\S+")
 
-        for tool in (
-            "auto_review_status",
-            "auto_review_list",
-            "auto_review_setup",
-            "auto_review_toggle",
+        for label, doc_text in (
+            ("SKILL.md", skill_text),
+            ("plugin/README.md", _read_clean_text(PLUGIN_DIR / "README.md")),
         ):
-            self.assertIn(tool, skill_text)
-        for excluded in ("unlock-token", "credential", "login"):
-            self.assertIn(excluded, skill_text)
+            for tool in V2_MCP_TOOLS:
+                self.assertIn(tool, doc_text, f"{label} missing v2 MCP tool {tool}")
+            for boundary in ("allow", "ask", "secret set", "secret import"):
+                self.assertIn(boundary, doc_text, f"{label} missing boundary {boundary!r}")
+            self.assertIn("cli-only", doc_text.lower(), f"{label} missing cli-only section")
+            for obsolete in OBSOLETE_V1_MCP_REFS:
+                self.assertNotIn(obsolete, doc_text, f"{label} still references obsolete v1 symbol {obsolete!r}")
 
 
 class InstallScriptTests(unittest.TestCase):
@@ -155,12 +174,10 @@ class InstallScriptTests(unittest.TestCase):
 
             installed_mcp = json.loads(_read_clean_text(install_root / "mcp_config.json"))
             entry = _server_entry(installed_mcp)
-            self.assertNotEqual(Path(str(entry["command"])).name, "ssh")
-            joined = " ".join([str(entry["command"]), *[str(a) for a in entry["args"]]])
-            self.assertTrue(
-                "auto-review" in joined or "auto_review_mcp.py" in joined,
-                f"unexpected local command: {joined}",
-            )
+            self.assertEqual(entry.get("command"), "auto-review")
+            self.assertEqual(entry.get("args"), ["mcp"])
+            plugin_mcp = json.loads(_read_clean_text(PLUGIN_DIR / "mcp_config.json"))
+            self.assertEqual(installed_mcp, plugin_mcp)
 
             self.assertEqual(config_json.read_text(encoding="utf-8"), sentinel)
 
@@ -191,12 +208,14 @@ class InstallScriptTests(unittest.TestCase):
             )
             self.assertEqual(check_clean.returncode, 0, check_clean.stderr or check_clean.stdout)
 
-    def test_ssh_install_renders_batchmode_ssh_and_no_ssh_in_mcp_server(self) -> None:
-        mcp_src = _read_clean_text(MCP_SERVER_PATH)
-        self.assertNotIn("BatchMode=yes", mcp_src)
-        self.assertNotIn('["ssh"', mcp_src)
-        self.assertNotIn("['ssh'", mcp_src)
+            custom_bin = _run_install(
+                "local", "--local-bin", "/opt/bin/auto-review", "--dry-run", "--json", home=Path(tmpdir)
+            )
+            self.assertEqual(custom_bin.returncode, 0, custom_bin.stderr or custom_bin.stdout)
+            custom_entry = _server_entry(json.loads(custom_bin.stdout)["snippets"]["antigravity"])
+            self.assertEqual(custom_entry, {"command": "/opt/bin/auto-review", "args": ["mcp"]})
 
+    def test_ssh_install_renders_batchmode_ssh(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             target = Path(tmpdir) / "gemini"
             proc = _run_install(
@@ -379,6 +398,33 @@ class InstallScriptTests(unittest.TestCase):
             self.assertEqual(apply_proc.returncode, 0, apply_proc.stderr or apply_proc.stdout)
             self.assertEqual(claude_json.read_bytes(), original_bytes)
 
+    def test_install_script_stdlib_only_and_v2_contract(self) -> None:
+        source = _read_clean_text(INSTALL_SCRIPT)
+        for obsolete in OBSOLETE_V1_MCP_REFS + ("auto-review.sh", "projects.json"):
+            self.assertNotIn(obsolete, source, f"install.py still references v1 symbol {obsolete!r}")
+
+        tree = ast.parse(source, filename=str(INSTALL_SCRIPT))
+        stdlib = sys.stdlib_module_names
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.assertIn(alias.name.split(".", 1)[0], stdlib)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                self.assertIn(node.module.split(".", 1)[0], stdlib)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            proc = _run_install(
+                "local",
+                "--python-cmd",
+                "python3",
+                "--dry-run",
+                "--json",
+                home=Path(tmpdir),
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            entry = _server_entry(json.loads(proc.stdout)["snippets"]["antigravity"])
+            self.assertEqual(entry, {"command": "auto-review", "args": ["mcp"]})
+
 
 class ReadmeMatrixTests(unittest.TestCase):
     def test_readme_contains_platform_matrix_snippets_and_boundaries(self) -> None:
@@ -392,15 +438,29 @@ class ReadmeMatrixTests(unittest.TestCase):
         self.assertIn("allow", readme)
         self.assertIn("ask", readme)
         self.assertIn("cli-only", readme.lower())
-        for tool in (
-            "auto_review_status",
-            "auto_review_list",
-            "auto_review_setup",
-            "auto_review_toggle",
+        for tool in V2_MCP_TOOLS:
+            self.assertIn(tool, readme, f"README.md missing v2 MCP tool {tool}")
+        for cli_cmd in (
+            "auto-review mcp",
+            "daemon",
+            "secret set",
+            "secret import",
+            "repo",
+            "health",
+            "check",
+            "tick",
+            "status",
+            "probe",
         ):
-            self.assertIn(tool, readme)
-        for cli_only in ("token", "claude-token", "credential", "login", "unlock-token"):
-            self.assertIn(cli_only, readme)
+            self.assertIn(cli_cmd, readme, f"README.md missing v2 CLI reference {cli_cmd!r}")
+        for obsolete in OBSOLETE_V1_MCP_REFS + (
+            "bin/auto-review",
+            "auto-review.sh",
+            "entrypoint.sh",
+            "projects.json",
+            "projects.example.json",
+        ):
+            self.assertNotIn(obsolete, readme, f"README.md still references v1 symbol {obsolete!r}")
 
 
 if __name__ == "__main__":

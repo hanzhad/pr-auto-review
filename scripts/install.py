@@ -17,7 +17,6 @@ sys.dont_write_bytecode = True
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_DIR = REPO_ROOT / "plugin"
-MCP_SCRIPT = REPO_ROOT / "mcp" / "auto_review_mcp.py"
 SERVER_NAME = "pr-auto-review"
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -31,15 +30,20 @@ def validate_host(host: str) -> str:
     return host
 
 
+def validate_bin(binary: str, flag_name: str) -> str:
+    """Validate an auto-review executable name or path."""
+    if (
+        not binary
+        or binary.startswith("-")
+        or any(ch in binary for ch in ("\r", "\n", "\x00"))
+    ):
+        raise ValueError(f"invalid {flag_name}: {binary!r}")
+    return binary
+
+
 def validate_remote_bin(remote_bin: str) -> str:
     """Validate the remote auto-review executable name or path."""
-    if (
-        not remote_bin
-        or remote_bin.startswith("-")
-        or any(ch in remote_bin for ch in ("\r", "\n", "\x00"))
-    ):
-        raise ValueError(f"invalid remote binary: {remote_bin!r}")
-    return remote_bin
+    return validate_bin(remote_bin, "remote binary")
 
 
 def normalize_text_bytes(raw: bytes) -> bytes:
@@ -54,7 +58,7 @@ def build_server_entry(
     *,
     host: str | None,
     remote_bin: str,
-    python_cmd: str,
+    local_bin: str,
 ) -> dict[str, Any]:
     """Render the MCP server command and args for local or SSH transport."""
     if mode == "ssh":
@@ -64,8 +68,8 @@ def build_server_entry(
             "args": ["-T", "-o", "BatchMode=yes", host, remote_bin, "mcp"],
         }
     return {
-        "command": python_cmd,
-        "args": ["-B", str(MCP_SCRIPT.resolve())],
+        "command": local_bin,
+        "args": ["mcp"],
     }
 
 
@@ -202,6 +206,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Remote executable name or path for --ssh mode (default: auto-review).",
     )
     parser.add_argument(
+        "--local-bin",
+        default="auto-review",
+        help="Local executable name or path for local MCP mode (default: auto-review).",
+    )
+    parser.add_argument(
         "--client",
         choices=("antigravity", "claude", "cursor", "all"),
         default="antigravity",
@@ -214,8 +223,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--python-cmd",
-        default=sys.executable or "python3",
-        help="Python executable for local MCP mode.",
+        default=None,
+        help="Deprecated no-op compatibility flag retained from v1.",
     )
     parser.add_argument(
         "--check",
@@ -262,15 +271,13 @@ def main(argv: list[str] | None = None) -> int:
         mode = "ssh" if args.ssh_host is not None else "local"
         host = validate_host(args.ssh_host) if mode == "ssh" else None
         remote_bin = validate_remote_bin(args.remote_bin)
-        python_cmd = args.python_cmd.strip()
-        if not python_cmd:
-            raise ValueError("--python-cmd must not be empty")
+        local_bin = validate_bin(args.local_bin.strip(), "local binary")
 
         entry = build_server_entry(
             mode,
             host=host,
             remote_bin=remote_bin,
-            python_cmd=python_cmd,
+            local_bin=local_bin,
         )
         mcp_payload = {"mcpServers": {SERVER_NAME: entry}}
 

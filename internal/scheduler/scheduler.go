@@ -1,0 +1,414 @@
+package scheduler
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hanzhad/pr-auto-review/internal/config"
+	"github.com/hanzhad/pr-auto-review/internal/forge"
+	"github.com/hanzhad/pr-auto-review/internal/forge/github"
+	"github.com/hanzhad/pr-auto-review/internal/harness"
+	"github.com/hanzhad/pr-auto-review/internal/harness/factory"
+	"github.com/hanzhad/pr-auto-review/internal/model"
+	"github.com/hanzhad/pr-auto-review/internal/prompt"
+	"github.com/hanzhad/pr-auto-review/internal/review"
+	"github.com/hanzhad/pr-auto-review/internal/secret"
+	trackerfactory "github.com/hanzhad/pr-auto-review/internal/tracker/factory"
+)
+
+type Options struct {
+	Store         secret.Store
+	AvailMemoryMB func() (int, bool)
+	ForgeFactory  func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error)
+	ReviewFunc    func(context.Context, review.RunRequest) (review.RunResult, error)
+}
+type Scheduler struct {
+	opts          Options
+	tickMu        sync.Mutex
+	startedAt     string
+	repos         map[string]*repoState
+	recentResults map[string]model.RecentResult
+}
+type repoState struct {
+	etag, sig string
+	openPRs   []model.PullRequest
+	ciPending map[int]bool
+	prCache   map[int]prEntry
+}
+type prEntry struct {
+	sha  string
+	at   time.Time
+	revs []model.Review
+}
+type reviewJob struct {
+	r   model.RepoConfig
+	idx int
+	pr  model.PullRequest
+	fg  forge.Forge
+}
+type daemonLock struct{ *os.File }
+
+func (l daemonLock) Close() error { return errors.Join(flockUnlock(l.Fd()), l.File.Close()) }
+func New(opts Options) *Scheduler {
+	if opts.AvailMemoryMB == nil {
+		opts.AvailMemoryMB = readProcMemMB
+	}
+	return &Scheduler{opts: opts, startedAt: nowUTC(), repos: map[string]*repoState{}, recentResults: map[string]model.RecentResult{}}
+}
+func AcquireDaemonLock(rtDir string) (io.Closer, error) {
+	if err := secret.EnsureRuntimeDir(rtDir); err != nil {
+		return nil, err
+	}
+	return tryLock(rtDir, os.O_CREATE|os.O_RDWR)
+}
+func ReadStatus(rtDir string) (model.StatusSnapshot, error) {
+	out := model.StatusSnapshot{Phase: "stopped", Active: []model.ActiveReview{}, Queued: []model.QueuedPR{}}
+	if info, err := os.Lstat(rtDir); strings.TrimSpace(rtDir) == "" || (err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.IsDir())) || (err != nil && !errors.Is(err, os.ErrNotExist)) {
+		return out, cmp.Or(err, errors.New("invalid runtime_dir"))
+	}
+	p := filepath.Join(rtDir, "status.json")
+	if err := checkReg(p); err != nil {
+		return out, err
+	}
+	if data, err := os.ReadFile(p); errors.Is(err, os.ErrNotExist) {
+		return out, nil
+	} else if err != nil || json.Unmarshal(data, &out) != nil {
+		return out, cmp.Or(err, errors.New("invalid status.json"))
+	}
+	if l, err := tryLock(rtDir, os.O_RDWR); err == nil {
+		_ = l.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return out, nil
+	}
+	out.Phase, out.Active = "stopped", []model.ActiveReview{}
+	return out, nil
+}
+func (s *Scheduler) InvalidateETags() {
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
+	for _, rc := range s.repos {
+		if rc != nil {
+			rc.etag = ""
+		}
+	}
+}
+func (s *Scheduler) Tick(ctx context.Context, cfg model.Config) (model.StatusSnapshot, error) {
+	ctx = cmp.Or(ctx, context.Background())
+	s.tickMu.Lock()
+	defer s.tickMu.Unlock()
+	rtDir := cmp.Or(cfg.Secrets.RuntimeDir, config.DefaultRuntimeDir())
+	if err := secret.EnsureRuntimeDir(rtDir); err != nil {
+		return model.StatusSnapshot{}, err
+	}
+	sc, conc := harness.ScrubberOf(s.opts.Store), cmp.Or(cfg.Concurrency, 2)
+	iv, _ := time.ParseDuration(cfg.Interval)
+	snap := model.StatusSnapshot{Phase: "idle", Active: []model.ActiveReview{}, Queued: []model.QueuedPR{}, IntervalS: max(1, int(cmp.Or(iv, 180*time.Second)/time.Second)), StartedAt: s.startedAt, LastTickAt: nowUTC(), TickErrors: map[string]model.TickError{}, RecentResults: maps.Clone(s.recentResults)}
+	enabled := slices.DeleteFunc(slices.Clone(cfg.Repos), func(r model.RepoConfig) bool { return r.Paused })
+	if len(enabled) == 0 {
+		return snap, writeJSON(rtDir, "status.json", snap)
+	}
+	snap.Phase = "running"
+	cursor, cp := -1, filepath.Join(rtDir, "cursor")
+	if b, err := os.ReadFile(cp); err == nil && checkReg(cp) == nil {
+		if n, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil && n >= 0 {
+			cursor = n
+		}
+	}
+	startIdx, selected := (cursor+1)%len(enabled), []reviewJob(nil)
+	for off := range enabled {
+		idx := (startIdx + off) % len(enabled)
+		jobs, rl, err := s.pollRepo(ctx, cfg, rtDir, enabled[idx], idx)
+		snap.RateLimit = cmp.Or(rl, snap.RateLimit)
+		if err != nil {
+			snap.TickErrors[enabled[idx].Repo] = model.TickError{ErrorKind: "poll_failed", Reason: sc.Scrub(err.Error()), At: nowUTC()}
+		} else {
+			selected = append(selected, jobs...)
+		}
+	}
+	memCap, keep := conc, min(len(selected), cmp.Or(cfg.SlotsPerTick, conc))
+	if avail, ok := s.opts.AvailMemoryMB(); ok && avail < cfg.MemoryFloorMB {
+		memCap, keep = 0, 0
+	} else if ok {
+		memCap = max(1, (avail-cfg.MemoryFloorMB)/max(1, cfg.ReviewMemoryMB))
+	}
+	for _, q := range selected[keep:] {
+		snap.Queued = append(snap.Queued, model.QueuedPR{Repo: q.r.Repo, PR: q.pr.Number})
+	}
+	cursorIdx := startIdx
+	if selected = selected[:keep]; len(selected) > 0 {
+		cursorIdx = selected[len(selected)-1].idx
+	}
+	if err := writeAtomic(rtDir, "cursor", []byte(strconv.Itoa(cursorIdx)+"\n")); err != nil {
+		return snap, err
+	}
+	sem, mu, wg := make(chan struct{}, max(1, min(conc, memCap, len(selected)))), sync.Mutex{}, sync.WaitGroup{}
+	for _, job := range selected {
+		sem <- struct{}{}
+		wg.Add(1)
+		go s.execJob(ctx, cfg, sc, rtDir, &snap, &mu, sem, &wg, job)
+	}
+	wg.Wait()
+	snap.Phase, snap.Active, snap.RecentResults = "idle", []model.ActiveReview{}, maps.Clone(s.recentResults)
+	return snap, writeJSON(rtDir, "status.json", snap)
+}
+func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string, r model.RepoConfig, idx int) ([]reviewJob, *model.RateLimitInfo, error) {
+	rc := s.repos[strings.ToLower(r.Repo)]
+	if rc == nil {
+		rc = &repoState{ciPending: map[int]bool{}, prCache: map[int]prEntry{}}
+		s.repos[strings.ToLower(r.Repo)] = rc
+	}
+	d := cfg.Defaults
+	fAuth, mod := cmp.Or(r.ForgeAuth, d.ForgeAuth), cmp.Or(r.Model, d.Model)
+	revAll, selfRev, skipBots, ciGate := pickB(r.ReviewAll, d.ReviewAll), pickB(r.SelfReview, d.SelfReview), pickB(r.SkipBots, d.SkipBots), pickB(r.CIGate, d.CIGate == nil || *d.CIGate)
+	skipBr, skipLbl := d.SkipBranches, d.SkipLabels
+	if r.SkipBranches != nil {
+		skipBr = r.SkipBranches
+	}
+	if r.SkipLabels != nil {
+		skipLbl = r.SkipLabels
+	}
+	fg, id, err := forge.Forge(nil), model.Identity{}, error(nil)
+	if s.opts.ForgeFactory != nil {
+		fg, err = s.opts.ForgeFactory(ctx, cfg, r, s.opts.Store)
+	} else if cmp.Or(r.Forge, d.Forge) == "github" && fAuth != "" {
+		fg, err = github.New(cfg.Auth[fAuth], s.opts.Store, nil)
+	} else {
+		err = errors.New("no github forge_auth configured")
+	}
+	if err == nil {
+		id, err = fg.WhoAmI(ctx)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	listOpts := forge.ListOptions{PerPage: 100}
+	if !id.IsApp && !revAll {
+		listOpts.Assignee = id.Login
+	}
+	sig := fmt.Sprintf("%s|%s|%s|%s|%s|%v|%v|%v|%v|%v|%v", r.Repo, fAuth, harness.CredKey(cmp.Or(cfg.Auth[fAuth].TokenSecret, cfg.Auth[fAuth].PrivateKeySecret), s.opts.Store), mod, listOpts.Assignee, revAll, selfRev, skipBots, ciGate, skipBr, skipLbl)
+	if rc.sig != sig {
+		rc.etag, rc.sig = "", sig
+	}
+	res, err := fg.ListOpenPRs(ctx, r.Repo, listOpts, rc.etag)
+	if err != nil {
+		return nil, nil, err
+	}
+	if res.NotModified {
+		for i, p := range rc.openPRs {
+			if rc.ciPending[p.Number] {
+				if fresh, gErr := fg.GetPR(ctx, r.Repo, p.Number); gErr == nil {
+					delete(rc.ciPending, p.Number)
+					rc.openPRs[i] = fresh
+				}
+			}
+		}
+	} else {
+		rc.etag, rc.openPRs = res.ETag, res.PRs
+		maps.DeleteFunc(rc.prCache, func(n int, _ prEntry) bool {
+			return !slices.ContainsFunc(res.PRs, func(p model.PullRequest) bool { return p.Number == n })
+		})
+	}
+	hProf := cmp.Or(cfg.Auth[cmp.Or(r.HarnessAuth, d.HarnessAuth)], model.AuthProfile{Kind: cmp.Or(r.Harness, d.Harness)})
+	hName, modID := cmp.Or(hProf.Kind, r.Harness, d.Harness), mod
+	if h, hErr := factory.New(hProf, s.opts.Store, ""); hErr == nil {
+		hName = h.Name()
+		if rm, rErr := h.ResolveModel(cmp.Or(mod, h.DefaultModel())); rErr == nil {
+			modID = rm.ID
+		}
+	}
+	_, fault, fErr := harness.ActiveFault(rtDir, hName, modID, harness.CredKey(hProf.TokenSecret, s.opts.Store))
+	var jobs []reviewJob
+	for _, pr := range rc.openPRs {
+		if pr.IsDraft || review.MatchesAnyGlob(pr.HeadRef, skipBr) || (skipBots && pr.AuthorIsBot) || (!selfRev && strings.EqualFold(pr.Author, id.Login)) || slices.ContainsFunc(pr.Labels, func(l string) bool {
+			return strings.EqualFold(l, "no-review") || slices.ContainsFunc(skipLbl, func(s string) bool { return strings.EqualFold(l, s) })
+		}) {
+			continue
+		}
+		cached, hasCached := rc.prCache[pr.Number]
+		sameSnap := hasCached && cached.sha == pr.HeadSHA && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
+		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable)) {
+			continue
+		}
+		revs := cached.revs
+		if !sameSnap {
+			if revs, err = fg.ListReviews(ctx, r.Repo, pr.Number); err != nil {
+				return nil, &res.RateLimit, err
+			}
+			rc.prCache[pr.Number] = prEntry{pr.HeadSHA, pr.UpdatedAt, revs}
+		}
+		if reviewed, lastSHA := classifyReviews(revs, id.Login, pr.HeadSHA); reviewed {
+			continue
+		} else if lastSHA != "" {
+			if ok, err := fg.OnlyBaseMergesSince(ctx, r.Repo, pr.BaseRef, lastSHA, pr.HeadSHA); err == nil && ok {
+				continue
+			}
+		}
+		ci, err := fg.GetCIStatus(ctx, r.Repo, pr.HeadSHA)
+		if err != nil {
+			return nil, &res.RateLimit, err
+		}
+		if ci.State == model.CIPending {
+			rc.ciPending[pr.Number] = true
+			continue
+		} else if delete(rc.ciPending, pr.Number); (ci.State == model.CIFailed && ciGate) || (fErr == nil && fault) {
+			continue
+		}
+		jobs = append(jobs, reviewJob{r, idx, pr, fg})
+	}
+	return jobs, &res.RateLimit, nil
+}
+func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Scrubber, rtDir string, snap *model.StatusSnapshot, mu *sync.Mutex, sem chan struct{}, wg *sync.WaitGroup, job reviewJob) {
+	defer func() { <-sem; wg.Done() }()
+	to, _ := time.ParseDuration(cfg.Defaults.Timeout)
+	to = cmp.Or(to, 900*time.Second)
+	key := fmt.Sprintf("%s#%d", job.r.Repo, job.pr.Number)
+	mu.Lock()
+	snap.Active = append(snap.Active, model.ActiveReview{Repo: job.r.Repo, PR: job.pr.Number, SHA: job.pr.HeadSHA, Model: cmp.Or(job.r.Model, cfg.Defaults.Model), StartedAt: nowUTC(), TimeoutS: int(to / time.Second)})
+	_ = writeJSON(rtDir, "status.json", *snap)
+	mu.Unlock()
+	res, err := review.RunResult{}, error(nil)
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				err = fmt.Errorf("worker panic: %v", r)
+			}
+		}()
+		runCtx, cancel := context.WithTimeout(ctx, 4*to)
+		defer cancel()
+		req := review.RunRequest{Repo: job.r.Repo, PR: job.pr.Number, Config: cfg, Store: s.opts.Store, Forge: job.fg}
+		if s.opts.ReviewFunc != nil {
+			res, err = s.opts.ReviewFunc(runCtx, req)
+		} else {
+			if tr, tAuth := cmp.Or(job.r.Tracker, cfg.Defaults.Tracker), cmp.Or(job.r.TrackerAuth, cfg.Defaults.TrackerAuth); tAuth != "" || tr == "github-issues" {
+				if tAuth = cmp.Or(tAuth, cmp.Or(job.r.ForgeAuth, cfg.Defaults.ForgeAuth)); tAuth != "" {
+					req.Tracker, err = trackerfactory.New(tr, cfg.Auth[tAuth], s.opts.Store, nil)
+				}
+			}
+			if err == nil {
+				if req.Harness, err = factory.New(cmp.Or(cfg.Auth[cmp.Or(job.r.HarnessAuth, cfg.Defaults.HarnessAuth)], model.AuthProfile{Kind: cmp.Or(job.r.Harness, cfg.Defaults.Harness)}), s.opts.Store, ""); err == nil {
+					res, err = review.Run(runCtx, req)
+				}
+			}
+		}
+	}()
+	mu.Lock()
+	defer mu.Unlock()
+	snap.Active = slices.DeleteFunc(snap.Active, func(a model.ActiveReview) bool { return a.Repo == job.r.Repo && a.PR == job.pr.Number })
+	rr := model.RecentResult{SHA: job.pr.HeadSHA, Attempts: 1, At: nowUTC(), Result: cmp.Or(string(res.Verdict.Kind), "clean")}
+	if prev := s.recentResults[key]; prev.SHA == job.pr.HeadSHA {
+		rr.Attempts = prev.Attempts + 1
+	}
+	if err != nil {
+		rr.Result, rr.Reason, rr.ErrorKind, rr.Retryable = "error", sc.Scrub(err.Error()), "review_failed", true
+		if subErr := (*forge.SubmitError)(nil); errors.Is(err, review.ErrMalformedVerdict) {
+			rr.Result, rr.ErrorKind, rr.Retryable = "malformed_verdict", "malformed_verdict", rr.Attempts < 2
+		} else if errors.As(err, &subErr) {
+			if rr.ErrorKind, rr.Retryable = subErr.Kind, subErr.Retryable; subErr.HTTPStatus > 0 {
+				rr.HTTPStatus = &subErr.HTTPStatus
+			}
+		} else if strings.HasPrefix(rr.Reason, "worker panic:") {
+			rr.ErrorKind = "panic"
+		}
+	}
+	if s.recentResults[key] = rr; len(s.recentResults) > 500 {
+		for k := range s.recentResults {
+			delete(s.recentResults, k)
+			break
+		}
+	}
+	snap.RecentResults, snap.LastRepo, snap.LastPR, snap.Result, snap.FinishedAt = maps.Clone(s.recentResults), job.r.Repo, job.pr.Number, rr.Result, rr.At
+	_ = writeJSON(rtDir, "status.json", *snap)
+}
+func pickB(p *bool, v bool) bool {
+	if p != nil {
+		return *p
+	}
+	return v
+}
+func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
+func classifyReviews(reviews []model.Review, login, headSHA string) (bool, string) {
+	lastSHA := ""
+	for i := len(reviews) - 1; i >= 0; i-- {
+		rv, sha := reviews[i], reviews[i].CommitID
+		if !strings.EqualFold(rv.Author, login) || strings.EqualFold(rv.State, "DISMISSED") {
+			continue
+		}
+		if mark, err := prompt.ParseMachineMark(rv.Body); (err == nil && (mark.Verdict == string(model.VerdictMalformed) || (sha != "" && mark.SHA != "" && mark.SHA != sha))) || (err != nil && !prompt.IsAutomatedReview(rv.Body)) {
+			continue
+		} else if err == nil {
+			sha = cmp.Or(sha, mark.SHA)
+		}
+		if sha != "" && sha == headSHA {
+			return true, sha
+		}
+		lastSHA = cmp.Or(lastSHA, sha)
+	}
+	return false, lastSHA
+}
+func tryLock(rtDir string, flags int) (io.Closer, error) {
+	p := filepath.Join(rtDir, "daemon.lock")
+	if err := checkReg(p); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(p, flags, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err = flockTryEx(f.Fd()); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("daemon lock held: %w", err)
+	}
+	return daemonLock{f}, nil
+}
+func writeJSON(dir, name string, v any) error {
+	b, err := json.Marshal(v)
+	return cmp.Or(err, writeAtomic(dir, name, append(b, '\n')))
+}
+func writeAtomic(dir, name string, data []byte) error {
+	target := filepath.Join(dir, name)
+	if err := checkReg(target); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+name+".*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(data); err == nil {
+		if err = cmp.Or(tmp.Chmod(0o600), tmp.Close()); err == nil {
+			return os.Rename(tmp.Name(), target)
+		}
+	}
+	_ = tmp.Close()
+	return err
+}
+func checkReg(p string) error {
+	if info, err := os.Lstat(p); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+		return fmt.Errorf("%q must be a regular non-symlink file", filepath.Base(p))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+func readProcMemMB() (int, bool) {
+	b, _ := os.ReadFile("/proc/meminfo")
+	if _, s, ok := strings.Cut("\n"+string(b), "\nMemAvailable:"); ok {
+		if line, _, _ := strings.Cut(s, "\n"); len(strings.Fields(line)) > 0 {
+			kb, err := strconv.Atoi(strings.Fields(line)[0])
+			return kb / 1024, err == nil && kb >= 0
+		}
+	}
+	return 0, false
+}

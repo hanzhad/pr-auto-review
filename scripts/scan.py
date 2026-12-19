@@ -113,10 +113,25 @@ def categories(line, deny):
 
 
 TRAILER_RE = re.compile(r"^[A-Za-z][A-Za-z-]*:\s")
+COAUTHOR_TRAILER_RE = re.compile(
+    r"^Co-authored-by:\s+[^<>]*<(" + EMAIL_RE.pattern + r")>\s*$",
+    re.IGNORECASE,
+)
 
 
 def drop_allowed_emails(line):
-    """Blank out allow-listed addresses so the deny list does not see them."""
+    """Blank out allow-listed addresses so the deny list does not see them.
+
+    For a Co-authored-by trailer carrying only allow-listed addresses, drop the
+    display name too so it matches %ae/%ce semantics in scan_history.
+    """
+    match = COAUTHOR_TRAILER_RE.match(line)
+    if (
+        match
+        and email_allowed(match.group(1))
+        and all(email_allowed(m.group(0)) for m in EMAIL_RE.finditer(line))
+    ):
+        return ""
     return EMAIL_RE.sub(
         lambda m: "" if email_allowed(m.group(0)) else m.group(0), line
     )

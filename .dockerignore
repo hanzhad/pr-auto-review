@@ -1,0 +1,7 @@
+.git
+.github
+bin
+dist
+*.test
+coverage.out
+__pycache__

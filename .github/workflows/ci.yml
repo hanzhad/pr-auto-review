@@ -3,7 +3,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, v2]
   workflow_dispatch:
 
 concurrency:
@@ -14,42 +14,36 @@ permissions:
   contents: read
 
 jobs:
-  lint:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.24'
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test -race ./...
+      - name: Cross-compile
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./dist/auto-review-linux-amd64 ./cmd/auto-review
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o ./dist/auto-review-linux-arm64 ./cmd/auto-review
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o ./dist/auto-review-darwin-arm64 ./cmd/auto-review
+      - name: Compiled-binary smoke tests
+        run: AUTO_REVIEW_SMOKE_BIN="$PWD/dist/auto-review-linux-amd64" go test -race ./cmd/auto-review
+
+  python:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Lint
+      - name: Compile and test Python scripts
         run: |
-          shellcheck -S error bin/auto-review lib/*.sh auto-review.sh entrypoint.sh sync-tokens.sh unlock-token.sh tests/*.sh
-          python3 scripts/scan.py --tree .
-          python3 -m compileall -q scripts mcp tests
-
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run unit tests
-        run: python3 -m unittest discover -s tests -v
-      - name: Run diff-budget tests
-        run: bash tests/test-auto-review-diff-budget.sh
-      - name: Run registry-settings tests
-        run: bash tests/test-auto-review-registry-settings.sh
-      - name: Run harness-models tests
-        run: bash tests/test-auto-review-harness-models.sh
-      - name: Run credentials-isolation tests
-        run: bash tests/test-auto-review-credentials-isolation.sh
-      - name: Run daemon-tick tests
-        run: bash tests/test-auto-review-daemon-tick.sh
-
-  docker-isolation:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Run reviewer isolation docker tests
-        run: RUN_DOCKER_TESTS=1 bash tests/test-auto-review-reviewer-isolation-docker.sh
+          python3 -m compileall -q scripts tests
+          python3 -m unittest discover -s tests -v
 
   scan:
     runs-on: ubuntu-latest
@@ -75,3 +69,94 @@ jobs:
           else
             python3 scripts/scan.py --history
           fi
+
+  docker-isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Detect non-doc changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          run="true"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ]; then
+            if git fetch --no-tags --depth=1 origin "$BASE_SHA" >/dev/null 2>&1; then
+              if ! git merge-base HEAD "$BASE_SHA" >/dev/null 2>&1; then
+                git fetch --no-tags --deepen=50 origin HEAD "$BASE_SHA" >/dev/null 2>&1 || true
+              fi
+              if mb=$(git merge-base HEAD "$BASE_SHA" 2>/dev/null) && changed=$(git diff --name-only "$mb" HEAD 2>/dev/null) && [ -n "$changed" ]; then
+                if ! printf '%s\n' "$changed" | grep -qvE '^(docs/.*|.*\.md|\.delivery-gate/.*|\.agents/.*)$'; then
+                  run="false"
+                fi
+              fi
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: Skip docs-only PR
+        if: steps.changes.outputs.run != 'true'
+        run: echo "Skipping docker-isolation for docs-only PR"
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        if: steps.changes.outputs.run == 'true'
+        with:
+          go-version: '1.24'
+      - name: Build hardened image and privdrop test binary
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          mkdir -p dist
+          docker build -t pr-auto-review:ci .
+          CGO_ENABLED=0 go test -c -o dist/privdrop.test ./cmd/auto-review
+          chmod 0755 dist/privdrop.test
+      - name: Verify docker.sock absence, container probe, and privdrop caps
+        if: steps.changes.outputs.run == 'true'
+        run: |
+          docker run --rm --init --read-only \
+            --security-opt=no-new-privileges \
+            --cap-drop=ALL \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --tmpfs /run/auto-review:rw,size=32m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,size=128m,mode=1777 \
+            --tmpfs /home/reviewer:rw,size=512m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /home/rv:rw,size=512m,mode=0700,uid=10002,gid=10002 \
+            --tmpfs /var/lib/auto-review:rw,size=64m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /var/cache/auto-review-material:rw,size=64m,mode=0755,uid=10001,gid=10001 \
+            --entrypoint /bin/sh \
+            pr-auto-review:ci -c 'test ! -e /var/run/docker.sock'
+          set +e
+          probe_out=$(docker run --rm --init --read-only \
+            --security-opt=no-new-privileges \
+            --cap-drop=ALL \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --tmpfs /run/auto-review:rw,size=32m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,size=128m,mode=1777 \
+            --tmpfs /home/reviewer:rw,size=512m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /home/rv:rw,size=512m,mode=0700,uid=10002,gid=10002 \
+            --tmpfs /var/lib/auto-review:rw,size=64m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /var/cache/auto-review-material:rw,size=64m,mode=0755,uid=10001,gid=10001 \
+            pr-auto-review:ci probe --json 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "$probe_out"
+          test "$rc" -eq 0
+          printf '%s\n' "$probe_out" | python3 -c 'import json, sys; d = json.load(sys.stdin); assert d.get("ok") and d.get("sandbox_ok") and d.get("sandbox_mode") == "container_uid_10002", d'
+          docker run --rm --init --read-only \
+            --security-opt=no-new-privileges \
+            --cap-drop=ALL \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --tmpfs /run/auto-review:rw,size=32m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /tmp:rw,size=128m,mode=1777 \
+            --tmpfs /home/reviewer:rw,size=512m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /home/rv:rw,size=512m,mode=0700,uid=10002,gid=10002 \
+            --tmpfs /var/lib/auto-review:rw,size=64m,mode=0700,uid=10001,gid=10001 \
+            --tmpfs /var/cache/auto-review-material:rw,size=64m,mode=0755,uid=10001,gid=10001 \
+            -e AUTO_REVIEW_SMOKE_BIN=/usr/local/bin/auto-review \
+            -e GO_WANT_PRIVDROP_HELPER=1 \
+            -v "$PWD/dist/privdrop.test:/usr/local/bin/privdrop.test:ro" \
+            --entrypoint /usr/local/bin/privdrop.test \
+            pr-auto-review:ci -test.v -test.run '^TestDropToGateUIDSubprocess$'
