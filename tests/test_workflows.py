@@ -3,17 +3,14 @@
 
 from __future__ import annotations
 
-import importlib.util
 import re
 import unittest
 from pathlib import Path
-from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 CI_WORKFLOW = WORKFLOWS_DIR / "ci.yml"
 RELEASE_WORKFLOW = WORKFLOWS_DIR / "release.yml"
-SCAN_PATH = REPO_ROOT / "scripts" / "scan.py"
 
 USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"\s#]+)['\"]?")
 PINNED_SHA_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -34,38 +31,8 @@ def _read_clean_text(path: Path) -> str:
     return raw.decode("utf-8", errors="strict")
 
 
-def _load_scan_module() -> Any:
-    spec = importlib.util.spec_from_file_location("scan", SCAN_PATH)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _extract_jobs(workflow_text: str) -> dict[str, str]:
-    jobs: dict[str, list[str]] = {}
-    in_jobs = False
-    current_job = ""
-    for line in workflow_text.splitlines():
-        if re.match(r"^jobs:\s*(?:#.*)?$", line):
-            in_jobs = True
-            current_job = ""
-            continue
-        if in_jobs and line and not line[0].isspace() and not line.startswith("#"):
-            break
-        if not in_jobs:
-            continue
-        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", line)
-        if match:
-            current_job = match.group(1)
-            jobs[current_job] = [line]
-        elif current_job:
-            jobs[current_job].append(line)
-    return {name: "\n".join(lines) for name, lines in jobs.items()}
-
-
 class WorkflowPinningAndSafetyTests(unittest.TestCase):
-    def test_all_workflows_pinned_to_40_char_sha_and_scan_clean(self) -> None:
+    def test_all_workflows_pinned_to_40_char_sha(self) -> None:
         self.assertTrue(CI_WORKFLOW.is_file(), ".github/workflows/ci.yml missing")
         self.assertTrue(RELEASE_WORKFLOW.is_file(), ".github/workflows/release.yml missing")
 
@@ -73,10 +40,6 @@ class WorkflowPinningAndSafetyTests(unittest.TestCase):
             list(WORKFLOWS_DIR.glob("*.yml")) + list(WORKFLOWS_DIR.glob("*.yaml"))
         )
         self.assertTrue(workflow_files, "no workflow files found")
-
-        scan = _load_scan_module()
-        findings = scan.scan_tree(str(REPO_ROOT), [])
-        self.assertEqual(findings, [], f"scan.py findings across repo: {findings}")
 
         for wf in workflow_files:
             text = _read_clean_text(wf)
@@ -127,6 +90,54 @@ class CIWorkflowTests(unittest.TestCase):
             docker_job,
             r"(?:-v|--volume|--mount)[^\n]*/var/run/docker\.sock",
         )
+
+    def test_ci_go_runs_smoke_suite_and_docker_gates_with_privdrop(self) -> None:
+        text = _read_clean_text(CI_WORKFLOW)
+        jobs = _extract_jobs(text)
+
+        go_job = jobs["go"]
+        self.assertRegex(go_job, r"\bgo\s+vet\s+\./\.\.\.")
+        self.assertRegex(go_job, r"\bgo\s+test\s+-race\s+\./\.\.\.")
+        self.assertIn("CGO_ENABLED=0", go_job)
+        for token in ("linux", "darwin", "amd64", "arm64", "./cmd/auto-review"):
+            self.assertIn(token, go_job, f"go job missing cross-build token {token!r}")
+        self.assertRegex(
+            go_job,
+            r"AUTO_REVIEW_SMOKE_BIN=[^\n]*auto-review-linux-amd64[^\n]*\bgo\s+test\s+-race\s+\./cmd/auto-review\b",
+        )
+
+        docker_job = jobs["docker-isolation"]
+        self.assertIn("git merge-base", docker_job)
+        self.assertIn("git diff --name-only", docker_job)
+        self.assertIn("github.event_name", docker_job)
+        self.assertIn('run="true"', docker_job)
+        self.assertIn("docs/.*", docker_job)
+        self.assertIn("AUTO_REVIEW_SMOKE_BIN=/usr/local/bin/auto-review", docker_job)
+        self.assertIn("GO_WANT_PRIVDROP_HELPER=1", docker_job)
+        self.assertIn("TestDropToGateUIDSubprocess", docker_job)
+        self.assertRegex(docker_job, r"\bgo\s+test\s+-c\b[^\n]*\./cmd/auto-review")
+
+
+def _extract_jobs(workflow_text: str) -> dict[str, str]:
+    jobs: dict[str, list[str]] = {}
+    in_jobs = False
+    current_job = ""
+    for line in workflow_text.splitlines():
+        if re.match(r"^jobs:\s*(?:#.*)?$", line):
+            in_jobs = True
+            current_job = ""
+            continue
+        if in_jobs and line and not line[0].isspace() and not line.startswith("#"):
+            break
+        if not in_jobs:
+            continue
+        match = re.match(r"^  ([A-Za-z0-9_-]+):\s*(?:#.*)?$", line)
+        if match:
+            current_job = match.group(1)
+            jobs[current_job] = [line]
+        elif current_job:
+            jobs[current_job].append(line)
+    return {name: "\n".join(lines) for name, lines in jobs.items()}
 
 
 def _extract_top_block(workflow_text: str, key: str) -> str:
@@ -209,6 +220,33 @@ class ReleaseWorkflowTests(unittest.TestCase):
             "gh release" in text or "action-gh-release" in text,
             "release.yml must attach release assets via gh release or action-gh-release",
         )
+
+    def test_release_workflow_has_readonly_verify_gate(self) -> None:
+        text = _read_clean_text(RELEASE_WORKFLOW)
+        jobs = _extract_jobs(text)
+        self.assertIn("verify", jobs, "release.yml missing verify job")
+
+        verify_job = jobs["verify"]
+        self.assertRegex(verify_job, r"(?m)^\s+permissions:\s*\n\s+contents:\s*read\b")
+        self.assertNotIn("write", verify_job)
+        self.assertIn("scripts/scan.py --tree .", verify_job)
+        self.assertRegex(verify_job, r"\bpython3\s+-m\s+unittest\s+discover\s+-s\s+tests\s+-v\b")
+        self.assertRegex(verify_job, r"\bgo\s+vet\s+\./\.\.\.")
+        self.assertRegex(verify_job, r"\bgo\s+test\s+-race\s+\./\.\.\.")
+        self.assertIn("CGO_ENABLED=0", verify_job)
+        self.assertIn("auto-review-linux-amd64", verify_job)
+        self.assertRegex(
+            verify_job,
+            r"AUTO_REVIEW_SMOKE_BIN=[^\n]*auto-review-linux-amd64[^\n]*\bgo\s+test\s+-race\s+\./cmd/auto-review\b",
+        )
+
+        for publish_job in ("release", "container"):
+            self.assertIn(publish_job, jobs, f"release.yml missing {publish_job!r} job")
+            self.assertRegex(
+                jobs[publish_job],
+                r"(?m)^\s+needs:\s*(?:verify|\[\s*verify\s*\])\s*$",
+                f"{publish_job} job must declare needs: verify",
+            )
 
 
 if __name__ == "__main__":

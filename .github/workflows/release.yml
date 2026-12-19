@@ -10,7 +10,31 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: '1.24'
+      - name: Scan tree and run Python tests
+        run: |
+          python3 scripts/scan.py --tree .
+          python3 -m compileall -q scripts tests
+          python3 -m unittest discover -s tests -v
+      - name: Vet, test, and run compiled-binary smoke suite
+        run: |
+          go vet ./...
+          go test -race ./...
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./dist/auto-review-linux-amd64 ./cmd/auto-review
+          AUTO_REVIEW_SMOKE_BIN="$PWD/dist/auto-review-linux-amd64" go test -race ./cmd/auto-review
+
   release:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -46,6 +70,7 @@ jobs:
           fi
 
   container:
+    needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
