@@ -16,8 +16,8 @@ import (
 
 type ResolvedModel struct{ Alias, ID, Effort string }
 type InvocationRequest struct {
-	Model                            ResolvedModel
-	Task, Guidance, WorkDir, HomeDir string
+	Model                                        ResolvedModel
+	Task, Guidance, WorkDir, HomeDir, RuntimeDir string
 }
 type SeedFile = sandbox.SeedFile
 type InvocationSpec struct {
@@ -114,7 +114,7 @@ func ExecuteJSON(ctx context.Context, name string, store secret.Store, tokenSecr
 	if err != nil {
 		return sandbox.RunResult{}, tok, err
 	}
-	res, runErr := runner.Run(ctx, sandbox.RunRequest{WorkDir: req.WorkDir, MaterialDir: req.WorkDir, HomeDir: req.HomeDir, Binary: spec.Binary, Args: spec.Args, ExtraEnv: spec.ExtraEnv, StripEnv: spec.StripEnv, SeedFiles: spec.SeedFiles, HarvestFiles: spec.HarvestFiles, HarvestMaxBytes: spec.HarvestMaxBytes})
+	res, runErr := runner.Run(ctx, sandbox.RunRequest{WorkDir: req.WorkDir, MaterialDir: req.WorkDir, HomeDir: req.HomeDir, RuntimeDir: req.RuntimeDir, Binary: spec.Binary, Args: spec.Args, ExtraEnv: spec.ExtraEnv, StripEnv: spec.StripEnv, SeedFiles: spec.SeedFiles, HarvestFiles: spec.HarvestFiles, HarvestMaxBytes: spec.HarvestMaxBytes})
 	uErr := json.Unmarshal(res.Stdout, envOut)
 	if uErr == nil && isFault() {
 		return res, tok, fmt.Errorf("%w: %s", model.ErrAuthFault, extract(res.Stdout, res.Stderr))

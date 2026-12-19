@@ -15,6 +15,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
 type FetchPROptions struct {
@@ -510,7 +512,7 @@ func runGit(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, secret.NewScrubber().Scrub(strings.TrimSpace(stderr.String())))
 	}
 	return stdout.String(), nil
 }
@@ -551,7 +553,7 @@ func runGitWithAskPass(ctx context.Context, dir, token string, args ...string) e
 		if token != "" {
 			msg = strings.ReplaceAll(msg, token, "[REDACTED]")
 		}
-		return fmt.Errorf("git %s: %w (%s)", args[0], err, msg)
+		return fmt.Errorf("git %s: %w (%s)", args[0], err, secret.NewScrubber().Scrub(msg))
 	}
 	return nil
 }
