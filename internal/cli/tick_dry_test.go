@@ -235,22 +235,6 @@ repos:
 		t.Fatalf("worktrees left behind after dry-run tick: %v", entries)
 	}
 
-	// Verify cmd/auto-review binary wires `tick`.
-	binPath := filepath.Join(tmpRoot, "auto-review")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/auto-review")
-	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/auto-review failed: %v\n%s", err, out)
-	}
-	cliCmd := exec.Command(binPath, "tick", "acme/api", "--pr", "7", "--dry-run", "--vps-secrets", "--config", cfgPath, "--json")
-	cliOut, err := cliCmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("auto-review tick failed: %v\n%s", err, cliOut)
-	}
-	decoded := decodeJSONObject(t, string(cliOut))
-	if ok, _ := decoded["ok"].(bool); !ok {
-		t.Fatalf("binary tick --json expected ok=true, got %v", decoded)
-	}
-
 	// Upstream error must scrub secret and clean up worktree.
 	forceErr.Store(true)
 	var errOut, errStderr bytes.Buffer

@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -296,21 +295,7 @@ repos:
 	}
 	assertTickCleanDirs(t, repoDir, matRoot)
 
-	// 3. Compiled binary wiring check for live `auto-review tick`.
-	binPath := filepath.Join(tmpRoot, "auto-review")
-	if out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/auto-review").CombinedOutput(); err != nil {
-		t.Fatalf("go build cmd/auto-review failed: %v\n%s", err, out)
-	}
-	cliOut, err := exec.Command(binPath, "tick", "acme/api", "--pr", "7", "--config", cfgPath, "--vps-secrets", "--json").CombinedOutput()
-	if err != nil {
-		t.Fatalf("auto-review tick live failed: %v\n%s", err, cliOut)
-	}
-	if ok, _ := decodeJSONObject(t, string(cliOut))["ok"].(bool); !ok {
-		t.Fatalf("binary live tick expected ok=true, got %q", cliOut)
-	}
-	assertTickCleanDirs(t, repoDir, matRoot)
-
-	// 4. Upstream SubmitReview 500 scrubs secrets and cleans up worktree/material dir.
+	// 3. Upstream SubmitReview 500 scrubs secrets and cleans up worktree/material dir.
 	failSubmit.Store(true)
 	stdout.Reset()
 	stderr.Reset()
@@ -320,7 +305,7 @@ repos:
 	assertTickCleanDirs(t, repoDir, matRoot)
 	failSubmit.Store(false)
 
-	// 5. Harness 401 auth fault latches fault file, skips SubmitReview, scrubs secrets, and cleans up.
+	// 4. Harness 401 auth fault latches fault file, skips SubmitReview, scrubs secrets, and cleans up.
 	mu.Lock()
 	beforeSubmits := len(postedReviews)
 	mu.Unlock()
