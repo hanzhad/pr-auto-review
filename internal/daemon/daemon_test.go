@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -135,6 +136,114 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 		t.Fatalf("daemon.lock not released on shutdown: %v", err)
 	}
 	_ = lock.Close()
+}
+
+func TestDaemonStaleUnixSocketUnlinkAndSymlinkReject(t *testing.T) {
+	t.Run("unlinks_real_stale_unix_socket", func(t *testing.T) {
+		sockBase, err := os.MkdirTemp("", "ar-sock-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp: %v", err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockBase) })
+
+		rtDir := filepath.Join(sockBase, "rt")
+		if err := os.MkdirAll(rtDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		staleSock := filepath.Join(rtDir, "control.sock")
+		ln, err := net.Listen("unix", staleSock)
+		if err != nil {
+			t.Fatalf("net.Listen unix: %v", err)
+		}
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
+		_ = ln.Close()
+		if info, err := os.Lstat(staleSock); err != nil || info.Mode()&os.ModeSocket == 0 {
+			t.Fatalf("expected stale unix socket before Run, info=%v err=%v", info, err)
+		}
+
+		cfgPath := filepath.Join(sockBase, "config.yaml")
+		writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
+
+		evCh := make(chan daemon.Event, 8)
+		d, err := daemon.New(daemon.Options{
+			ConfigPath:     cfgPath,
+			ConfigExplicit: true,
+			RuntimeDir:     rtDir,
+			Store:          secret.NewMemoryStore(),
+			ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+				return newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true}), nil
+			},
+			ReviewFunc: func(context.Context, review.RunRequest) (review.RunResult, error) { return review.RunResult{}, nil },
+			OnEvent: func(ev daemon.Event) {
+				select {
+				case evCh <- ev:
+				default:
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- d.Run(ctx) }()
+		waitForEvent(t, evCh, "daemon.ready", 5*time.Second)
+
+		if _, err := os.Lstat(staleSock); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected stale unix socket unlinked on startup, stat err=%v", err)
+		}
+
+		cancel()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("daemon.Run shutdown error: %v", err)
+		}
+	})
+
+	t.Run("rejects_symlink_control_sock_without_removing", func(t *testing.T) {
+		base := t.TempDir()
+		rtDir := filepath.Join(base, "rt")
+		if err := os.MkdirAll(rtDir, 0o700); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		decoy := filepath.Join(base, "decoy")
+		if err := os.WriteFile(decoy, []byte("keep"), 0o600); err != nil {
+			t.Fatalf("WriteFile decoy: %v", err)
+		}
+		sockPath := filepath.Join(rtDir, "control.sock")
+		if err := os.Symlink(decoy, sockPath); err != nil {
+			t.Fatalf("Symlink: %v", err)
+		}
+
+		cfgPath := filepath.Join(base, "config.yaml")
+		writeTestConfigYAML(t, cfgPath, rtDir, "1h", "sonnet", "acme/api")
+
+		d, err := daemon.New(daemon.Options{
+			ConfigPath:     cfgPath,
+			ConfigExplicit: true,
+			RuntimeDir:     rtDir,
+			Store:          secret.NewMemoryStore(),
+			ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+				return newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true}), nil
+			},
+			ReviewFunc: func(context.Context, review.RunRequest) (review.RunResult, error) { return review.RunResult{}, nil },
+		})
+		if err != nil {
+			t.Fatalf("daemon.New: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := d.Run(ctx); err == nil {
+			t.Fatal("expected daemon.Run to fail when control.sock is a symlink")
+		}
+		info, err := os.Lstat(sockPath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlink control.sock should remain intact on rejection, info=%v err=%v", info, err)
+		}
+	})
 }
 
 func TestDaemonTmpfsSecretHydrationAndSync(t *testing.T) {
