@@ -5,15 +5,10 @@
 - Run the full test suite and the public-safety scan before pushing:
 
   ```bash
-  python3 -m unittest discover -s tests -v
-  bash tests/test-auto-review-diff-budget.sh
-  bash tests/test-auto-review-registry-settings.sh
-  bash tests/test-auto-review-harness-models.sh
-  bash tests/test-auto-review-credentials-isolation.sh
-  bash tests/test-auto-review-daemon-tick.sh
-  RUN_DOCKER_TESTS=1 bash tests/test-auto-review-reviewer-isolation-docker.sh
-  python3 scripts/scan.py --tree .
-  python3 scripts/scan.py --history
+  go vet ./...
+  go test -race ./...
+  go run ./cmd/repo-scan --tree .
+  go run ./cmd/repo-scan --history
   ```
 
 - If you keep a local deny list of private terms, pass `--deny-file` or set `SCAN_DENY_FILE`.

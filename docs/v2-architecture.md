@@ -123,4 +123,4 @@ Every section in `docs/v2-requirements.md` maps to Go packages, container artifa
 | 4.2 Scheduler | `ETag`, round-robin, bounded pool, timeouts, error isolation, `head_sha`, CI, `no-review` | `internal/scheduler`, `internal/review`, `internal/diff` | Concurrent `ETag` 304, timeout, dedup tests |
 | 5.1 CLI `--json` | Deterministic `--json` across `daemon`, `tick`, `status`, `health`, `check`, `repo`, `secret`, `probe` | `internal/cli`, `cmd/auto-review` | Subprocess CLI `--json` contract tests |
 | 5.2 Plugin Skill | Pure-CLI `plugin/` bundle with `--help` self-discovery and CLI-only secret boundaries | `plugin/`, `internal/repotest` | Manifest, removal, and skill tests |
-| 6.1–6.9 Criteria | End-to-end packaging, prompts, adapters, isolation, scheduling, CLI, and plugin gates | All packages above | `go test -race ./...`, `unittest`, `scan.py` |
+| 6.1–6.9 Criteria | End-to-end packaging, prompts, adapters, isolation, scheduling, CLI, and plugin gates | All packages above | `go test -race ./...`, `go run ./cmd/repo-scan` |
