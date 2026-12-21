@@ -239,6 +239,9 @@ func checkRunMeta(v model.Verdict) (conclusion, title string) {
 	case model.VerdictClean:
 		return "success", "No findings"
 	case model.VerdictFindings:
+		if v.NonBlocking {
+			return "neutral", fmt.Sprintf("%d non-blocking finding(s)", v.Findings)
+		}
 		return "failure", fmt.Sprintf("%d finding(s)", v.Findings)
 	default:
 		return "neutral", "Review skipped"

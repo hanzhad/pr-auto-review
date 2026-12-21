@@ -162,6 +162,9 @@ func (f *FakeForge) SubmitReview(_ context.Context, repo string, _ int, req forg
 			return forge.SubmitReviewResult{}, f.SubmitErr
 		}
 		ev := map[model.VerdictKind]string{model.VerdictClean: "APPROVE", model.VerdictFindings: "REQUEST_CHANGES"}[req.Verdict.Kind]
+		if req.Verdict.Kind == model.VerdictFindings && req.Verdict.NonBlocking {
+			ev = "COMMENT"
+		}
 		if ev == "" || (!f.Identity.IsApp && req.PRAuthor != "" && strings.EqualFold(req.PRAuthor, f.Identity.Login)) {
 			ev = "COMMENT"
 		}

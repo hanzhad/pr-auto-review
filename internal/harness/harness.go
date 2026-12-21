@@ -46,8 +46,9 @@ type Harness interface {
 }
 
 var (
-	CommonStripEnv    = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "LINEAR_API_KEY"}
-	findingsVerdictRe = regexp.MustCompile(`^\*\*(\d+)\s+findings?\.\*\*`)
+	CommonStripEnv               = []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "LINEAR_API_KEY"}
+	findingsVerdictRe            = regexp.MustCompile(`^\*\*(\d+)\s+findings?\.\*\*`)
+	nonBlockingFindingsVerdictRe = regexp.MustCompile(`^\*\*(\d+)\s+non-blocking\s+findings?\.\*\*`)
 )
 
 func ParseVerdict(reviewText string) model.Verdict {
@@ -63,6 +64,10 @@ func ParseVerdict(reviewText string) model.Verdict {
 			return model.Verdict{Kind: model.VerdictSkippedLowRisk, Summary: line}
 		} else if strings.HasPrefix(line, "**Skipped") && strings.Contains(low, "generated") {
 			return model.Verdict{Kind: model.VerdictSkippedGenerated, Summary: line}
+		} else if m := nonBlockingFindingsVerdictRe.FindStringSubmatch(line); len(m) == 2 {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
+				return model.Verdict{Kind: model.VerdictFindings, Findings: n, NonBlocking: true, Summary: line}
+			}
 		} else if m := findingsVerdictRe.FindStringSubmatch(line); len(m) == 2 {
 			if n, err := strconv.Atoi(m[1]); err == nil && n > 0 {
 				return model.Verdict{Kind: model.VerdictFindings, Findings: n, Summary: line}

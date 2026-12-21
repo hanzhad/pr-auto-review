@@ -24,9 +24,10 @@ const (
 )
 
 type Verdict struct {
-	Kind     VerdictKind `json:"kind"`
-	Findings int         `json:"findings"`
-	Summary  string      `json:"summary"`
+	Kind        VerdictKind `json:"kind"`
+	Findings    int         `json:"findings"`
+	NonBlocking bool        `json:"non_blocking,omitempty"`
+	Summary     string      `json:"summary"`
 }
 
 type PullRequest struct {
@@ -99,12 +100,13 @@ type RateLimitInfo struct {
 }
 
 type MachineMark struct {
-	Version  int    `json:"v"`
-	Tool     string `json:"tool"`
-	SHA      string `json:"sha"`
-	Verdict  string `json:"verdict"`
-	Findings int    `json:"findings"`
-	TS       int64  `json:"ts"`
+	Version     int    `json:"v"`
+	Tool        string `json:"tool"`
+	SHA         string `json:"sha"`
+	Verdict     string `json:"verdict"`
+	Findings    int    `json:"findings"`
+	NonBlocking bool   `json:"non_blocking,omitempty"`
+	TS          int64  `json:"ts"`
 }
 
 type ActiveReview struct {

@@ -377,3 +377,99 @@ func TestRunLatchesAuthFaultAndScrubs(t *testing.T) {
 	_ = time.Now()
 	assertRunCleanup(t, matRoot, cloneRoot)
 }
+
+func TestRunNonBlockingFindingsAppAndHuman(t *testing.T) {
+	t.Run("github_app_neutral_check_run", func(t *testing.T) {
+		bareDir, headSHA := initReviewBareFixture(t)
+		tmp := t.TempDir()
+		cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
+
+		fg := newReviewFakeForge(model.PullRequest{
+			Number: 7, Title: "Test PR", Author: "pr-author", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
+		})
+		rawReview := strings.Join([]string{
+			"AUTO-REVIEW-BEGIN",
+			"**2 non-blocking findings.** — PR description items only.",
+			"",
+			"1. PR description omits rollout note.",
+			"2. PR description omits test command.",
+		}, "\n")
+		h := &harnesstest.FakeHarness{
+			Out: harness.ReviewOutput{RawResult: rawReview, OutputTokens: 42, CostUSD: 0.01},
+		}
+
+		res, err := review.Run(context.Background(), review.RunRequest{
+			Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
+			Config: baseRunConfig(rtDir, true), Store: secret.NewMemoryStore(), Forge: fg, Harness: h,
+		})
+		if err != nil {
+			t.Fatalf("review.Run(app): %v", err)
+		}
+		if res.Verdict.Kind != model.VerdictFindings || res.Verdict.Findings != 2 || !res.Verdict.NonBlocking {
+			t.Fatalf("Verdict = %+v, want findings=2 non_blocking=true", res.Verdict)
+		}
+		if res.EventPosted != "COMMENT" {
+			t.Fatalf("EventPosted = %q, want COMMENT", res.EventPosted)
+		}
+		if len(fg.Submitted) != 1 || !fg.Submitted[0].Verdict.NonBlocking {
+			t.Fatalf("expected 1 submitted non-blocking review, got %+v", fg.Submitted)
+		}
+		mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
+		if err != nil || mark.Verdict != "findings" || mark.Findings != 2 || !mark.NonBlocking || mark.SHA != headSHA {
+			t.Fatalf("unexpected non-blocking MachineMark: %+v (err=%v)", mark, err)
+		}
+		if !res.CheckRunPosted || res.CheckConclusion != "neutral" {
+			t.Fatalf("CheckRunPosted=%v CheckConclusion=%q, want true/neutral", res.CheckRunPosted, res.CheckConclusion)
+		}
+		if len(fg.CheckRuns) != 1 || fg.CheckRuns[0].Conclusion != "neutral" || fg.CheckRuns[0].Title != "2 non-blocking finding(s)" || fg.CheckRuns[0].HeadSHA != headSHA {
+			t.Fatalf("unexpected CheckRuns: %+v", fg.CheckRuns)
+		}
+		assertRunCleanup(t, matRoot, cloneRoot)
+	})
+
+	t.Run("human_account_comment_without_check_run", func(t *testing.T) {
+		bareDir, headSHA := initReviewBareFixture(t)
+		tmp := t.TempDir()
+		cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
+
+		fg := forgetest.NewFakeForge(model.Identity{Login: "alice", IsApp: false})
+		fg.DefaultCI = model.CISettled
+		fg.PR = model.PullRequest{
+			Number: 7, Title: "Test PR", Author: "bob", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
+		}
+		rawReview := strings.Join([]string{
+			"AUTO-REVIEW-BEGIN",
+			"**1 non-blocking finding.** — PR description missing verification summary.",
+			"",
+			"1. Add verification notes to PR body.",
+		}, "\n")
+		h := &harnesstest.FakeHarness{
+			Out: harness.ReviewOutput{RawResult: rawReview, OutputTokens: 21, CostUSD: 0.01},
+		}
+
+		res, err := review.Run(context.Background(), review.RunRequest{
+			Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
+			Config: baseRunConfig(rtDir, false), Store: secret.NewMemoryStore(), Forge: fg, Harness: h,
+		})
+		if err != nil {
+			t.Fatalf("review.Run(human): %v", err)
+		}
+		if res.Verdict.Kind != model.VerdictFindings || res.Verdict.Findings != 1 || !res.Verdict.NonBlocking {
+			t.Fatalf("Verdict = %+v, want findings=1 non_blocking=true", res.Verdict)
+		}
+		if res.EventPosted != "COMMENT" {
+			t.Fatalf("EventPosted = %q, want COMMENT", res.EventPosted)
+		}
+		if len(fg.Submitted) != 1 || !fg.Submitted[0].Verdict.NonBlocking {
+			t.Fatalf("expected 1 submitted non-blocking review, got %+v", fg.Submitted)
+		}
+		mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
+		if err != nil || mark.Verdict != "findings" || mark.Findings != 1 || !mark.NonBlocking || mark.SHA != headSHA {
+			t.Fatalf("unexpected non-blocking MachineMark: %+v (err=%v)", mark, err)
+		}
+		if res.CheckRunPosted || len(fg.CheckRuns) != 0 {
+			t.Fatalf("expected no check runs for human account, got posted=%v runs=%+v", res.CheckRunPosted, fg.CheckRuns)
+		}
+		assertRunCleanup(t, matRoot, cloneRoot)
+	})
+}

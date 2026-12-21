@@ -151,7 +151,7 @@ func (c *appClient) SubmitReview(ctx context.Context, repo string, pr int, req f
 	if err := validateRepoPR(repo, pr); err != nil {
 		return forge.SubmitReviewResult{}, err
 	}
-	return c.submitReview(ctx, repo, pr, reviewEvent(req.Verdict.Kind), req)
+	return c.submitReview(ctx, repo, pr, reviewEvent(req.Verdict), req)
 }
 
 func (c *appClient) PublishCheckRun(ctx context.Context, repo string, req forge.CheckRunRequest) error {
