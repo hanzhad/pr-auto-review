@@ -1,38 +1,27 @@
 ---
 name: pr-auto-review
-description: Inspect and manage sandboxed pull request reviews through the pr-auto-review MCP server.
+description: Inspect and manage sandboxed pull request reviews through the auto-review CLI.
 ---
 
 # pr-auto-review
 
-Use this skill to inspect daemon state and manage repositories through MCP.
+## Purpose
 
-## Available MCP Tools
+`pr-auto-review` runs automated pull request reviews inside a two-UID sandbox with RAM-only secrets.
 
-### Read-Only (`allow`)
+## When to Use
 
-- `auto_review_status`: Read daemon phase, active reviews, and recent results.
-- `auto_review_list`: List registered repositories and pause states.
-- `auto_review_health`: Check runtime directory, secret readiness, and adapter health.
-- `auto_review_logs`: Tail scrubbed daemon log lines (1 to 200).
+Use this skill when you need to inspect review status, check pull request review state, verify runtime health, manage tracked repositories, or trigger a review pass with the `auto-review` CLI.
 
-### Mutating (`ask`)
+## CLI Self-Discovery
 
-- `auto_review_repo_add`: Register or update a repository in `config.yaml`.
-- `auto_review_repo_pause`: Pause automated reviews for a repository.
-- `auto_review_repo_resume`: Resume automated reviews for a paused repository.
-- `auto_review_tick`: Trigger a review tick with optional bounded `wait`.
+Discover available commands and flags directly from the installed binary instead of relying on hardcoded command lists:
 
-## CLI-Only Security Boundaries
+- Run `auto-review --help` to list top-level commands and global flags.
+- Run `auto-review <command> --help` to inspect subcommands, arguments, and options.
 
-Run secret and daemon lifecycle commands only in an operator terminal:
+## Credential and Safety Boundaries
 
-- `secret set`
-- `secret import`
-- `daemon`
-
-## Workflow
-
-1. Run `auto_review_status`, `auto_review_list`, and `auto_review_health` first.
-2. Confirm with the owner before calling any `ask` tool (`auto_review_repo_add`, `auto_review_repo_pause`, `auto_review_repo_resume`, `auto_review_tick`).
-3. Ask the operator to run `auto-review secret set` or `auto-review secret import` in a terminal if secrets are missing.
+- Keep `secret set`, `secret import`, and `daemon` lifecycle commands in an operator terminal.
+- Never print, log, or request stored secret values.
+- Confirm with the owner before running state-changing repository or review commands.

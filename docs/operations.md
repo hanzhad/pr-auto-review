@@ -102,7 +102,7 @@ auto-review repo resume owner/repo --json
 auto-review repo list --json
 ```
 
-Run manual inspections, scheduling passes, and the MCP server:
+Run manual inspections and scheduling passes:
 
 ```sh
 auto-review daemon --json                # Continuous polling loop (NDJSON events)
@@ -112,13 +112,11 @@ auto-review check owner/repo 12 --json   # Exit 0=reviewed, 2=unreviewed/stale, 
 auto-review status --json                # Daemon phase, active reviews, recent results
 auto-review health --json                # Secret readiness, forge, tracker, harness probes
 auto-review probe --json                 # Prompt, git, and sandbox self-check
-auto-review mcp                          # Built-in stdio JSON-RPC 2.0 MCP server
 ```
 
 ## 5. Logs and Troubleshooting
 
 The daemon writes scrubbed JSON lines to `<runtime_dir>/daemon.log` (rotated at `2 MiB` with one backup file).
-MCP clients can read recent log lines via `auto_review_logs`.
 
 - **`401` or `404` latched harness fault:** `health` reports `faulted=true`. Rotate the token with `secret set` or `secret import`, or switch the configured model in `config.yaml`.
 - **`probe` or `tick` fails with `CAP_SETUID` error inside Docker:** Ensure the container keeps `SETUID` and `SETGID` capabilities, or run `daemon` so CLI commands delegate over `control.sock`.

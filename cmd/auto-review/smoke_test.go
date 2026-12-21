@@ -457,9 +457,9 @@ repos:
 		t.Fatalf("health --vps-secrets ok failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 	var hp struct {
-		OK       bool   `json:"ok"`
-		Mode     string `json:"mode"`
-		Forges   []struct {
+		OK     bool   `json:"ok"`
+		Mode   string `json:"mode"`
+		Forges []struct {
 			Profile string `json:"profile"`
 			OK      bool   `json:"ok"`
 			Login   string `json:"login"`
@@ -486,9 +486,9 @@ repos:
 		t.Fatalf("health --json on upstream 401 exited %d, want 0 (out=%q err=%q)", code, out, errOut)
 	}
 	hp = struct {
-		OK       bool   `json:"ok"`
-		Mode     string `json:"mode"`
-		Forges   []struct {
+		OK     bool   `json:"ok"`
+		Mode   string `json:"mode"`
+		Forges []struct {
 			Profile string `json:"profile"`
 			OK      bool   `json:"ok"`
 			Login   string `json:"login"`
@@ -1021,89 +1021,5 @@ repos:
 	} {
 		code, out, _ = runSmokeCLI(t, tickEnv, "", args...)
 		assertSmokeJSONError(t, code, out)
-	}
-}
-
-func TestSmokeMCPStdioFraming(t *testing.T) {
-	env, rtDir, _, _, _ := smokeEnv(t)
-	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("version: 2\nsecrets:\n  mode: ram\n  runtime_dir: %q\nrepos:\n  - repo: acme/api\n", rtDir)), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
-	}
-
-	// 1. NDJSON stdio session.
-	ndjsonReq := strings.Join([]string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke-ndjson"}}}`,
-		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
-		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"auto_review_status","arguments":{}}}`,
-	}, "\n") + "\n"
-	code, out, errOut := runSmokeCLI(t, env, ndjsonReq, "mcp", "--config", cfgPath, "--runtime-dir", rtDir)
-	if code != 0 {
-		t.Fatalf("mcp NDJSON failed code=%d out=%q err=%q", code, out, errOut)
-	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 NDJSON responses, got %d: %q", len(lines), out)
-	}
-	if !strings.Contains(lines[0], "protocolVersion") || !strings.Contains(lines[1], "auto_review_status") {
-		t.Fatalf("unexpected NDJSON init/tools responses: %v", lines[:2])
-	}
-	var stResp struct {
-		Result struct {
-			StructuredContent struct {
-				OK    bool   `json:"ok"`
-				Phase string `json:"phase"`
-			} `json:"structuredContent"`
-		} `json:"result"`
-	}
-	if err := json.Unmarshal([]byte(lines[2]), &stResp); err != nil || !stResp.Result.StructuredContent.OK || stResp.Result.StructuredContent.Phase != "stopped" {
-		t.Fatalf("unexpected NDJSON auto_review_status response: err=%v raw=%q", err, lines[2])
-	}
-
-	// 2. Content-Length LSP framing.
-	frame := func(s string) string { return fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(s), s) }
-	lspReq := frame(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke-lsp"}}}`) +
-		frame(`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`) +
-		frame(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"auto_review_status","arguments":{}}}`)
-	code, out, errOut = runSmokeCLI(t, env, lspReq, "mcp", "--config", cfgPath, "--runtime-dir", rtDir)
-	if code != 0 {
-		t.Fatalf("mcp LSP failed code=%d out=%q err=%q", code, out, errOut)
-	}
-	br := bufio.NewReader(strings.NewReader(out))
-	for wantID := 1; wantID <= 3; wantID++ {
-		cl := -1
-		for {
-			line, err := br.ReadString('\n')
-			if err != nil {
-				t.Fatalf("read LSP header #%d: %v", wantID, err)
-			}
-			tLine := strings.TrimRight(line, "\r\n")
-			if tLine == "" {
-				break
-			}
-			if k, v, ok := strings.Cut(tLine, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "Content-Length") {
-				cl, _ = strconv.Atoi(strings.TrimSpace(v))
-			}
-		}
-		if cl <= 0 {
-			t.Fatalf("invalid Content-Length %d on frame #%d", cl, wantID)
-		}
-		body := make([]byte, cl)
-		if _, err := io.ReadFull(br, body); err != nil {
-			t.Fatalf("read LSP body #%d: %v", wantID, err)
-		}
-		resp := decodeSmokeJSON(t, string(body))
-		if int(resp["id"].(float64)) != wantID {
-			t.Fatalf("LSP frame #%d got id=%v", wantID, resp["id"])
-		}
-	}
-
-	// 3. --json refusal keeps stdout clean.
-	for _, args := range [][]string{{"mcp", "--json"}, {"mcp", "--json=true"}} {
-		code, out, errOut = runSmokeCLI(t, env, "", args...)
-		if code == 0 || strings.TrimSpace(out) != "" || strings.TrimSpace(errOut) == "" {
-			t.Fatalf("%v expected non-zero + clean stdout + stderr error, got code=%d out=%q err=%q", args, code, out, errOut)
-		}
 	}
 }

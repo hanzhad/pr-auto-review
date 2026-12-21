@@ -1,29 +1,13 @@
 # pr-auto-review Plugin
 
-This plugin connects coding agents to the `auto-review mcp` stdio server.
+This plugin provides the `pr-auto-review` skill for inspecting and managing sandboxed pull request reviews through the `auto-review` CLI.
 
-## Installation
+## Usage
 
-Install locally for Antigravity:
-
-```bash
-python3 scripts/install.py local
-```
-
-Install over SSH for a remote host:
-
-```bash
-python3 scripts/install.py --ssh <host>
-```
-
-Pass `--client claude`, `--client cursor`, or `--client all` to target other MCP clients.
-
-## MCP Tools
-
-- `allow` (read-only): `auto_review_status`, `auto_review_list`, `auto_review_health`, `auto_review_logs`
-- `ask` (state-changing): `auto_review_repo_add`, `auto_review_repo_pause`, `auto_review_repo_resume`, `auto_review_tick`
+Install the `auto-review` binary on your host or target container, then load the `./skills/pr-auto-review` skill.
+Use `auto-review --help` and `auto-review <command> --help` to inspect available commands and flags.
 
 ## CLI-Only Security Boundaries
 
-Secret and daemon lifecycle commands remain CLI-only:
-`secret set`, `secret import`, `daemon`, `token`, `claude-token`, `credential`, `login`.
+Run secret and daemon lifecycle commands only in an operator terminal:
+`secret set`, `secret import`, `daemon`.

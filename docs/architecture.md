@@ -48,4 +48,4 @@ No `get` or `export` command exists.
 ## Configuration, Scheduler, and Control Socket
 
 `config.yaml` uses strict YAML decoding (`KnownFields(true)`) and rejects literal tokens at startup.
-The daemon reloads `config.yaml` on every tick, maintains a persistent round-robin repository cursor, tracks `CIPending` PRs across `304 Not Modified` responses, deduplicates reviews by `head_sha`, and serves authenticated local CLI and `auto-review mcp` requests over `<runtime_dir>/control.sock` (`SO_PEERCRED` / `LOCAL_PEERCRED`).
+The daemon reloads `config.yaml` on every tick, maintains a persistent round-robin repository cursor, tracks `CIPending` PRs across `304 Not Modified` responses, deduplicates reviews by `head_sha`, and serves authenticated local CLI requests over `<runtime_dir>/control.sock` (`SO_PEERCRED` / `LOCAL_PEERCRED`).

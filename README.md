@@ -80,62 +80,19 @@ Run `auto-review help` to list every subcommand. All operational commands accept
 - `auto-review repo <add|pause|resume|list>`: Manage tracked repositories in `config.yaml`.
 - `auto-review secret set <name>`: Store a single secret from `stdin`.
 - `auto-review secret import`: Import multiple secrets from `stdin` (`auto`, `env`, or `json`).
-- `auto-review mcp`: Run the built-in stdio JSON-RPC 2.0 MCP server.
 
-## Platform Support and Installation
+## Platform Support
 
-| Platform | Runtime Mode | MCP Transport | Notes |
-| --- | --- | --- | --- |
-| Linux / VPS | Docker daemon or `bwrap` | Local stdio or SSH | Runs headless with `--json` and `--yes` |
-| macOS | Docker or `sandbox-exec` | Local stdio or SSH | Uses `reviewer.sb` for native runs |
-| Windows | Remote VPS client | `ssh -T -o BatchMode=yes` | Uses `scripts/install.py --ssh <host>` |
-
-Install the plugin bundle and MCP configuration with `scripts/install.py`:
-
-```sh
-# Local machine (Antigravity default)
-python3 scripts/install.py local
-
-# Remote VPS over SSH (Antigravity, Claude Code, or Cursor)
-python3 scripts/install.py --ssh <host> --client all --yes
-```
-
-Pass `--check --json` to detect drift or `--dry-run --json` to preview changes.
-The installer never modifies `config/config.json`.
-
-## MCP Server and Approval Matrix
-
-`auto-review mcp` exposes eight tools over stdio JSON-RPC 2.0.
-Remote clients connect through `ssh -T -o BatchMode=yes <host> auto-review mcp`.
-
-| Tool or Command | Policy | Scope |
+| Platform | Runtime Mode | Notes |
 | --- | --- | --- |
-| `auto_review_status` | `allow` | Read daemon phase, active reviews, and recent results |
-| `auto_review_list` | `allow` | List registered repositories from `config.yaml` |
-| `auto_review_health` | `allow` | Inspect secret readiness, forges, trackers, and harnesses |
-| `auto_review_logs` | `allow` | Tail scrubbed lines from `daemon.log` (up to 200) |
-| `auto_review_repo_add` | `ask` | Add or update a repository entry in `config.yaml` |
-| `auto_review_repo_pause` | `ask` | Pause reviews for a repository |
-| `auto_review_repo_resume` | `ask` | Resume reviews for a paused repository |
-| `auto_review_tick` | `ask` | Trigger one scheduling pass with optional `wait` |
-| `secret set`, `secret import`, `daemon` | `CLI-only` | Secret delivery and daemon lifecycle stay outside MCP |
+| Linux / VPS | Docker daemon or `bwrap` | Runs headless with `--json` output |
+| macOS | Docker or `sandbox-exec` | Uses `reviewer.sb` for native runs |
+| Windows | Remote VPS via SSH | Runs `auto-review` commands on the remote host |
 
-### Client Snippets
+## Plugin Skill
 
-**Antigravity** (`~/.gemini/config/plugins/pr-auto-review/mcp_config.json`), **Claude Code** (`~/.claude.json`), and **Cursor** (`~/.cursor/mcp.json`):
-
-```json
-{
-  "mcpServers": {
-    "pr-auto-review": {
-      "command": "ssh",
-      "args": ["-T", "-o", "BatchMode=yes", "<host>", "auto-review", "mcp"]
-    }
-  }
-}
-```
-
-For local Linux or macOS installs, use `"command": "auto-review"` and `"args": ["mcp"]`.
+The `plugin/` directory provides the `pr-auto-review` agent skill (`./skills/pr-auto-review`).
+Agents discover commands and flags with `auto-review --help` and `auto-review <command> --help`, while `secret set`, `secret import`, and `daemon` stay CLI-only in an operator terminal.
 
 ## Documentation and Verification
 

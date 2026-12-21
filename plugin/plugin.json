@@ -1,8 +1,7 @@
 {
   "name": "pr-auto-review",
   "version": "1.0.0",
-  "description": "Manage and inspect sandboxed pull request reviews through the pr-auto-review MCP server.",
-  "mcpServers": "./mcp_config.json",
+  "description": "Manage and inspect sandboxed pull request reviews through the auto-review CLI.",
   "skills": [
     "./skills/pr-auto-review"
   ]
