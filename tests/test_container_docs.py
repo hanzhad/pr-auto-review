@@ -319,7 +319,6 @@ class DocumentationAlignmentTests(unittest.TestCase):
             "health",
             "check",
             "probe",
-            "mcp",
             "vps",
             "docker",
         ):

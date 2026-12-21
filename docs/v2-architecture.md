@@ -36,7 +36,6 @@ Module `github.com/hanzhad/pr-auto-review` uses Go 1.24, the standard library, `
 | `internal/scheduler` | All | Poll with `ETag`, maintain round-robin order, run bounded workers, write `status.json`. |
 | `internal/daemon` | `linux`, `darwin`, `!linux && !darwin` | Hold `daemon.lock`, reload config per tick, serve `control.sock`, rotate `daemon.log`. |
 | `internal/cli` | All | Implement subcommands, delegate to `control.sock`, and emit deterministic `--json`. |
-| `internal/mcp` | All | Serve stdio JSON-RPC 2.0 MCP tools with strict approval boundaries. |
 
 ## 3. Core Interfaces and Contracts
 
@@ -99,16 +98,12 @@ Startup checks in `cmd/auto-review` abort if `/var/run/docker.sock` exists and d
 - **`internal/scheduler`:** Poll with `If-None-Match` (`ETag`), re-check `CIPending` PRs on `304 Not Modified`, advance a persistent round-robin cursor, bound concurrency, enforce `context.WithTimeout`, isolate worker errors, deduplicate by `head_sha`, enforce `ci_gate`, and skip `no-review` labels.
 - **`internal/daemon`:** Hold `daemon.lock`, reload `config.yaml` per tick, serve `control.sock` (`SO_PEERCRED`/`LOCAL_PEERCRED`), hydrate `MemoryStore` from `TmpfsStore`, and rotate `daemon.log`.
 
-### 3.7 CLI and Built-In Stdio MCP (`internal/cli`, `internal/mcp`)
+### 3.7 CLI and Plugin Skill (`internal/cli`, `plugin/`)
 
 Operational subcommands support deterministic `--json` output and delegate through `control.sock` when the daemon runs:
 `daemon`, `tick`, `status`, `health`, `probe`, `check`, `repo add|pause|resume|list`, `secret set|import`, and `version`.
 
-`auto-review mcp` runs a stdio JSON-RPC 2.0 server with strict approval boundaries:
-
-- **`allow` (`readOnlyHint: true`):** `auto_review_status`, `auto_review_list`, `auto_review_health`, and `auto_review_logs`.
-- **`ask` (`readOnlyHint: false`):** `auto_review_repo_add`, `auto_review_repo_pause`, `auto_review_repo_resume`, and `auto_review_tick`.
-- **CLI-only:** Reject all `secret` or credential tool requests with JSON-RPC `-32602`.
+The `plugin/` bundle provides the `pr-auto-review` skill, which directs agents to discover commands and flags via `auto-review --help` and `auto-review <command> --help` while keeping `secret set`, `secret import`, and `daemon` CLI-only in an operator terminal.
 
 ## 4. Requirement Traceability Matrix
 
@@ -127,5 +122,5 @@ Every section in `docs/v2-requirements.md` maps to Go packages, container artifa
 | 4.1 `config.yaml` | Single YAML; strict validation; `auth` profiles; defaults, overrides, `repo` CLI | `internal/config`, `internal/cli` | Unknown-field, broken-ref, atomic write tests |
 | 4.2 Scheduler | `ETag`, round-robin, bounded pool, timeouts, error isolation, `head_sha`, CI, `no-review` | `internal/scheduler`, `internal/review`, `internal/diff` | Concurrent `ETag` 304, timeout, dedup tests |
 | 5.1 CLI `--json` | Deterministic `--json` across `daemon`, `tick`, `status`, `health`, `check`, `repo`, `secret`, `probe` | `internal/cli`, `cmd/auto-review` | Subprocess CLI `--json` contract tests |
-| 5.2 Stdio MCP | Built-in `auto-review mcp`; 4 `allow` tools, 4 `ask` tools, zero secret tools | `internal/mcp`, `plugin/`, `scripts/install.py` | JSON-RPC framing and boundary tests |
-| 6.1–6.9 Criteria | End-to-end packaging, prompts, adapters, isolation, scheduling, CLI, and MCP gates | All packages above | `go test -race ./...`, `unittest`, `scan.py` |
+| 5.2 Plugin Skill | Pure-CLI `plugin/` bundle with `--help` self-discovery and CLI-only secret boundaries | `plugin/`, `internal/repotest` | Manifest, removal, and skill tests |
+| 6.1–6.9 Criteria | End-to-end packaging, prompts, adapters, isolation, scheduling, CLI, and plugin gates | All packages above | `go test -race ./...`, `unittest`, `scan.py` |
