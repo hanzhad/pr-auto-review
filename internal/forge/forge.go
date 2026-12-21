@@ -37,15 +37,19 @@ type PRListResult struct {
 }
 
 type SubmitReviewRequest struct {
-	CommitID string
-	Body     string
-	Verdict  model.Verdict
-	PRAuthor string
+	CommitID     string
+	Body         string
+	FallbackBody string
+	Verdict      model.Verdict
+	PRAuthor     string
+	Comments     []model.InlineComment
 }
 
 type SubmitReviewResult struct {
-	EventPosted string
-	HTTPStatus  int
+	EventPosted  string
+	HTTPStatus   int
+	InlineCount  int
+	FallbackUsed bool
 }
 
 type CheckRunRequest struct {

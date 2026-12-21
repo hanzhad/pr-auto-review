@@ -170,7 +170,7 @@ func (f *FakeForge) SubmitReview(_ context.Context, repo string, _ int, req forg
 			ev = "COMMENT"
 		}
 		f.Submitted = append(f.Submitted, req)
-		return forge.SubmitReviewResult{EventPosted: ev, HTTPStatus: 200}, nil
+		return forge.SubmitReviewResult{EventPosted: ev, HTTPStatus: 200, InlineCount: len(req.Comments)}, nil
 	})
 }
 

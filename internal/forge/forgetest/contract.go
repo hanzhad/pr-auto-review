@@ -270,7 +270,16 @@ func RunContract(t *testing.T, cfg ContractConfig) {
 	ic, err3 := fg.ListIssueComments(ctx, "acme/api", 7)
 	chk(t, err == nil && err2 == nil && err3 == nil && len(revs) == 2 && revs[1].State == "APPROVED" && len(rc) == 2 && rc[0].Path == "a.go" && len(ic) == 2 && ic[1].Body == "ic2", "reviews/comments failed")
 	res, err := fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{CommitID: "sha7", Body: "ok", Verdict: model.Verdict{Kind: model.VerdictClean}, PRAuthor: "dev"})
-	chk(t, err == nil && res.EventPosted == "APPROVE", "SubmitReview=(%+v,%v)", res, err)
+	chk(t, err == nil && res.EventPosted == "APPROVE" && res.InlineCount == 0 && !res.FallbackUsed, "SubmitReview=(%+v,%v)", res, err)
+	inlRes, err := fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{
+		CommitID:     "sha7",
+		Body:         "summary",
+		FallbackBody: "full",
+		Verdict:      model.Verdict{Kind: model.VerdictFindings, Findings: 1},
+		PRAuthor:     "dev",
+		Comments:     []model.InlineComment{{Path: "a.go", Line: 1, Side: "RIGHT", Body: "`a.go:1` issue."}},
+	})
+	chk(t, err == nil && inlRes.EventPosted == "REQUEST_CHANGES" && inlRes.InlineCount == 1 && !inlRes.FallbackUsed, "SubmitReview(inline)=(%+v,%v)", inlRes, err)
 	if cfg.SupportsSelfPRCommentFallback {
 		sr, err := fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{CommitID: "sha7", Body: "self", Verdict: model.Verdict{Kind: model.VerdictFindings}, PRAuthor: cfg.ExpectedLogin})
 		chk(t, err == nil && sr.EventPosted == "COMMENT", "self-PR fallback=(%+v,%v)", sr, err)

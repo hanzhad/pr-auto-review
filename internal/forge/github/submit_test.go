@@ -431,3 +431,297 @@ func TestSubmitReviewErrorClassificationAndScrubbing(t *testing.T) {
 		}
 	})
 }
+func TestSubmitReviewInlineCommentsAndFallbackAppAndPAT(t *testing.T) {
+	ctx := context.Background()
+	const (
+		currSHA = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+		newSHA  = "ffffffffffffffffffffffffffffffffffffffff"
+	)
+
+	key, pkcs1PEM, _ := generateAppKeys(t)
+	instTok := syntheticInstToken("InlApp4411")
+	patTok := syntheticPAT("InlPat5522")
+
+	type serverMode struct {
+		statuses     []int
+		headers      map[string]string
+		upstreamHead string
+	}
+
+	newHarness := func(t *testing.T) (*httptest.Server, []struct {
+		name string
+		fg   forge.Forge
+	}, func(serverMode), func() []map[string]any) {
+		t.Helper()
+		var mu sync.Mutex
+		var mode serverMode
+		var posts []map[string]any
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/app":
+				now := time.Now()
+				verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "slug": "review-bot"})
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/84/access_tokens":
+				now := time.Now()
+				verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token":      instTok,
+					"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/user":
+				if r.Header.Get("Authorization") != "Bearer "+patTok {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"login":"alice","type":"User"}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/api/pulls/7":
+				mu.Lock()
+				head := mode.upstreamHead
+				mu.Unlock()
+				_, _ = w.Write([]byte(`{"number":7,"title":"T","user":{"login":"bob"},"head":{"sha":"` + head + `","ref":"f"},"base":{"ref":"v2"}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/api/pulls/7/reviews":
+				auth := r.Header.Get("Authorization")
+				if auth != "Bearer "+instTok && auth != "Bearer "+patTok {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				var raw map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				idx := len(posts)
+				posts = append(posts, raw)
+				st := http.StatusOK
+				if idx < len(mode.statuses) {
+					st = mode.statuses[idx]
+				} else if len(mode.statuses) > 0 {
+					st = mode.statuses[len(mode.statuses)-1]
+				}
+				hdrs := mode.headers
+				mu.Unlock()
+				for k, v := range hdrs {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(st)
+				if st >= 200 && st < 300 {
+					_, _ = w.Write([]byte(`{"id":201,"state":"SUBMITTED"}`))
+				} else {
+					_, _ = w.Write([]byte(`{"message":"review submit failed"}`))
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+
+		appStore := newTestStore(t, "app-key", pkcs1PEM)
+		appForge, err := github.New(model.AuthProfile{
+			Kind: "github-app", AppID: 42, InstallationID: 84, PrivateKeySecret: "app-key", BaseURL: srv.URL,
+		}, appStore, srv.Client())
+		if err != nil {
+			t.Fatalf("github.New(app): %v", err)
+		}
+		patStore := newTestStore(t, "gh-pat", patTok)
+		patForge, err := github.New(model.AuthProfile{
+			Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL,
+		}, patStore, srv.Client())
+		if err != nil {
+			t.Fatalf("github.New(pat): %v", err)
+		}
+
+		clients := []struct {
+			name string
+			fg   forge.Forge
+		}{
+			{name: "appClient", fg: appForge},
+			{name: "patClient", fg: patForge},
+		}
+		reset := func(m serverMode) {
+			mu.Lock()
+			mode = m
+			posts = nil
+			mu.Unlock()
+		}
+		getPosts := func() []map[string]any {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]map[string]any, len(posts))
+			copy(out, posts)
+			return out
+		}
+		return srv, clients, reset, getPosts
+	}
+
+	srv, clients, reset, getPosts := newHarness(t)
+	defer srv.Close()
+
+	sampleComments := []model.InlineComment{
+		{Path: "src/app.go", Line: 3, Side: "RIGHT", Body: "`src/app.go:3` single-line issue."},
+		{Path: "src/app.go", StartLine: 10, StartSide: "RIGHT", Line: 12, Side: "RIGHT", Body: "`src/app.go:10-12` multi-line issue."},
+	}
+
+	for _, cl := range clients {
+		t.Run(cl.name, func(t *testing.T) {
+			t.Run("wire_json_single_and_multiline_comments", func(t *testing.T) {
+				reset(serverMode{statuses: []int{http.StatusOK}, upstreamHead: currSHA})
+				res, err := cl.fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{
+					CommitID:     currSHA,
+					Body:         "summary body",
+					FallbackBody: "full fallback body",
+					Verdict:      model.Verdict{Kind: model.VerdictFindings, Findings: 2},
+					PRAuthor:     "bob",
+					Comments:     sampleComments,
+				})
+				if err != nil {
+					t.Fatalf("SubmitReview: %v", err)
+				}
+				if res.EventPosted != "REQUEST_CHANGES" || res.HTTPStatus != http.StatusOK || res.InlineCount != 2 || res.FallbackUsed {
+					t.Fatalf("SubmitReviewResult = %+v, want EventPosted=REQUEST_CHANGES HTTPStatus=200 InlineCount=2 FallbackUsed=false", res)
+				}
+				posts := getPosts()
+				if len(posts) != 1 {
+					t.Fatalf("POST count = %d, want 1", len(posts))
+				}
+				rawComments, ok := posts[0]["comments"].([]any)
+				if !ok || len(rawComments) != 2 {
+					t.Fatalf("wire comments = %#v, want 2 items", posts[0]["comments"])
+				}
+				c0 := rawComments[0].(map[string]any)
+				if c0["path"] != "src/app.go" || c0["line"] != float64(3) || c0["side"] != "RIGHT" || c0["body"] != sampleComments[0].Body {
+					t.Fatalf("wire comment[0] = %#v", c0)
+				}
+				if _, hasStart := c0["start_line"]; hasStart {
+					t.Errorf("single-line comment must omit start_line: %#v", c0)
+				}
+				if _, hasStartSide := c0["start_side"]; hasStartSide {
+					t.Errorf("single-line comment must omit start_side: %#v", c0)
+				}
+				c1 := rawComments[1].(map[string]any)
+				if c1["path"] != "src/app.go" || c1["start_line"] != float64(10) || c1["start_side"] != "RIGHT" ||
+					c1["line"] != float64(12) || c1["side"] != "RIGHT" || c1["body"] != sampleComments[1].Body {
+					t.Fatalf("wire comment[1] = %#v", c1)
+				}
+			})
+
+			t.Run("empty_comments_omitted_from_json", func(t *testing.T) {
+				reset(serverMode{statuses: []int{http.StatusOK}, upstreamHead: currSHA})
+				res, err := cl.fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{
+					CommitID: currSHA,
+					Body:     "clean body",
+					Verdict:  model.Verdict{Kind: model.VerdictClean},
+					PRAuthor: "bob",
+					Comments: []model.InlineComment{},
+				})
+				if err != nil {
+					t.Fatalf("SubmitReview: %v", err)
+				}
+				if res.InlineCount != 0 || res.FallbackUsed {
+					t.Fatalf("SubmitReviewResult = %+v, want InlineCount=0 FallbackUsed=false", res)
+				}
+				posts := getPosts()
+				if len(posts) != 1 {
+					t.Fatalf("POST count = %d, want 1", len(posts))
+				}
+				if _, hasComments := posts[0]["comments"]; hasComments {
+					t.Fatalf("wire JSON must omit empty comments key: %#v", posts[0])
+				}
+			})
+
+			t.Run("http_422_triggers_single_summary_only_fallback", func(t *testing.T) {
+				reset(serverMode{statuses: []int{http.StatusUnprocessableEntity, http.StatusOK}, upstreamHead: currSHA})
+				res, err := cl.fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{
+					CommitID:     currSHA,
+					Body:         "concise summary",
+					FallbackBody: "full fallback summary",
+					Verdict:      model.Verdict{Kind: model.VerdictFindings, Findings: 2},
+					PRAuthor:     "bob",
+					Comments:     sampleComments,
+				})
+				if err != nil {
+					t.Fatalf("SubmitReview fallback expected success, got %v", err)
+				}
+				if !res.FallbackUsed || res.InlineCount != 0 || res.HTTPStatus != http.StatusOK || res.EventPosted != "REQUEST_CHANGES" {
+					t.Fatalf("SubmitReviewResult = %+v, want FallbackUsed=true InlineCount=0 HTTPStatus=200 EventPosted=REQUEST_CHANGES", res)
+				}
+				posts := getPosts()
+				if len(posts) != 2 {
+					t.Fatalf("POST count = %d, want 2 (initial + single fallback)", len(posts))
+				}
+				if posts[0]["body"] != "concise summary" {
+					t.Errorf("first POST body = %#v, want concise summary", posts[0]["body"])
+				}
+				if _, hasComments := posts[0]["comments"]; !hasComments {
+					t.Errorf("first POST expected comments key")
+				}
+				if posts[1]["body"] != "full fallback summary" {
+					t.Errorf("fallback POST body = %#v, want full fallback summary", posts[1]["body"])
+				}
+				if _, hasComments := posts[1]["comments"]; hasComments {
+					t.Errorf("fallback POST must omit comments key: %#v", posts[1])
+				}
+			})
+
+			t.Run("http_422_stale_head_does_not_retry", func(t *testing.T) {
+				reset(serverMode{statuses: []int{http.StatusUnprocessableEntity, http.StatusOK}, upstreamHead: newSHA})
+				_, err := cl.fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{
+					CommitID:     currSHA,
+					Body:         "concise summary",
+					FallbackBody: "full fallback summary",
+					Verdict:      model.Verdict{Kind: model.VerdictFindings, Findings: 2},
+					PRAuthor:     "bob",
+					Comments:     sampleComments,
+				})
+				if err == nil {
+					t.Fatal("expected stale_head error, got nil")
+				}
+				var se *forge.SubmitError
+				if !errors.As(err, &se) || se.Kind != "stale_head" || se.HTTPStatus != http.StatusUnprocessableEntity || se.Retryable {
+					t.Fatalf("SubmitError = %+v (err=%v), want kind=stale_head status=422 retryable=false", se, err)
+				}
+				if posts := getPosts(); len(posts) != 1 {
+					t.Fatalf("stale_head must not retry fallback: POST count = %d, want 1", len(posts))
+				}
+			})
+
+			for _, tc := range []struct {
+				name            string
+				status          int
+				headers         map[string]string
+				wantRateLimited bool
+			}{
+				{name: "http_502_does_not_fallback", status: http.StatusBadGateway},
+				{name: "http_429_does_not_fallback", status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": "30"}, wantRateLimited: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					reset(serverMode{statuses: []int{tc.status, http.StatusOK}, headers: tc.headers, upstreamHead: currSHA})
+					_, err := cl.fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{
+						CommitID:     currSHA,
+						Body:         "concise summary",
+						FallbackBody: "full fallback summary",
+						Verdict:      model.Verdict{Kind: model.VerdictFindings, Findings: 2},
+						PRAuthor:     "bob",
+						Comments:     sampleComments,
+					})
+					if err == nil {
+						t.Fatalf("expected error for HTTP %d, got nil", tc.status)
+					}
+					var se *forge.SubmitError
+					if !errors.As(err, &se) || se.Kind != "github_transient" || se.HTTPStatus != tc.status || !se.Retryable {
+						t.Fatalf("SubmitError = %+v (err=%v), want kind=github_transient status=%d retryable=true", se, err, tc.status)
+					}
+					if tc.wantRateLimited && !errors.Is(err, model.ErrRateLimited) {
+						t.Fatalf("expected ErrRateLimited in error chain, got %v", err)
+					}
+					if posts := getPosts(); len(posts) != 1 {
+						t.Fatalf("HTTP %d must not retry fallback: POST count = %d, want 1", tc.status, len(posts))
+					}
+				})
+			}
+		})
+	}
+}
