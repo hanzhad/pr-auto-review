@@ -16,6 +16,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/diff"
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/review"
@@ -305,5 +306,60 @@ func TestPrepareEndToEndAndCleanup(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Join(prep.RepoDir, ".git", "worktrees")); err == nil && len(entries) != 0 {
 		t.Fatalf("Prepare leaked worktree on failure: %v", entries)
+	}
+}
+
+func TestPreparePopulatesHeadTreeAndPatchIDBeforeStripGenerated(t *testing.T) {
+	ctx := context.Background()
+	bareDir, headSHA := initReviewBareFixture(t)
+	tok := "gh" + "p_" + strings.Repeat("PrepTree77", 4)
+	var withHistory, failComments atomic.Bool
+	srv := newReviewMockServer(t, tok, headSHA, &withHistory, &failComments)
+
+	st := secret.NewMemoryStore()
+	if err := st.Set(ctx, "gh-pat", []byte(tok)); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	prof := model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}
+	fg, err := github.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+
+	prep, err := review.Prepare(ctx, review.PrepareRequest{
+		Repo:      "acme/api",
+		PR:        7,
+		CloneRoot: filepath.Join(t.TempDir(), "clones"),
+		RemoteURL: bareDir,
+		Config:    model.Config{Version: 2},
+		Forge:     fg,
+	})
+	if err != nil {
+		t.Fatalf("review.Prepare: %v", err)
+	}
+	defer func() { _ = prep.Cleanup() }()
+
+	wantTree := runGit(t, prep.WorktreeDir, "rev-parse", "HEAD^{tree}")
+	if len(prep.HeadTree) != 40 || prep.HeadTree != wantTree {
+		t.Fatalf("prep.HeadTree = %q, want 40-hex %q", prep.HeadTree, wantTree)
+	}
+
+	rawPatch, err := gitops.PatchAgainst(ctx, prep.WorktreeDir, prep.PR.BaseRef)
+	if err != nil {
+		t.Fatalf("gitops.PatchAgainst: %v", err)
+	}
+	wantRawPatchID, err := gitops.PatchID(ctx, rawPatch)
+	if err != nil {
+		t.Fatalf("gitops.PatchID(raw): %v", err)
+	}
+	strippedPatchID, err := gitops.PatchID(ctx, prep.DiffPatch)
+	if err != nil {
+		t.Fatalf("gitops.PatchID(stripped): %v", err)
+	}
+	if len(prep.PatchID) != 40 || prep.PatchID != wantRawPatchID {
+		t.Fatalf("prep.PatchID = %q, want raw patch-id %q", prep.PatchID, wantRawPatchID)
+	}
+	if prep.PatchID == strippedPatchID {
+		t.Fatalf("expected prep.PatchID (%q) computed before StripGenerated to differ from stripped patch-id", prep.PatchID)
 	}
 }
