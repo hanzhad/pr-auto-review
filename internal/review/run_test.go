@@ -581,3 +581,109 @@ func TestRunStampsTreePatchIDAndBaseInMachineMark(t *testing.T) {
 		})
 	}
 }
+func TestRunInlineDiffCommentsAndSummaryFallback(t *testing.T) {
+	t.Run("anchored_and_unanchored_findings", func(t *testing.T) {
+		bareDir, headSHA := initReviewBareFixture(t)
+		tmp := t.TempDir()
+		cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
+
+		fg := newReviewFakeForge(model.PullRequest{
+			Number: 7, Title: "Inline comments", Author: "pr-author", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
+		})
+		rawReview := strings.Join([]string{
+			"AUTO-REVIEW-BEGIN",
+			"**2 findings.** — inline and PR-level issues.",
+			"",
+			"1. `src/app.go:3` return value mismatch.",
+			"2. PR description omits rollout plan.",
+			"",
+			"<details><summary>Read: 2 closely</summary>",
+			"",
+			"| how | files |",
+			"|---|---|",
+			"| closely | `src/app.go`, `pkg/a_test.go` |",
+			"</details>",
+		}, "\n")
+		h := &harnesstest.FakeHarness{
+			Out: harness.ReviewOutput{RawResult: rawReview, OutputTokens: 64, CostUSD: 0.02},
+		}
+
+		res, err := review.Run(context.Background(), review.RunRequest{
+			Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
+			Config: baseRunConfig(rtDir, true), Store: secret.NewMemoryStore(), Forge: fg, Harness: h,
+		})
+		if err != nil {
+			t.Fatalf("review.Run: %v", err)
+		}
+		if res.Verdict.Kind != model.VerdictFindings || res.Verdict.Findings != 2 {
+			t.Fatalf("unexpected Verdict: %+v", res.Verdict)
+		}
+		if len(fg.Submitted) != 1 || len(fg.CheckRuns) != 1 {
+			t.Fatalf("submitted=%d checkRuns=%d, want 1/1", len(fg.Submitted), len(fg.CheckRuns))
+		}
+
+		sub := fg.Submitted[0]
+		if len(sub.Comments) != 1 {
+			t.Fatalf("len(sub.Comments) = %d, want 1: %+v", len(sub.Comments), sub.Comments)
+		}
+		c := sub.Comments[0]
+		if c.Path != "src/app.go" || c.Line != 3 || c.Side != "RIGHT" || c.StartLine != 0 || c.StartSide != "" {
+			t.Fatalf("inline comment = %+v, want src/app.go:3 RIGHT single-line", c)
+		}
+		if strings.HasPrefix(strings.TrimSpace(c.Body), "1. ") || !strings.Contains(c.Body, "return value mismatch.") {
+			t.Errorf("unexpected inline comment body: %q", c.Body)
+		}
+
+		if !strings.Contains(sub.Body, "**2 findings.**") || !strings.Contains(sub.Body, "PR description omits rollout plan.") {
+			t.Errorf("summary Body missing expected content:\n%s", sub.Body)
+		}
+		if strings.Contains(sub.Body, "return value mismatch.") {
+			t.Errorf("summary Body should not duplicate inline finding:\n%s", sub.Body)
+		}
+		mark, err := prompt.ParseMachineMark(sub.Body)
+		if err != nil || mark.Verdict != "findings" || mark.Findings != 2 || mark.SHA != headSHA {
+			t.Fatalf("unexpected summary MachineMark: %+v (err=%v)", mark, err)
+		}
+
+		if !strings.Contains(sub.FallbackBody, "return value mismatch.") || !strings.Contains(sub.FallbackBody, "PR description omits rollout plan.") {
+			t.Errorf("FallbackBody missing full findings:\n%s", sub.FallbackBody)
+		}
+		fbMark, err := prompt.ParseMachineMark(sub.FallbackBody)
+		if err != nil || fbMark.Verdict != "findings" || fbMark.Findings != 2 || fbMark.SHA != headSHA {
+			t.Fatalf("unexpected FallbackBody MachineMark: %+v (err=%v)", fbMark, err)
+		}
+
+		crSummary := fg.CheckRuns[0].Summary
+		if !strings.Contains(crSummary, "return value mismatch.") || !strings.Contains(crSummary, "PR description omits rollout plan.") {
+			t.Errorf("CheckRun.Summary missing full findings:\n%s", crSummary)
+		}
+		assertRunCleanup(t, matRoot, cloneRoot)
+	})
+
+	t.Run("clean_review_sends_empty_comments", func(t *testing.T) {
+		bareDir, headSHA := initReviewBareFixture(t)
+		tmp := t.TempDir()
+		cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
+
+		fg := newReviewFakeForge(model.PullRequest{
+			Number: 7, Title: "Clean PR", Author: "pr-author", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
+		})
+		h := &harnesstest.FakeHarness{
+			Out: harness.ReviewOutput{RawResult: "AUTO-REVIEW-BEGIN\n**No findings.** — looks clean.\n", OutputTokens: 12},
+		}
+
+		if _, err := review.Run(context.Background(), review.RunRequest{
+			Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
+			Config: baseRunConfig(rtDir, false), Store: secret.NewMemoryStore(), Forge: fg, Harness: h,
+		}); err != nil {
+			t.Fatalf("review.Run(clean): %v", err)
+		}
+		if len(fg.Submitted) != 1 {
+			t.Fatalf("len(Submitted) = %d, want 1", len(fg.Submitted))
+		}
+		if len(fg.Submitted[0].Comments) != 0 {
+			t.Fatalf("clean review expected empty Comments, got %+v", fg.Submitted[0].Comments)
+		}
+		assertRunCleanup(t, matRoot, cloneRoot)
+	})
+}
