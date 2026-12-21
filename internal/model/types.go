@@ -106,6 +106,9 @@ type MachineMark struct {
 	Verdict     string `json:"verdict"`
 	Findings    int    `json:"findings"`
 	NonBlocking bool   `json:"non_blocking,omitempty"`
+	Tree        string `json:"tree,omitempty"`
+	PatchID     string `json:"patch_id,omitempty"`
+	Base        string `json:"base,omitempty"`
 	TS          int64  `json:"ts"`
 }
 

@@ -28,6 +28,7 @@ type FakeForge struct {
 	ReviewsByPR                                    map[int][]model.Review
 	ReviewCommsByPR, IssueCommsByPR                map[int][]model.Comment
 	BaseMerges                                     map[string]bool
+	CommitTrees, CompareDiffs                      map[string]string
 	Err, ListErr, HealthErr, SubmitErr, CheckErr   error
 	ListCalls, GetPRCalls, SubmitCalls, CheckCalls int
 	GetPRCallsByPR, ListReviewCalls                map[int]int
@@ -44,7 +45,7 @@ func NewFakeForge(id model.Identity) *FakeForge {
 		Identity: id, Token: "fake-git-tok", DefaultCI: model.CIUnknown,
 		CIBySHA: map[string]model.CIStatus{}, ReviewsByPR: map[int][]model.Review{},
 		ReviewCommsByPR: map[int][]model.Comment{}, IssueCommsByPR: map[int][]model.Comment{},
-		BaseMerges: map[string]bool{}, GetPRCallsByPR: map[int]int{},
+		BaseMerges: map[string]bool{}, CommitTrees: map[string]string{}, CompareDiffs: map[string]string{}, GetPRCallsByPR: map[int]int{},
 		ListReviewCalls: map[int]int{}, GetCICalls: map[string]int{},
 	}
 }
@@ -190,6 +191,14 @@ func (f *FakeForge) PublishCheckRun(_ context.Context, repo string, req forge.Ch
 
 func (f *FakeForge) OnlyBaseMergesSince(_ context.Context, repo, _, oldSHA, newSHA string) (bool, error) {
 	return withRepo(f, repo, func() (bool, error) { return f.BaseMerges[oldSHA+".."+newSHA], f.Err })
+}
+
+func (f *FakeForge) GetCommitTree(_ context.Context, repo, sha string) (string, error) {
+	return withRepo(f, repo, func() (string, error) { return f.CommitTrees[sha], f.Err })
+}
+
+func (f *FakeForge) CompareDiff(_ context.Context, repo, base, head string) (string, error) {
+	return withRepo(f, repo, func() (string, error) { return f.CompareDiffs[base+"..."+head], f.Err })
 }
 
 func (f *FakeForge) Health(_ context.Context, repo string) error {

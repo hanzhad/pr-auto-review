@@ -38,6 +38,8 @@ func TestFakeForgeContract(t *testing.T) {
 					fake.ReviewCommsByPR[7] = []model.Comment{{ID: 11, Author: "alice", Path: "a.go", Body: "rc1", CreatedAt: t1}, {ID: 12, Author: "bob", Path: "b.go", Body: "rc2", CreatedAt: t1}}
 					fake.IssueCommsByPR[7] = []model.Comment{{ID: 21, Author: "alice", Body: "ic1", CreatedAt: t1}, {ID: 22, Author: "bob", Body: "ic2", CreatedAt: t1}}
 					fake.BaseMerges["old1..new-base"] = true
+					fake.CommitTrees["sha7"] = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+					fake.CompareDiffs["v2...sha7"] = "diff --git a/a.go b/a.go\n"
 					return fake
 				},
 				RotateSecret: func(_ *testing.T, _ *forgetest.FixtureServer) (string, string) {

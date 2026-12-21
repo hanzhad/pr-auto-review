@@ -20,6 +20,8 @@ type Forge interface {
 	PublishCheckRun(ctx context.Context, repo string, req CheckRunRequest) error
 	ListOpenPRs(ctx context.Context, repo string, opts ListOptions, etag string) (PRListResult, error)
 	OnlyBaseMergesSince(ctx context.Context, repo, base, oldSHA, newSHA string) (bool, error)
+	GetCommitTree(ctx context.Context, repo, sha string) (string, error)
+	CompareDiff(ctx context.Context, repo, base, head string) (string, error)
 	Health(ctx context.Context, repo string) error
 }
 

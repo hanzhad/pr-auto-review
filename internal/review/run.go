@@ -154,7 +154,11 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		}
 	}
 
-	body, err := prompt.FormatReviewWithMark(reviewBody, prep.PR.HeadSHA, verdict, time.Now().Unix())
+	body, err := prompt.FormatReviewWithMark(reviewBody, prep.PR.HeadSHA, verdict, time.Now().Unix(),
+		prompt.WithTree(prep.HeadTree),
+		prompt.WithPatchID(prep.PatchID),
+		prompt.WithBase(prep.PR.BaseRef),
+	)
 	if err != nil {
 		return RunResult{}, scrubWrap(sc, err)
 	}

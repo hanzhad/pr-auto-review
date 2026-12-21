@@ -140,8 +140,17 @@ func (s *FixtureServer) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, jmap{"ok": true})
 	case sub == "check-runs" && r.Method == http.MethodPost:
 		writeJSON(w, 201, jmap{"id": 1})
+	case strings.HasPrefix(sub, "git/commits/"):
+		sha := strings.TrimPrefix(sub, "git/commits/")
+		writeJSON(w, 200, jmap{"sha": sha, "tree": jmap{"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})
 	case strings.HasPrefix(sub, "compare/"):
 		spec := strings.TrimPrefix(sub, "compare/")
+		if r.Header.Get("Accept") == "application/vnd.github.v3.diff" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-a\n+b\n"))
+			return
+		}
 		ok := s.baseMerges[spec]
 		if strings.HasPrefix(spec, "v2...") {
 			writeJSON(w, 200, jmap{"status": map[bool]string{false: "diverged", true: "identical"}[ok]})
@@ -279,6 +288,9 @@ func RunContract(t *testing.T, cfg ContractConfig) {
 	ok1, err := fg.OnlyBaseMergesSince(ctx, "acme/api", "v2", "old1", "new-base")
 	ok2, err2 := fg.OnlyBaseMergesSince(ctx, "acme/api", "v2", "old1", "new-feat")
 	chk(t, err == nil && err2 == nil && ok1 && !ok2, "OnlyBaseMergesSince=(%v,%v)(%v,%v)", ok1, err, ok2, err2)
+	tree, err := fg.GetCommitTree(ctx, "acme/api", "sha7")
+	diffText, err2 := fg.CompareDiff(ctx, "acme/api", "v2", "sha7")
+	chk(t, err == nil && err2 == nil && len(tree) == 40 && strings.Contains(diffText, "diff --git"), "GetCommitTree/CompareDiff=(%q,%v)(%q,%v)", tree, err, diffText, err2)
 	chk(t, fg.Health(ctx, "acme/api") == nil, "Health(2xx) failed")
 	for _, code := range []int{401, 503} {
 		cfg.SetFault(code, nil, "bad auth "+sec)
