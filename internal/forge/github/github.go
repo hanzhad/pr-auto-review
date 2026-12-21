@@ -627,14 +627,9 @@ func (b *baseClient) submitReview(ctx context.Context, repo string, pr int, even
 	if err == nil {
 		return forge.SubmitReviewResult{EventPosted: event, HTTPStatus: st, InlineCount: len(req.Comments)}, nil
 	}
-	if st == http.StatusUnprocessableEntity && len(req.Comments) > 0 {
-		if req.CommitID != "" {
-			if cur, gErr := b.GetPR(ctx, repo, pr); gErr == nil && cur.HeadSHA != "" && cur.HeadSHA != req.CommitID {
-				return forge.SubmitReviewResult{}, &forge.SubmitError{
-					Kind: "stale_head", HTTPStatus: st, Retryable: false, Message: err.Error(),
-				}
-			}
-		}
+	subErr := b.classifySubmitError(ctx, repo, pr, req.CommitID, st, hdr, err)
+	var se *forge.SubmitError
+	if st == http.StatusUnprocessableEntity && len(req.Comments) > 0 && (!errors.As(subErr, &se) || se.Kind != "stale_head") {
 		fbPayload, mErr := json.Marshal(reviewSubmitPayload{
 			CommitID: req.CommitID,
 			Body:     cmp.Or(req.FallbackBody, req.Body),
@@ -651,7 +646,7 @@ func (b *baseClient) submitReview(ctx context.Context, repo string, pr int, even
 		}
 		return forge.SubmitReviewResult{}, b.classifySubmitError(ctx, repo, pr, req.CommitID, fbSt, fbHdr, fbErr)
 	}
-	return forge.SubmitReviewResult{}, b.classifySubmitError(ctx, repo, pr, req.CommitID, st, hdr, err)
+	return forge.SubmitReviewResult{}, subErr
 }
 
 func (b *baseClient) classifySubmitError(ctx context.Context, repo string, pr int, commitID string, st int, hdr http.Header, err error) error {
