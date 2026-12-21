@@ -629,6 +629,179 @@ func TestGitHubPATContractExpectations(t *testing.T) {
 	}
 }
 
+func TestGetCommitTreeAndCompareDiff(t *testing.T) {
+	ctx := context.Background()
+	const (
+		commitSHA = "0123456789abcdef0123456789abcdef01234567"
+		treeSHA   = "fedcba9876543210fedcba9876543210fedcba98"
+		sampleDif = "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1 +1 @@\n-old\n+new\n"
+	)
+
+	newClients := func(t *testing.T, baseURL string, httpClient *http.Client, patTok string) []struct {
+		name string
+		fg   forge.Forge
+	} {
+		t.Helper()
+		_, pkcs1, _ := generateAppKeys(t)
+		stPAT := newTestStore(t, "gh-pat", patTok)
+		patFG, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: baseURL}, stPAT, httpClient)
+		if err != nil {
+			t.Fatalf("github.New(pat): %v", err)
+		}
+		stApp := newTestStore(t, "gh-app-key", pkcs1)
+		appFG, err := github.New(model.AuthProfile{
+			Kind:             "github-app",
+			AppID:            42,
+			InstallationID:   99,
+			PrivateKeySecret: "gh-app-key",
+			BaseURL:          baseURL,
+		}, stApp, httpClient)
+		if err != nil {
+			t.Fatalf("github.New(app): %v", err)
+		}
+		return []struct {
+			name string
+			fg   forge.Forge
+		}{
+			{name: "patClient", fg: patFG},
+			{name: "appClient", fg: appFG},
+		}
+	}
+
+	t.Run("success_both_pat_and_app", func(t *testing.T) {
+		patTok := syntheticPAT("TreeDiff12")
+		instTok := syntheticInstToken("TreeDiffApp")
+		var gotAccept atomic.Value
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/app/installations/99/access_tokens" {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token":      instTok,
+					"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				})
+				return
+			}
+			auth := r.Header.Get("Authorization")
+			if auth != "Bearer "+patTok && auth != "Bearer "+instTok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/repos/acme/api/git/commits/" + commitSHA:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, `{"sha":%q,"tree":{"sha":%q}}`, commitSHA, treeSHA)
+			case "/repos/acme/api/compare/main..." + commitSHA:
+				gotAccept.Store(r.Header.Get("Accept"))
+				if r.Header.Get("Accept") != "application/vnd.github.v3.diff" {
+					w.WriteHeader(http.StatusNotAcceptable)
+					return
+				}
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				_, _ = w.Write([]byte(sampleDif))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		for _, cl := range newClients(t, srv.URL, srv.Client(), patTok) {
+			t.Run(cl.name, func(t *testing.T) {
+				gotTree, err := cl.fg.GetCommitTree(ctx, "acme/api", commitSHA)
+				if err != nil {
+					t.Fatalf("GetCommitTree: %v", err)
+				}
+				if gotTree != treeSHA {
+					t.Fatalf("GetCommitTree = %q, want %q", gotTree, treeSHA)
+				}
+
+				gotDiff, err := cl.fg.CompareDiff(ctx, "acme/api", "main", commitSHA)
+				if err != nil {
+					t.Fatalf("CompareDiff: %v", err)
+				}
+				if gotDiff != sampleDif {
+					t.Fatalf("CompareDiff = %q, want %q", gotDiff, sampleDif)
+				}
+				if acc, _ := gotAccept.Load().(string); acc != "application/vnd.github.v3.diff" {
+					t.Fatalf("CompareDiff Accept header = %q, want application/vnd.github.v3.diff", acc)
+				}
+			})
+		}
+	})
+
+	t.Run("compare_diff_errors_406_422_and_truncation", func(t *testing.T) {
+		patTok := syntheticPAT("DiffErr99Z")
+		var mode atomic.Value
+		mode.Store("406")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer "+patTok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch mode.Load().(string) {
+			case "406":
+				w.WriteHeader(http.StatusNotAcceptable)
+				_, _ = w.Write([]byte(`{"message":"diff too large"}`))
+			case "422":
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"message":"too many files"}`))
+			case "truncated":
+				w.Header().Set("Content-Type", "text/plain")
+				w.WriteHeader(http.StatusOK)
+				chunk := strings.Repeat("a", 64*1024)
+				for written := 0; written < (4<<20)+1024; written += len(chunk) {
+					_, _ = w.Write([]byte(chunk))
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		st := newTestStore(t, "gh-pat", patTok)
+		fg, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("github.New: %v", err)
+		}
+
+		for _, tc := range []string{"406", "422", "truncated"} {
+			t.Run(tc, func(t *testing.T) {
+				mode.Store(tc)
+				if _, err := fg.CompareDiff(ctx, "acme/api", "main", commitSHA); err == nil {
+					t.Fatalf("CompareDiff(%s) expected error, got nil", tc)
+				}
+			})
+		}
+	})
+
+	t.Run("validation_errors_no_http", func(t *testing.T) {
+		patTok := syntheticPAT("ValSlug123")
+		var hits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		st := newTestStore(t, "gh-pat", patTok)
+		fg, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("github.New: %v", err)
+		}
+
+		if _, err := fg.GetCommitTree(ctx, "acme/api?bad=1", commitSHA); err == nil {
+			t.Fatal("GetCommitTree expected error for invalid repo slug")
+		}
+		if _, err := fg.CompareDiff(ctx, "acme/api#frag", "main", commitSHA); err == nil {
+			t.Fatal("CompareDiff expected error for invalid repo slug")
+		}
+		if hits.Load() != 0 {
+			t.Fatalf("expected 0 HTTP hits on invalid repo slug, got %d", hits.Load())
+		}
+	})
+}
+
 func TestGitHubPATContract(t *testing.T) {
 	tok1, tok2 := syntheticPAT("a"), syntheticPAT("b")
 	var st *secret.MemoryStore

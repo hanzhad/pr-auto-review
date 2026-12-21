@@ -405,6 +405,129 @@ func TestMachineMarkNonBlocking(t *testing.T) {
 	}
 }
 
+func TestMachineMarkTreePatchIDAndBase(t *testing.T) {
+	const (
+		sha     = "0123456789abcdef0123456789abcdef01234567"
+		treeSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		patchID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+		ts      = int64(1797465600)
+	)
+
+	t.Run("valid_options_round_trip", func(t *testing.T) {
+		v := model.Verdict{Kind: model.VerdictClean}
+		mark := prompt.MachineMark(sha, v, ts,
+			prompt.WithTree(treeSHA),
+			prompt.WithPatchID(patchID),
+			prompt.WithBase("main"),
+		)
+		if mark.Tree != treeSHA || mark.PatchID != patchID || mark.Base != "main" {
+			t.Fatalf("MachineMark = %+v, want tree=%q patch_id=%q base=%q", mark, treeSHA, patchID, "main")
+		}
+
+		formatted, err := prompt.FormatMachineMark(mark)
+		if err != nil {
+			t.Fatalf("FormatMachineMark: %v", err)
+		}
+		for _, want := range []string{`"tree":"` + treeSHA + `"`, `"patch_id":"` + patchID + `"`, `"base":"main"`} {
+			if !strings.Contains(formatted, want) {
+				t.Fatalf("FormatMachineMark = %q, missing %s", formatted, want)
+			}
+		}
+
+		parsed, err := prompt.ParseMachineMark(formatted)
+		if err != nil {
+			t.Fatalf("ParseMachineMark: %v", err)
+		}
+		if parsed != mark {
+			t.Fatalf("ParseMachineMark = %+v, want %+v", parsed, mark)
+		}
+
+		body, err := prompt.FormatReviewWithMark("**No findings.**", sha, v, ts,
+			prompt.WithTree(treeSHA),
+			prompt.WithPatchID(patchID),
+			prompt.WithBase("main"),
+		)
+		if err != nil {
+			t.Fatalf("FormatReviewWithMark: %v", err)
+		}
+		parsedBody, err := prompt.ParseMachineMark(body)
+		if err != nil {
+			t.Fatalf("ParseMachineMark(body): %v", err)
+		}
+		if parsedBody != mark {
+			t.Fatalf("ParseMachineMark(body) = %+v, want %+v", parsedBody, mark)
+		}
+	})
+
+	t.Run("invalid_or_empty_options_omitted", func(t *testing.T) {
+		v := model.Verdict{Kind: model.VerdictClean}
+		cases := []struct {
+			name string
+			opts []prompt.MarkOption
+		}{
+			{"empty", []prompt.MarkOption{prompt.WithTree(""), prompt.WithPatchID(""), prompt.WithBase("")}},
+			{"whitespace_base", []prompt.MarkOption{prompt.WithBase("   \t\n")}},
+			{"short_hex", []prompt.MarkOption{prompt.WithTree("abc123"), prompt.WithPatchID("deadbeef")}},
+			{"non_hex_40", []prompt.MarkOption{prompt.WithTree(strings.Repeat("z", 40)), prompt.WithPatchID(strings.Repeat("g", 40))}},
+			{"too_long_41", []prompt.MarkOption{prompt.WithTree(treeSHA + "0"), prompt.WithPatchID(patchID + "1")}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mark := prompt.MachineMark(sha, v, ts, tc.opts...)
+				if mark.Tree != "" || mark.PatchID != "" || mark.Base != "" {
+					t.Fatalf("expected invalid/empty options omitted, got %+v", mark)
+				}
+				formatted, err := prompt.FormatMachineMark(mark)
+				if err != nil {
+					t.Fatalf("FormatMachineMark: %v", err)
+				}
+				for _, forbidden := range []string{`"tree"`, `"patch_id"`, `"base"`} {
+					if strings.Contains(formatted, forbidden) {
+						t.Fatalf("FormatMachineMark(%s) = %q, must omit %s", tc.name, formatted, forbidden)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("backward_compatible_v1_json_when_omitted", func(t *testing.T) {
+		mark := prompt.MachineMark(sha, model.Verdict{Kind: model.VerdictClean}, ts)
+		formatted, err := prompt.FormatMachineMark(mark)
+		if err != nil {
+			t.Fatalf("FormatMachineMark: %v", err)
+		}
+		want := `<!-- auto-review: {"v":1,"tool":"auto-review","sha":"` + sha + `","verdict":"clean","findings":0,"ts":1797465600} -->`
+		if formatted != want {
+			t.Fatalf("FormatMachineMark = %q, want exact v1 JSON %q", formatted, want)
+		}
+	})
+
+	t.Run("coexists_with_non_blocking", func(t *testing.T) {
+		v := model.Verdict{Kind: model.VerdictFindings, Findings: 2, NonBlocking: true}
+		body, err := prompt.FormatReviewWithMark("**2 non-blocking findings.**", sha, v, ts,
+			prompt.WithTree(treeSHA),
+			prompt.WithPatchID(patchID),
+			prompt.WithBase("release/v2"),
+		)
+		if err != nil {
+			t.Fatalf("FormatReviewWithMark: %v", err)
+		}
+		for _, want := range []string{`"non_blocking":true`, `"tree":"` + treeSHA + `"`, `"patch_id":"` + patchID + `"`, `"base":"release/v2"`} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("body missing %s:\n%s", want, body)
+			}
+		}
+		parsed, err := prompt.ParseMachineMark(body)
+		if err != nil {
+			t.Fatalf("ParseMachineMark: %v", err)
+		}
+		if !parsed.NonBlocking || parsed.Verdict != "findings" || parsed.Findings != 2 ||
+			parsed.Tree != treeSHA || parsed.PatchID != patchID || parsed.Base != "release/v2" {
+			t.Fatalf("unexpected parsed mark: %+v", parsed)
+		}
+	})
+}
+
 func firstDiffContext(want, got string) string {
 	wantLines := strings.Split(want, "\n")
 	gotLines := strings.Split(got, "\n")

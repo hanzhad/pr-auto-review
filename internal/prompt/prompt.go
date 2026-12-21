@@ -103,8 +103,51 @@ func RenderTask(opts Options) (string, error) {
 	return Render("task", opts)
 }
 
+// MarkOption configures optional metadata fields on a MachineMark.
+type MarkOption func(*model.MachineMark)
+
+func isHex40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// WithTree sets the commit tree SHA when tree is a valid 40-hex string.
+func WithTree(tree string) MarkOption {
+	return func(m *model.MachineMark) {
+		if isHex40(tree) {
+			m.Tree = strings.ToLower(tree)
+		}
+	}
+}
+
+// WithPatchID sets the stable patch ID when patchID is a valid 40-hex string.
+func WithPatchID(patchID string) MarkOption {
+	return func(m *model.MachineMark) {
+		if isHex40(patchID) {
+			m.PatchID = strings.ToLower(patchID)
+		}
+	}
+}
+
+// WithBase sets the pull request base ref when non-empty after trimming.
+func WithBase(base string) MarkOption {
+	return func(m *model.MachineMark) {
+		if b := strings.TrimSpace(base); b != "" {
+			m.Base = b
+		}
+	}
+}
+
 // MachineMark constructs a structured machine mark from a verdict and commit SHA.
-func MachineMark(sha string, verdict model.Verdict, ts int64) model.MachineMark {
+func MachineMark(sha string, verdict model.Verdict, ts int64, opts ...MarkOption) model.MachineMark {
 	v := string(verdict.Kind)
 	switch verdict.Kind {
 	case model.VerdictClean, model.VerdictSkippedLowRisk, model.VerdictSkippedGenerated:
@@ -114,7 +157,7 @@ func MachineMark(sha string, verdict model.Verdict, ts int64) model.MachineMark 
 	if findings < 0 {
 		findings = 0
 	}
-	return model.MachineMark{
+	mark := model.MachineMark{
 		Version:     1,
 		Tool:        "auto-review",
 		SHA:         sha,
@@ -123,6 +166,12 @@ func MachineMark(sha string, verdict model.Verdict, ts int64) model.MachineMark 
 		NonBlocking: verdict.Kind == model.VerdictFindings && verdict.NonBlocking,
 		TS:          ts,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&mark)
+		}
+	}
+	return mark
 }
 
 // FormatMachineMark encodes a MachineMark as a single-line HTML comment.
@@ -164,8 +213,8 @@ func FormatReviewFooter(sha string) string {
 }
 
 // FormatReviewWithMark appends the v2 review footer and machine mark comment to body.
-func FormatReviewWithMark(body, sha string, verdict model.Verdict, ts int64) (string, error) {
-	markStr, err := FormatMachineMark(MachineMark(sha, verdict, ts))
+func FormatReviewWithMark(body, sha string, verdict model.Verdict, ts int64, opts ...MarkOption) (string, error) {
+	markStr, err := FormatMachineMark(MachineMark(sha, verdict, ts, opts...))
 	if err != nil {
 		return "", err
 	}

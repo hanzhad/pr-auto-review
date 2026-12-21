@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
@@ -472,4 +474,110 @@ func TestRunNonBlockingFindingsAppAndHuman(t *testing.T) {
 		}
 		assertRunCleanup(t, matRoot, cloneRoot)
 	})
+}
+
+func TestRunStampsTreePatchIDAndBaseInMachineMark(t *testing.T) {
+	ctx := context.Background()
+
+	expectedTreeAndPatchID := func(t *testing.T, bareDir string) (string, string) {
+		t.Helper()
+		wantTree := runGit(t, bareDir, "rev-parse", "refs/pull/7/head^{tree}")
+		rawDiffCmd := exec.Command("git", "diff", "v2...refs/pull/7/head")
+		rawDiffCmd.Dir = bareDir
+		rawDiffBytes, err := rawDiffCmd.Output()
+		if err != nil {
+			t.Fatalf("git diff v2...refs/pull/7/head: %v", err)
+		}
+		wantPatchID, err := gitops.PatchID(ctx, string(rawDiffBytes))
+		if err != nil {
+			t.Fatalf("gitops.PatchID: %v", err)
+		}
+		return wantTree, wantPatchID
+	}
+
+	cases := []struct {
+		name            string
+		baseFiles       map[string]string
+		prFiles         map[string]string
+		skipIfOnly      []string
+		rawReview       string
+		wantVerdict     string
+		wantNonBlocking bool
+	}{
+		{
+			name:        "clean",
+			rawReview:   "AUTO-REVIEW-BEGIN\n**No findings.** — clean change.\n",
+			wantVerdict: "clean",
+		},
+		{
+			name:        "findings",
+			rawReview:   "AUTO-REVIEW-BEGIN\n**1 finding.** — bug in `src/app.go`.\n\n1. Fix return value.\n",
+			wantVerdict: "findings",
+		},
+		{
+			name:            "non_blocking_findings",
+			rawReview:       "AUTO-REVIEW-BEGIN\n**1 non-blocking finding.** — PR description note.\n\n1. Add test command.\n",
+			wantVerdict:     "findings",
+			wantNonBlocking: true,
+		},
+		{
+			name:        "skipped_low_risk",
+			baseFiles:   map[string]string{"docs/guide.md": "# v1\n"},
+			prFiles:     map[string]string{"docs/guide.md": "# v2\n"},
+			skipIfOnly:  []string{"*.md", "docs/**"},
+			wantVerdict: "clean",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var bareDir, headSHA string
+			if tc.baseFiles != nil {
+				bareDir, headSHA = initCustomBareFixture(t, tc.baseFiles, tc.prFiles)
+			} else {
+				bareDir, headSHA = initReviewBareFixture(t)
+			}
+			wantTree, wantPatchID := expectedTreeAndPatchID(t, bareDir)
+
+			tmp := t.TempDir()
+			cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
+			cfg := baseRunConfig(rtDir, true)
+			cfg.Defaults.SkipIfOnly = tc.skipIfOnly
+
+			fg := newReviewFakeForge(model.PullRequest{
+				Number: 7, Title: tc.name, Author: "pr-author", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
+			})
+			h := &harnesstest.FakeHarness{
+				Out: harness.ReviewOutput{RawResult: tc.rawReview, OutputTokens: 16},
+			}
+
+			if _, err := review.Run(ctx, review.RunRequest{
+				Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
+				Config: cfg, Store: secret.NewMemoryStore(), Forge: fg, Harness: h,
+			}); err != nil {
+				t.Fatalf("review.Run(%s): %v", tc.name, err)
+			}
+			if len(fg.Submitted) != 1 {
+				t.Fatalf("expected 1 submitted review, got %d", len(fg.Submitted))
+			}
+
+			mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
+			if err != nil {
+				t.Fatalf("ParseMachineMark: %v", err)
+			}
+			if mark.Verdict != tc.wantVerdict || mark.NonBlocking != tc.wantNonBlocking {
+				t.Fatalf("mark verdict/non_blocking = (%q, %v), want (%q, %v)", mark.Verdict, mark.NonBlocking, tc.wantVerdict, tc.wantNonBlocking)
+			}
+			if len(mark.Tree) != 40 || mark.Tree != wantTree {
+				t.Fatalf("mark.Tree = %q, want %q", mark.Tree, wantTree)
+			}
+			if len(mark.PatchID) != 40 || mark.PatchID != wantPatchID {
+				t.Fatalf("mark.PatchID = %q, want %q", mark.PatchID, wantPatchID)
+			}
+			if mark.Base != "v2" {
+				t.Fatalf("mark.Base = %q, want %q", mark.Base, "v2")
+			}
+			assertRunCleanup(t, matRoot, cloneRoot)
+		})
+	}
 }

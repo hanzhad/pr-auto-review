@@ -293,6 +293,40 @@ func (b *baseClient) OnlyBaseMergesSince(ctx context.Context, repo, base, oldSHA
 	return true, nil
 }
 
+func (b *baseClient) GetCommitTree(ctx context.Context, repo, sha string) (string, error) {
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return "", err
+	}
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return "", errors.New("commit sha is empty")
+	}
+	var resp struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if _, _, err := b.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/git/commits/%s", b.baseURL, repo, url.PathEscape(sha)), nil, "", &resp); err != nil {
+		return "", err
+	}
+	tree := strings.TrimSpace(resp.Tree.SHA)
+	if tree == "" {
+		return "", errors.New("invalid git commit response: empty tree sha")
+	}
+	return tree, nil
+}
+
+func (b *baseClient) CompareDiff(ctx context.Context, repo, base, head string) (string, error) {
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return "", err
+	}
+	base, head = strings.TrimSpace(base), strings.TrimSpace(head)
+	if base == "" || head == "" {
+		return "", errors.New("compare base or head is empty")
+	}
+	return b.doText(ctx, http.MethodGet, fmt.Sprintf("%s/repos/%s/compare/%s...%s", b.baseURL, repo, url.PathEscape(base), url.PathEscape(head)), "application/vnd.github.v3.diff")
+}
+
 func (b *baseClient) GetCIStatus(ctx context.Context, repo, headSHA string) (model.CIStatus, error) {
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return model.CIStatus{}, err
@@ -411,6 +445,40 @@ func (b *baseClient) listComments(ctx context.Context, repo string, pr int, reso
 		nextURL = b.resolveNextLink(hdr.Get("Link"))
 	}
 	return out, nil
+}
+
+func (b *baseClient) doText(ctx context.Context, method, rawURL, accept string) (string, error) {
+	tok, err := b.tokenFn(ctx)
+	if err != nil {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, nil)
+	if err != nil {
+		return "", b.scrubErr(err, tok)
+	}
+	if req.URL.Scheme == b.parsedBase.Scheme && req.URL.Host == b.parsedBase.Host {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	req.Header.Set("Accept", accept)
+	req.Header.Set("User-Agent", "pr-auto-review/2.0")
+	resp, err := b.httpClient.Do(req)
+	if err != nil {
+		return "", b.scrubErr(err, tok)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
+	if err != nil {
+		return "", b.scrubErr(err, tok)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var msg struct{ Message string }
+		_ = json.Unmarshal(body, &msg)
+		return "", b.scrubErr(fmt.Errorf("github %s %s: HTTP %d %s", method, req.URL.Path, resp.StatusCode, msg.Message), tok)
+	}
+	if len(body) > maxResponseBytes {
+		return "", b.scrubErr(fmt.Errorf("github %s %s: response exceeds %d bytes", method, req.URL.Path, maxResponseBytes), tok)
+	}
+	return string(body), nil
 }
 
 func (b *baseClient) doJSON(ctx context.Context, method, rawURL string, reqBody io.Reader, tok string, dst any) (int, http.Header, error) {

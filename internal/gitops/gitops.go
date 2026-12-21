@@ -117,6 +117,60 @@ func PatchAgainst(ctx context.Context, wtDir, baseRef string) (string, error) {
 	return runBase(ctx, wtDir, baseRef, "-c", "diff.renames=true", "diff", "-M", "--no-color", "--no-ext-diff", "...HEAD")
 }
 
+func isHex40(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// CommitTree returns the 40-hex Git tree SHA for HEAD in wtDir.
+func CommitTree(ctx context.Context, wtDir string) (string, error) {
+	if err := checkGitDir(wtDir); err != nil {
+		return "", err
+	}
+	out, err := runGit(ctx, wtDir, "rev-parse", "HEAD^{tree}")
+	if err != nil {
+		return "", err
+	}
+	tree := strings.ToLower(strings.TrimSpace(out))
+	if !isHex40(tree) {
+		return "", fmt.Errorf("invalid commit tree SHA %q", tree)
+	}
+	return tree, nil
+}
+
+// PatchID computes the stable 40-hex Git patch-id for patch, returning "" on empty input.
+func PatchID(ctx context.Context, patch string) (string, error) {
+	if strings.TrimSpace(patch) == "" {
+		return "", nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "patch-id", "--stable")
+	cmd.Env = scrubbedGitEnv("", false)
+	cmd.Stdin = strings.NewReader(patch)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return "", fmt.Errorf("git patch-id --stable: %w (%s)", err, secret.NewScrubber().Scrub(strings.TrimSpace(stderr.String())))
+	}
+	fields := strings.Fields(stdout.String())
+	if len(fields) == 0 {
+		return "", nil
+	}
+	id := strings.ToLower(fields[0])
+	if !isHex40(id) {
+		return "", fmt.Errorf("invalid git patch-id %q", id)
+	}
+	return id, nil
+}
+
 func CommitsAgainst(ctx context.Context, wtDir, baseRef string) (string, error) {
 	out, err := runBase(ctx, wtDir, baseRef, "log", "--oneline", "--no-color", "..HEAD")
 	return strings.TrimRight(out, "\r\n"), err

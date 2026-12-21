@@ -15,6 +15,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/forge"
 	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
+	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
@@ -746,6 +747,394 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 		}
 		if len(reviewed) != 1 || reviewed[0] != "acme/web#22" {
 			t.Fatalf("expected cursor preserved -> [acme/web#22], got %v", reviewed)
+		}
+	})
+}
+
+type skipTestForge struct {
+	*forgetest.FakeForge
+	skipMu       sync.Mutex
+	treesBySHA   map[string]string
+	treeErrBySHA map[string]error
+	diffsByKey   map[string]string
+	diffErrByKey map[string]error
+	treeCalls    int
+	diffCalls    int
+}
+
+func newSkipTestForge(id model.Identity) *skipTestForge {
+	return &skipTestForge{
+		FakeForge:    newFakeForge(id),
+		treesBySHA:   map[string]string{},
+		treeErrBySHA: map[string]error{},
+		diffsByKey:   map[string]string{},
+		diffErrByKey: map[string]error{},
+	}
+}
+
+func (f *skipTestForge) GetCommitTree(_ context.Context, _, sha string) (string, error) {
+	f.skipMu.Lock()
+	defer f.skipMu.Unlock()
+	f.treeCalls++
+	if err, ok := f.treeErrBySHA[sha]; ok && err != nil {
+		return "", err
+	}
+	return f.treesBySHA[sha], nil
+}
+
+func (f *skipTestForge) CompareDiff(_ context.Context, _, base, head string) (string, error) {
+	f.skipMu.Lock()
+	defer f.skipMu.Unlock()
+	f.diffCalls++
+	key := base + "..." + head
+	if err, ok := f.diffErrByKey[key]; ok && err != nil {
+		return "", err
+	}
+	return f.diffsByKey[key], nil
+}
+
+func (f *skipTestForge) counts() (trees, diffs int) {
+	f.skipMu.Lock()
+	defer f.skipMu.Unlock()
+	return f.treeCalls, f.diffCalls
+}
+
+func markBodyOpts(t *testing.T, sha string, kind model.VerdictKind, findings int, opts ...prompt.MarkOption) string {
+	t.Helper()
+	body, err := prompt.FormatReviewWithMark("summary", sha, model.Verdict{Kind: kind, Findings: findings}, 1700000000, opts...)
+	if err != nil {
+		t.Fatalf("FormatReviewWithMark: %v", err)
+	}
+	return body
+}
+
+func TestSchedulerSkipUnchangedTreeAndPatchID(t *testing.T) {
+	ctx := context.Background()
+	t1 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+	t2 := t1.Add(5 * time.Minute)
+
+	const (
+		treeA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		treeB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	origDiff := strings.Join([]string{
+		"diff --git a/app.go b/app.go",
+		"index 1111111..2222222 100644",
+		"--- a/app.go",
+		"+++ b/app.go",
+		"@@ -1,3 +1,4 @@",
+		" package app",
+		" ",
+		"+// clean change",
+		" func main() {}",
+		"",
+	}, "\n")
+	rebasedDiff := strings.Join([]string{
+		"diff --git a/app.go b/app.go",
+		"index 3333333..4444444 100644",
+		"--- a/app.go",
+		"+++ b/app.go",
+		"@@ -20,3 +20,4 @@",
+		" package app",
+		" ",
+		"+// clean change",
+		" func main() {}",
+		"",
+	}, "\n")
+	changedDiff := strings.Join([]string{
+		"diff --git a/app.go b/app.go",
+		"index 3333333..5555555 100644",
+		"--- a/app.go",
+		"+++ b/app.go",
+		"@@ -20,3 +20,4 @@",
+		" package app",
+		" ",
+		"+// conflict modified change",
+		" func main() {}",
+		"",
+	}, "\n")
+
+	origPatchID, err := gitops.PatchID(ctx, origDiff)
+	if err != nil || len(origPatchID) != 40 {
+		t.Fatalf("gitops.PatchID(origDiff) = (%q, %v)", origPatchID, err)
+	}
+
+	newTestSched := func(fg forge.Forge, onReview func(review.RunRequest)) *scheduler.Scheduler {
+		return scheduler.New(scheduler.Options{
+			Store:         secret.NewMemoryStore(),
+			AvailMemoryMB: func() (int, bool) { return 8192, true },
+			ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
+				return fg, nil
+			},
+			ReviewFunc: func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+				if onReview != nil {
+					onReview(req)
+				}
+				return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "done", Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
+			},
+		})
+	}
+
+	t.Run("skip_matching_tree_unchanged_base_and_cache_app_and_human", func(t *testing.T) {
+		identities := []struct {
+			name      string
+			id        model.Identity
+			assignees []string
+		}{
+			{name: "github_app", id: model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true}},
+			{name: "human_pat", id: model.Identity{Login: "alice", IsApp: false}, assignees: []string{"alice"}},
+		}
+		for _, tc := range identities {
+			t.Run(tc.name, func(t *testing.T) {
+				rtDir := filepath.Join(t.TempDir(), "rt")
+				fg := newSkipTestForge(tc.id)
+				fg.ETag = `"etag-tree-1"`
+				fg.PRs = []model.PullRequest{
+					{Number: 1, Author: "dev", HeadSHA: "sha_new", HeadRef: "feat/x", BaseRef: "main", UpdatedAt: t1, Assignees: tc.assignees},
+				}
+				fg.ReviewsByPR[1] = []model.Review{{
+					ID: 10, Author: tc.id.Login, CommitID: "sha_old", State: "APPROVED",
+					Body: markBodyOpts(t, "sha_old", model.VerdictClean, 0, prompt.WithTree(treeA), prompt.WithPatchID(origPatchID), prompt.WithBase("main")),
+				}}
+				fg.treesBySHA["sha_new"] = treeA
+
+				var reviewed atomic.Int32
+				sched := newTestSched(fg, func(review.RunRequest) { reviewed.Add(1) })
+				cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api"})
+
+				if _, err := sched.Tick(ctx, cfg); err != nil {
+					t.Fatalf("Tick 1: %v", err)
+				}
+				trees1, diffs1 := fg.counts()
+				if reviewed.Load() != 0 || trees1 != 1 || diffs1 != 0 {
+					t.Fatalf("Tick 1: reviewed=%d trees=%d diffs=%d, want 0/1/0", reviewed.Load(), trees1, diffs1)
+				}
+
+				// Tick 2 with unchanged (HeadSHA, UpdatedAt) must reuse prCache skipDecided without re-fetching tree/diff.
+				fg.Mu.Lock()
+				fg.ETag = `"etag-tree-2"`
+				fg.Mu.Unlock()
+				if _, err := sched.Tick(ctx, cfg); err != nil {
+					t.Fatalf("Tick 2: %v", err)
+				}
+				trees2, diffs2 := fg.counts()
+				if reviewed.Load() != 0 || trees2 != 1 || diffs2 != 0 {
+					t.Fatalf("Tick 2 (cached): reviewed=%d trees=%d diffs=%d, want 0/1/0", reviewed.Load(), trees2, diffs2)
+				}
+			})
+		}
+	})
+
+	t.Run("no_skip_when_base_changed_retarget", func(t *testing.T) {
+		rtDir := filepath.Join(t.TempDir(), "rt")
+		fg := newSkipTestForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.PRs = []model.PullRequest{
+			{Number: 1, Author: "dev", HeadSHA: "sha_new", HeadRef: "feat/x", BaseRef: "release", UpdatedAt: t1},
+		}
+		fg.ReviewsByPR[1] = []model.Review{{
+			ID: 10, Author: "bot[bot]", CommitID: "sha_old", State: "APPROVED",
+			Body: markBodyOpts(t, "sha_old", model.VerdictClean, 0, prompt.WithTree(treeA), prompt.WithPatchID(origPatchID), prompt.WithBase("main")),
+		}}
+		fg.treesBySHA["sha_new"] = treeA
+		fg.diffsByKey["release...sha_new"] = changedDiff
+
+		var reviewed atomic.Int32
+		sched := newTestSched(fg, func(review.RunRequest) { reviewed.Add(1) })
+		cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api"})
+
+		if _, err := sched.Tick(ctx, cfg); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		if reviewed.Load() != 1 {
+			t.Fatalf("expected review when base retargeted main->release, got reviewed=%d", reviewed.Load())
+		}
+	})
+
+	t.Run("skip_matching_patch_id_after_clean_rebase", func(t *testing.T) {
+		rtDir := filepath.Join(t.TempDir(), "rt")
+		fg := newSkipTestForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.ETag = `"etag-pid-1"`
+		fg.PRs = []model.PullRequest{
+			{Number: 1, Author: "dev", HeadSHA: "sha_rebased", HeadRef: "feat/x", BaseRef: "main", UpdatedAt: t1},
+		}
+		fg.ReviewsByPR[1] = []model.Review{{
+			ID: 10, Author: "bot[bot]", CommitID: "sha_old", State: "APPROVED",
+			Body: markBodyOpts(t, "sha_old", model.VerdictClean, 0, prompt.WithTree(treeA), prompt.WithPatchID(origPatchID), prompt.WithBase("main")),
+		}}
+		fg.treesBySHA["sha_rebased"] = treeB
+		fg.diffsByKey["main...sha_rebased"] = rebasedDiff
+
+		var reviewed atomic.Int32
+		sched := newTestSched(fg, func(review.RunRequest) { reviewed.Add(1) })
+		cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api"})
+
+		if _, err := sched.Tick(ctx, cfg); err != nil {
+			t.Fatalf("Tick 1: %v", err)
+		}
+		trees1, diffs1 := fg.counts()
+		if reviewed.Load() != 0 || trees1 != 1 || diffs1 != 1 {
+			t.Fatalf("Tick 1: reviewed=%d trees=%d diffs=%d, want 0/1/1", reviewed.Load(), trees1, diffs1)
+		}
+
+		// Tick 2 reuses cached skipDecided.
+		fg.Mu.Lock()
+		fg.NotModified = true
+		fg.Mu.Unlock()
+		if _, err := sched.Tick(ctx, cfg); err != nil {
+			t.Fatalf("Tick 2: %v", err)
+		}
+		trees2, diffs2 := fg.counts()
+		if reviewed.Load() != 0 || trees2 != 1 || diffs2 != 1 {
+			t.Fatalf("Tick 2 (cached): reviewed=%d trees=%d diffs=%d, want 0/1/1", reviewed.Load(), trees2, diffs2)
+		}
+	})
+
+	t.Run("no_skip_on_changed_code_or_conflict_rebase", func(t *testing.T) {
+		rtDir := filepath.Join(t.TempDir(), "rt")
+		fg := newSkipTestForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.PRs = []model.PullRequest{
+			{Number: 1, Author: "dev", HeadSHA: "sha_changed", HeadRef: "feat/x", BaseRef: "main", UpdatedAt: t1},
+		}
+		fg.ReviewsByPR[1] = []model.Review{{
+			ID: 10, Author: "bot[bot]", CommitID: "sha_old", State: "APPROVED",
+			Body: markBodyOpts(t, "sha_old", model.VerdictClean, 0, prompt.WithTree(treeA), prompt.WithPatchID(origPatchID), prompt.WithBase("main")),
+		}}
+		fg.treesBySHA["sha_changed"] = treeB
+		fg.diffsByKey["main...sha_changed"] = changedDiff
+
+		var reviewed atomic.Int32
+		sched := newTestSched(fg, func(review.RunRequest) { reviewed.Add(1) })
+		cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api"})
+
+		if _, err := sched.Tick(ctx, cfg); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		if reviewed.Load() != 1 {
+			t.Fatalf("expected review on changed code/conflict rebase, got reviewed=%d", reviewed.Load())
+		}
+	})
+
+	t.Run("no_skip_when_latest_automated_review_dismissed_and_resets_cache", func(t *testing.T) {
+		rtDir := filepath.Join(t.TempDir(), "rt")
+		fg := newSkipTestForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.ETag = `"etag-dis-1"`
+		fg.PRs = []model.PullRequest{
+			{Number: 1, Author: "dev", HeadSHA: "sha_new", HeadRef: "feat/x", BaseRef: "main", UpdatedAt: t1},
+		}
+		fg.ReviewsByPR[1] = []model.Review{{
+			ID: 10, Author: "bot[bot]", CommitID: "sha_old", State: "APPROVED",
+			Body: markBodyOpts(t, "sha_old", model.VerdictClean, 0, prompt.WithTree(treeA), prompt.WithPatchID(origPatchID), prompt.WithBase("main")),
+		}}
+		fg.treesBySHA["sha_new"] = treeA
+
+		var reviewed atomic.Int32
+		sched := newTestSched(fg, func(review.RunRequest) { reviewed.Add(1) })
+		cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api"})
+
+		// Tick 1: skips on matching tree and caches skipDecided=true.
+		if _, err := sched.Tick(ctx, cfg); err != nil {
+			t.Fatalf("Tick 1: %v", err)
+		}
+		if reviewed.Load() != 0 {
+			t.Fatalf("Tick 1 expected skip, got reviewed=%d", reviewed.Load())
+		}
+
+		// Tick 2: UpdatedAt advances (!sameSnap) and a newer DISMISSED automated review exists;
+		// older review #10 still matches treeA, but latest automated review is DISMISSED so it must NOT skip.
+		fg.Mu.Lock()
+		fg.ETag = `"etag-dis-2"`
+		fg.PRs[0].UpdatedAt = t2
+		fg.ReviewsByPR[1] = append(fg.ReviewsByPR[1], model.Review{
+			ID: 11, Author: "bot[bot]", CommitID: "sha_mid", State: "DISMISSED",
+			Body: markBodyOpts(t, "sha_mid", model.VerdictClean, 0, prompt.WithTree(treeA), prompt.WithPatchID(origPatchID), prompt.WithBase("main")),
+		})
+		fg.Mu.Unlock()
+
+		if _, err := sched.Tick(ctx, cfg); err != nil {
+			t.Fatalf("Tick 2: %v", err)
+		}
+		if reviewed.Load() != 1 {
+			t.Fatalf("expected review after latest automated review DISMISSED (resetting skipDecided), got reviewed=%d", reviewed.Load())
+		}
+	})
+
+	t.Run("legacy_mark_fallback_to_sha_and_only_base_merges", func(t *testing.T) {
+		rtDir := filepath.Join(t.TempDir(), "rt")
+		fg := newSkipTestForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.PRs = []model.PullRequest{
+			{Number: 1, Author: "dev", HeadSHA: "s1", HeadRef: "f/1", BaseRef: "main", UpdatedAt: t1},
+			{Number: 2, Author: "dev", HeadSHA: "s2_new", HeadRef: "f/2", BaseRef: "main", UpdatedAt: t1},
+			{Number: 3, Author: "dev", HeadSHA: "s3_new", HeadRef: "f/3", BaseRef: "main", UpdatedAt: t1},
+		}
+		// Legacy marks have no tree or patch_id.
+		fg.ReviewsByPR[1] = []model.Review{{ID: 11, Author: "bot[bot]", CommitID: "s1", State: "APPROVED", Body: markBody(t, "s1", model.VerdictClean, 0)}}
+		fg.ReviewsByPR[2] = []model.Review{{ID: 21, Author: "bot[bot]", CommitID: "s2_old", State: "APPROVED", Body: markBody(t, "s2_old", model.VerdictClean, 0)}}
+		fg.ReviewsByPR[3] = []model.Review{{ID: 31, Author: "bot[bot]", CommitID: "s3_old", State: "APPROVED", Body: markBody(t, "s3_old", model.VerdictClean, 0)}}
+		fg.BaseMerges["s2_old..s2_new"] = true
+		fg.BaseMerges["s3_old..s3_new"] = false
+
+		var mu sync.Mutex
+		var gotPRs []int
+		sched := newTestSched(fg, func(req review.RunRequest) {
+			mu.Lock()
+			gotPRs = append(gotPRs, req.PR)
+			mu.Unlock()
+		})
+		cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api"})
+
+		if _, err := sched.Tick(ctx, cfg); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		trees, diffs := fg.counts()
+		if trees != 0 || diffs != 0 {
+			t.Fatalf("legacy marks must not call GetCommitTree/CompareDiff, got trees=%d diffs=%d", trees, diffs)
+		}
+		if len(gotPRs) != 1 || gotPRs[0] != 3 {
+			t.Fatalf("expected only PR #3 reviewed, got %v", gotPRs)
+		}
+	})
+
+	t.Run("fail_safe_on_forge_errors_and_empty_patch_id", func(t *testing.T) {
+		rtDir := filepath.Join(t.TempDir(), "rt")
+		fg := newSkipTestForge(model.Identity{Login: "bot[bot]", IsApp: true})
+		fg.PRs = []model.PullRequest{
+			{Number: 1, Author: "dev", HeadSHA: "sha_err_tree", HeadRef: "f/1", BaseRef: "main", UpdatedAt: t1},
+			{Number: 2, Author: "dev", HeadSHA: "sha_err_diff", HeadRef: "f/2", BaseRef: "main", UpdatedAt: t1},
+			{Number: 3, Author: "dev", HeadSHA: "sha_empty_diff", HeadRef: "f/3", BaseRef: "main", UpdatedAt: t1},
+		}
+		for _, n := range []int{1, 2, 3} {
+			fg.ReviewsByPR[n] = []model.Review{{
+				ID: int64(n * 10), Author: "bot[bot]", CommitID: fmt.Sprintf("old_%d", n), State: "APPROVED",
+				Body: markBodyOpts(t, fmt.Sprintf("old_%d", n), model.VerdictClean, 0, prompt.WithTree(treeA), prompt.WithPatchID(origPatchID), prompt.WithBase("main")),
+			}}
+		}
+		fg.treeErrBySHA["sha_err_tree"] = errors.New("github 500")
+		fg.diffErrByKey["main...sha_err_tree"] = errors.New("github 406")
+		fg.treesBySHA["sha_err_diff"] = treeB
+		fg.diffErrByKey["main...sha_err_diff"] = errors.New("github 422")
+		fg.treesBySHA["sha_empty_diff"] = treeB
+		fg.diffsByKey["main...sha_empty_diff"] = ""
+
+		var mu sync.Mutex
+		var gotPRs []int
+		sched := newTestSched(fg, func(req review.RunRequest) {
+			mu.Lock()
+			gotPRs = append(gotPRs, req.PR)
+			mu.Unlock()
+		})
+		cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api"})
+		cfg.SlotsPerTick = 4
+
+		snap, err := sched.Tick(ctx, cfg)
+		if err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		if len(snap.TickErrors) != 0 {
+			t.Fatalf("GetCommitTree/CompareDiff errors must fail safe without aborting pollRepo, got TickErrors=%+v", snap.TickErrors)
+		}
+		if len(gotPRs) != 3 {
+			t.Fatalf("expected all 3 PRs reviewed on fail-safe errors/empty patch-id, got %v", gotPRs)
 		}
 	})
 }

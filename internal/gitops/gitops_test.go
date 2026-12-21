@@ -560,3 +560,117 @@ func TestCloneAndRunGitScrubStderrUserinfo(t *testing.T) {
 		t.Fatalf("WorktreePrune error leaked userinfo: %v", err)
 	}
 }
+
+func TestCommitTreeAndPatchID(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("commit_tree", func(t *testing.T) {
+		repoDir, head1 := initRepoWithCommit(t)
+		wantTree1 := runGit(t, repoDir, "rev-parse", "HEAD^{tree}")
+
+		gotTree1, err := gitops.CommitTree(ctx, repoDir)
+		if err != nil {
+			t.Fatalf("CommitTree(1): %v", err)
+		}
+		if len(gotTree1) != 40 || gotTree1 != wantTree1 {
+			t.Fatalf("CommitTree(1) = %q, want 40-hex %q", gotTree1, wantTree1)
+		}
+
+		// Amending commit message changes HEAD SHA while keeping the tree SHA identical.
+		runGit(t, repoDir, "commit", "--amend", "-m", "amended commit message")
+		head2 := runGit(t, repoDir, "rev-parse", "HEAD")
+		if head2 == head1 {
+			t.Fatalf("expected amended HEAD to differ from %q", head1)
+		}
+		gotTree2, err := gitops.CommitTree(ctx, repoDir)
+		if err != nil {
+			t.Fatalf("CommitTree(2): %v", err)
+		}
+		if gotTree2 != gotTree1 {
+			t.Fatalf("CommitTree after message-only amend = %q, want %q", gotTree2, gotTree1)
+		}
+
+		// Changing file contents changes the tree SHA.
+		if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello v2\n"), 0o644); err != nil {
+			t.Fatalf("write README: %v", err)
+		}
+		runGit(t, repoDir, "add", "README.md")
+		runGit(t, repoDir, "commit", "-m", "update README")
+		gotTree3, err := gitops.CommitTree(ctx, repoDir)
+		if err != nil {
+			t.Fatalf("CommitTree(3): %v", err)
+		}
+		if len(gotTree3) != 40 || gotTree3 == gotTree1 {
+			t.Fatalf("CommitTree after content change = %q, want distinct 40-hex from %q", gotTree3, gotTree1)
+		}
+
+		if _, err := gitops.CommitTree(ctx, t.TempDir()); err == nil {
+			t.Fatal("expected CommitTree error on non-git directory")
+		}
+	})
+
+	t.Run("patch_id", func(t *testing.T) {
+		patchA := strings.Join([]string{
+			"diff --git a/app.go b/app.go",
+			"index 1111111..2222222 100644",
+			"--- a/app.go",
+			"+++ b/app.go",
+			"@@ -1,3 +1,4 @@",
+			" package app",
+			" ",
+			"+// added comment",
+			" func main() {}",
+			"",
+		}, "\n")
+		patchB := strings.Join([]string{
+			"diff --git a/app.go b/app.go",
+			"index 3333333..4444444 100644",
+			"--- a/app.go",
+			"+++ b/app.go",
+			"@@ -12,3 +12,4 @@",
+			" package app",
+			" ",
+			"+// added comment",
+			" func main() {}",
+			"",
+		}, "\n")
+		patchChanged := strings.Join([]string{
+			"diff --git a/app.go b/app.go",
+			"index 3333333..5555555 100644",
+			"--- a/app.go",
+			"+++ b/app.go",
+			"@@ -12,3 +12,4 @@",
+			" package app",
+			" ",
+			"+// different change",
+			" func main() {}",
+			"",
+		}, "\n")
+
+		idA, err := gitops.PatchID(ctx, patchA)
+		if err != nil {
+			t.Fatalf("PatchID(A): %v", err)
+		}
+		idB, err := gitops.PatchID(ctx, patchB)
+		if err != nil {
+			t.Fatalf("PatchID(B): %v", err)
+		}
+		idChanged, err := gitops.PatchID(ctx, patchChanged)
+		if err != nil {
+			t.Fatalf("PatchID(changed): %v", err)
+		}
+		if len(idA) != 40 || len(idB) != 40 || idA != idB {
+			t.Fatalf("expected equivalent patches to share 40-hex patch-id: A=%q B=%q", idA, idB)
+		}
+		if len(idChanged) != 40 || idChanged == idA {
+			t.Fatalf("expected modified patch to yield distinct 40-hex patch-id: changed=%q A=%q", idChanged, idA)
+		}
+
+		for _, empty := range []string{"", "   \n\t\n"} {
+			got, err := gitops.PatchID(ctx, empty)
+			if err != nil || got != "" {
+				t.Fatalf("PatchID(%q) = (%q, %v), want (\"\", nil)", empty, got, err)
+			}
+		}
+	})
+}
