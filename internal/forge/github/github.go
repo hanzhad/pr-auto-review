@@ -601,22 +601,55 @@ func reviewEvent(v model.Verdict) string {
 	}
 }
 
+type reviewSubmitPayload struct {
+	CommitID string                `json:"commit_id"`
+	Body     string                `json:"body"`
+	Event    string                `json:"event"`
+	Comments []model.InlineComment `json:"comments,omitempty"`
+}
+
 func (b *baseClient) submitReview(ctx context.Context, repo string, pr int, event string, req forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
 	tok, err := b.tokenFn(ctx)
 	if err != nil {
 		return forge.SubmitReviewResult{}, err
 	}
-	payload, err := json.Marshal(struct {
-		CommitID string `json:"commit_id"`
-		Body     string `json:"body"`
-		Event    string `json:"event"`
-	}{CommitID: req.CommitID, Body: req.Body, Event: event})
+	endpoint := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews", b.baseURL, repo, pr)
+	payload, err := json.Marshal(reviewSubmitPayload{
+		CommitID: req.CommitID,
+		Body:     req.Body,
+		Event:    event,
+		Comments: req.Comments,
+	})
 	if err != nil {
 		return forge.SubmitReviewResult{}, err
 	}
-	st, hdr, err := b.doJSON(ctx, http.MethodPost, fmt.Sprintf("%s/repos/%s/pulls/%d/reviews", b.baseURL, repo, pr), bytes.NewReader(payload), tok, nil)
+	st, hdr, err := b.doJSON(ctx, http.MethodPost, endpoint, bytes.NewReader(payload), tok, nil)
 	if err == nil {
-		return forge.SubmitReviewResult{EventPosted: event, HTTPStatus: st}, nil
+		return forge.SubmitReviewResult{EventPosted: event, HTTPStatus: st, InlineCount: len(req.Comments)}, nil
+	}
+	if st == http.StatusUnprocessableEntity && len(req.Comments) > 0 {
+		if req.CommitID != "" {
+			if cur, gErr := b.GetPR(ctx, repo, pr); gErr == nil && cur.HeadSHA != "" && cur.HeadSHA != req.CommitID {
+				return forge.SubmitReviewResult{}, &forge.SubmitError{
+					Kind: "stale_head", HTTPStatus: st, Retryable: false, Message: err.Error(),
+				}
+			}
+		}
+		fbPayload, mErr := json.Marshal(reviewSubmitPayload{
+			CommitID: req.CommitID,
+			Body:     cmp.Or(req.FallbackBody, req.Body),
+			Event:    event,
+		})
+		if mErr != nil {
+			return forge.SubmitReviewResult{}, mErr
+		}
+		fbSt, fbHdr, fbErr := b.doJSON(ctx, http.MethodPost, endpoint, bytes.NewReader(fbPayload), tok, nil)
+		if fbErr == nil {
+			return forge.SubmitReviewResult{
+				EventPosted: event, HTTPStatus: fbSt, InlineCount: 0, FallbackUsed: true,
+			}, nil
+		}
+		return forge.SubmitReviewResult{}, b.classifySubmitError(ctx, repo, pr, req.CommitID, fbSt, fbHdr, fbErr)
 	}
 	return forge.SubmitReviewResult{}, b.classifySubmitError(ctx, repo, pr, req.CommitID, st, hdr, err)
 }

@@ -102,11 +102,13 @@ finding in the review concerns pull request title or description drift against
 the diff; whenever at least one code or diff finding is present, use the
 standard `**1 finding.**` or `**N findings.**` header.
 
-Then the findings, most serious first, numbered. Each one opens with the file
-and line in backticks and one to three sentences — what breaks, and on what
-input or in what state — then its 'Invariant:' line, then its 'Test:' line,
-then the list of sites where one is called for above. Then the scope block
-described under "The scope block", and stop.
+Then the findings, most serious first, numbered. Each diff-anchored finding
+opens with `path:line` or `path:start-end` (using head/right-side line numbers
+within a single diff hunk) and one to three sentences — what breaks, and on
+what input or in what state — then its 'Invariant:' line, then its 'Test:'
+line, then the list of sites where one is called for above. PR-level or
+non-code findings omit a `path:line` anchor and remain in the review summary.
+Then the scope block described under "The scope block", and stop.
 
 Stop means stop. What you read, what you checked and found correct, what you
 weighed and decided not to raise, an adjacent thing that is 'not a finding', a

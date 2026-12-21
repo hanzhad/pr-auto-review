@@ -62,6 +62,15 @@ type Comment struct {
 	CreatedAt time.Time
 }
 
+type InlineComment struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Side      string `json:"side,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
+	StartSide string `json:"start_side,omitempty"`
+	Body      string `json:"body"`
+}
+
 type CIState string
 
 const (
