@@ -106,8 +106,6 @@ Run the verification suite before opening a pull request:
 ```sh
 go vet ./...
 go test -race ./...
-python3 -m unittest discover -s tests -v
-python3 -m compileall -q scripts tests
-python3 scripts/scan.py --tree .
-python3 scripts/scan.py --history
+go run ./cmd/repo-scan --tree .
+go run ./cmd/repo-scan --history
 ```

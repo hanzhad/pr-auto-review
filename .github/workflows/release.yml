@@ -20,11 +20,8 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.24'
-      - name: Scan tree and run Python tests
-        run: |
-          python3 scripts/scan.py --tree .
-          python3 -m compileall -q scripts tests
-          python3 -m unittest discover -s tests -v
+      - name: Scan tree
+        run: go run ./cmd/repo-scan --tree .
       - name: Vet, test, and run compiled-binary smoke suite
         run: |
           go vet ./...
