@@ -306,6 +306,105 @@ func TestMachineMarkAndLegacyRecognition(t *testing.T) {
 	}
 }
 
+func TestMachineMarkNonBlocking(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	const ts int64 = 1797465600
+
+	cases := []struct {
+		name            string
+		verdict         model.Verdict
+		wantVerdict     string
+		wantCount       int
+		wantNonBlocking bool
+	}{
+		{
+			name:            "findings_non_blocking",
+			verdict:         model.Verdict{Kind: model.VerdictFindings, Findings: 2, NonBlocking: true},
+			wantVerdict:     "findings",
+			wantCount:       2,
+			wantNonBlocking: true,
+		},
+		{
+			name:            "findings_blocking",
+			verdict:         model.Verdict{Kind: model.VerdictFindings, Findings: 2, NonBlocking: false},
+			wantVerdict:     "findings",
+			wantCount:       2,
+			wantNonBlocking: false,
+		},
+		{
+			name:            "clean_ignores_non_blocking",
+			verdict:         model.Verdict{Kind: model.VerdictClean, Findings: 0, NonBlocking: true},
+			wantVerdict:     "clean",
+			wantCount:       0,
+			wantNonBlocking: false,
+		},
+		{
+			name:            "skipped_low_risk_ignores_non_blocking",
+			verdict:         model.Verdict{Kind: model.VerdictSkippedLowRisk, Findings: 0, NonBlocking: true},
+			wantVerdict:     "clean",
+			wantCount:       0,
+			wantNonBlocking: false,
+		},
+		{
+			name:            "skipped_generated_ignores_non_blocking",
+			verdict:         model.Verdict{Kind: model.VerdictSkippedGenerated, Findings: 0, NonBlocking: true},
+			wantVerdict:     "clean",
+			wantCount:       0,
+			wantNonBlocking: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mark := prompt.MachineMark(sha, tc.verdict, ts)
+			if mark.Verdict != tc.wantVerdict || mark.Findings != tc.wantCount || mark.NonBlocking != tc.wantNonBlocking {
+				t.Fatalf("MachineMark = %+v, want verdict=%q findings=%d non_blocking=%v",
+					mark, tc.wantVerdict, tc.wantCount, tc.wantNonBlocking)
+			}
+
+			formatted, err := prompt.FormatMachineMark(mark)
+			if err != nil {
+				t.Fatalf("FormatMachineMark: %v", err)
+			}
+			hasNonBlocking := strings.Contains(formatted, `"non_blocking":true`)
+			hasAnyNonBlockingKey := strings.Contains(formatted, `"non_blocking"`)
+			if tc.wantNonBlocking {
+				if !hasNonBlocking {
+					t.Fatalf("FormatMachineMark(%+v) = %q, want \"non_blocking\":true", mark, formatted)
+				}
+			} else if hasAnyNonBlockingKey {
+				t.Fatalf("FormatMachineMark(%+v) = %q, must omit non_blocking", mark, formatted)
+			}
+
+			parsed, err := prompt.ParseMachineMark(formatted)
+			if err != nil {
+				t.Fatalf("ParseMachineMark(%q): %v", formatted, err)
+			}
+			if parsed != mark || parsed.NonBlocking != tc.wantNonBlocking {
+				t.Fatalf("ParseMachineMark = %+v, want %+v", parsed, mark)
+			}
+
+			body, err := prompt.FormatReviewWithMark("review body", sha, tc.verdict, ts)
+			if err != nil {
+				t.Fatalf("FormatReviewWithMark: %v", err)
+			}
+			if tc.wantNonBlocking != strings.Contains(body, `"non_blocking":true`) {
+				t.Fatalf("FormatReviewWithMark body non_blocking presence mismatch:\n%s", body)
+			}
+			if !tc.wantNonBlocking && strings.Contains(body, `"non_blocking"`) {
+				t.Fatalf("FormatReviewWithMark body must omit non_blocking:\n%s", body)
+			}
+			parsedBody, err := prompt.ParseMachineMark(body)
+			if err != nil {
+				t.Fatalf("ParseMachineMark(body): %v", err)
+			}
+			if parsedBody != mark {
+				t.Fatalf("ParseMachineMark(body) = %+v, want %+v", parsedBody, mark)
+			}
+		})
+	}
+}
+
 func firstDiffContext(want, got string) string {
 	wantLines := strings.Split(want, "\n")
 	gotLines := strings.Split(got, "\n")

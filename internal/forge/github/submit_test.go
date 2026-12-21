@@ -117,6 +117,11 @@ func TestSubmitReviewAppAndPAT(t *testing.T) {
 		{"pat_self_pr_findings_fallback", patForge, "Bearer " + patTok, model.Verdict{Kind: model.VerdictFindings, Findings: 3}, "Alice", "COMMENT"},
 		{"pat_comment_only_clean", patCommentOnly, "Bearer " + patTok, model.Verdict{Kind: model.VerdictClean}, "bob", "COMMENT"},
 		{"pat_comment_only_findings", patCommentOnly, "Bearer " + patTok, model.Verdict{Kind: model.VerdictFindings, Findings: 1}, "bob", "COMMENT"},
+		{"app_findings_non_blocking", appForge, "Bearer " + instTok, model.Verdict{Kind: model.VerdictFindings, Findings: 1, NonBlocking: true}, "bob", "COMMENT"},
+		{"app_findings_blocking", appForge, "Bearer " + instTok, model.Verdict{Kind: model.VerdictFindings, Findings: 2, NonBlocking: false}, "bob", "REQUEST_CHANGES"},
+		{"pat_other_author_findings_non_blocking", patForge, "Bearer " + patTok, model.Verdict{Kind: model.VerdictFindings, Findings: 2, NonBlocking: true}, "bob", "COMMENT"},
+		{"pat_other_author_findings_blocking", patForge, "Bearer " + patTok, model.Verdict{Kind: model.VerdictFindings, Findings: 2, NonBlocking: false}, "bob", "REQUEST_CHANGES"},
+		{"pat_comment_only_findings_non_blocking", patCommentOnly, "Bearer " + patTok, model.Verdict{Kind: model.VerdictFindings, Findings: 1, NonBlocking: true}, "bob", "COMMENT"},
 	}
 
 	for _, tc := range cases {
