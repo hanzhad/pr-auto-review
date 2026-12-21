@@ -504,7 +504,7 @@ func (c *patClient) SubmitReview(ctx context.Context, repo string, pr int, req f
 	if err := validateRepoPR(repo, pr); err != nil {
 		return forge.SubmitReviewResult{}, err
 	}
-	event := reviewEvent(req.Verdict.Kind)
+	event := reviewEvent(req.Verdict)
 	if c.profile.CommentOnly {
 		event = "COMMENT"
 	} else if event != "COMMENT" && req.PRAuthor != "" {
@@ -519,11 +519,14 @@ func (c *patClient) SubmitReview(ctx context.Context, repo string, pr int, req f
 	return c.submitReview(ctx, repo, pr, event, req)
 }
 
-func reviewEvent(kind model.VerdictKind) string {
-	switch kind {
+func reviewEvent(v model.Verdict) string {
+	switch v.Kind {
 	case model.VerdictClean:
 		return "APPROVE"
 	case model.VerdictFindings:
+		if v.NonBlocking {
+			return "COMMENT"
+		}
 		return "REQUEST_CHANGES"
 	default:
 		return "COMMENT"

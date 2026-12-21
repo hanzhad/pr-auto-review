@@ -93,8 +93,14 @@ anything whether you are asking them for a change. It is one of
   **No findings.** — <what the change does, one line>
   **1 finding.** — <what the change does, one line>
   **4 findings.** — <what the change does, one line>
+  **1 non-blocking finding.** — <what the change does, one line>
+  **4 non-blocking findings.** — <what the change does, one line>
 
-and the number is exactly how many numbered points follow.
+and the number is exactly how many numbered points follow. Use
+`**1 non-blocking finding.**` or `**N non-blocking findings.**` only when every
+finding in the review concerns pull request title or description drift against
+the diff; whenever at least one code or diff finding is present, use the
+standard `**1 finding.**` or `**N findings.**` header.
 
 Then the findings, most serious first, numbered. Each one opens with the file
 and line in backticks and one to three sentences — what breaks, and on what

@@ -115,12 +115,13 @@ func MachineMark(sha string, verdict model.Verdict, ts int64) model.MachineMark 
 		findings = 0
 	}
 	return model.MachineMark{
-		Version:  1,
-		Tool:     "auto-review",
-		SHA:      sha,
-		Verdict:  v,
-		Findings: findings,
-		TS:       ts,
+		Version:     1,
+		Tool:        "auto-review",
+		SHA:         sha,
+		Verdict:     v,
+		Findings:    findings,
+		NonBlocking: verdict.Kind == model.VerdictFindings && verdict.NonBlocking,
+		TS:          ts,
 	}
 }
 
