@@ -119,6 +119,9 @@ func TestCLIHelpVersionAndProbe(t *testing.T) {
 						t.Errorf("--help output missing %q: %s", tok, combined)
 					}
 				}
+				if strings.Contains(strings.ToLower(combined), "mcp") {
+					t.Errorf("--help output must omit mcp: %s", combined)
+				}
 			},
 		},
 		{
@@ -172,6 +175,36 @@ func TestCLIHelpVersionAndProbe(t *testing.T) {
 				errMsg, _ := payload["error"].(string)
 				if strings.TrimSpace(errMsg) == "" {
 					t.Fatalf("unknown command --json expected non-empty error: %v", payload)
+				}
+			},
+		},
+		{
+			name:     "mcp-removed-text",
+			args:     []string{"mcp"},
+			wantExit: 1,
+			checkOut: func(t *testing.T, stdout, stderr string) {
+				combined := stdout + stderr
+				if !strings.Contains(combined, "unknown command: mcp") {
+					t.Fatalf("mcp expected unknown command error, got stdout=%q stderr=%q", stdout, stderr)
+				}
+			},
+		},
+		{
+			name:     "mcp-removed-json",
+			args:     []string{"mcp", "--json"},
+			wantExit: 1,
+			checkOut: func(t *testing.T, stdout, stderr string) {
+				var payload map[string]any
+				if err := json.Unmarshal([]byte(stdout), &payload); err != nil {
+					t.Fatalf("mcp --json invalid JSON: %v (stdout=%q stderr=%q)", err, stdout, stderr)
+				}
+				ok, exists := payload["ok"].(bool)
+				if !exists || ok {
+					t.Fatalf("mcp --json expected ok=false, got %v", payload)
+				}
+				errMsg, _ := payload["error"].(string)
+				if !strings.Contains(errMsg, "unknown command: mcp") {
+					t.Fatalf("mcp --json expected unknown command error, got %v", payload)
 				}
 			},
 		},
