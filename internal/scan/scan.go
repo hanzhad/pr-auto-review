@@ -371,25 +371,31 @@ func runGit(repoDir string, args ...string) (string, error) {
 	return string(out), nil
 }
 
+func parseHistoryRecord(record string) (string, string, string, string, error) {
+	parts := strings.SplitN(record, "\x1f", 4)
+	if len(parts) < 4 {
+		return "", "", "", "", fmt.Errorf("malformed git log record")
+	}
+	return parts[0], parts[1], parts[2], parts[3], nil
+}
+
 // ScanHistory scans git commit metadata, paths, binaries, and added diff lines.
 func ScanHistory(repoDir string, revArgs []string, deny []DenyTerm) ([]string, error) {
-	logArgs := append([]string{"log", "--format=%H%x1f%ae%x1f%ce%x1f%B%x1e"}, revArgs...)
+	logArgs := append([]string{"log", "-z", "--format=%H%x1f%ae%x1f%ce%x1f%B"}, revArgs...)
 	logOut, err := runGit(repoDir, logArgs...)
 	if err != nil {
 		return nil, err
 	}
 	always := func(string) bool { return true }
 	var findings []string
-	for _, record := range strings.Split(logOut, "\x1e") {
-		record = strings.Trim(record, "\n")
+	for _, record := range strings.Split(logOut, "\x00") {
 		if record == "" {
 			continue
 		}
-		parts := strings.SplitN(record, "\x1f", 4)
-		if len(parts) < 4 {
-			continue
+		sha, author, committer, message, err := parseHistoryRecord(record)
+		if err != nil {
+			return nil, err
 		}
-		sha, author, committer, message := parts[0], parts[1], parts[2], parts[3]
 		short := sha
 		if len(short) > 12 {
 			short = short[:12]
