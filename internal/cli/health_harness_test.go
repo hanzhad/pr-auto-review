@@ -134,7 +134,7 @@ auth:
 defaults:
   harness: claude-code
   harness_auth: claude-sub
-  model: invalid-model
+  model: --bad-flag
 `, rtDir)
 		if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)

@@ -66,8 +66,8 @@ func (f *FakeHarness) ResolveModel(raw string) (harness.ResolvedModel, error) {
 	if raw == "" {
 		raw = f.DefaultModel()
 	}
-	if !slices.Contains(f.Models(), raw) {
-		return harness.ResolvedModel{}, fmt.Errorf("fake-harness: unsupported model %q", raw)
+	if err := harness.ValidateModelSyntax(raw); err != nil {
+		return harness.ResolvedModel{}, fmt.Errorf("fake-harness: unsupported model %q: %w", raw, err)
 	}
 	return harness.ResolvedModel{Alias: raw, ID: raw}, nil
 }
@@ -113,8 +113,20 @@ func (f *FakeHarness) Execute(ctx context.Context, req harness.InvocationRequest
 			SeedFiles:    map[string]harness.SeedFile{"fake.json": {RelPath: "fake.json", Content: []byte("{}"), Mode: 0o600}},
 			HarvestFiles: []string{"fake.tok"},
 		}, nil
-	}, &env, func() bool {
-		return env.APIErrorStatus != nil && (*env.APIErrorStatus == 401 || *env.APIErrorStatus == 404)
+	}, &env, func(parsed bool, stdout, stderr []byte, _ error) error {
+		if !parsed || env.APIErrorStatus == nil {
+			return nil
+		}
+		detail := f.ExtractError(stdout, stderr)
+		switch *env.APIErrorStatus {
+		case 401:
+			return fmt.Errorf("%w: %s", model.ErrAuthFault, detail)
+		case 404:
+			return fmt.Errorf("%w: %s", model.ErrModelInvalid, detail)
+		case 429:
+			return model.QuotaExhaustedError{RetryAfter: harness.ParseRetryAfter(env.Result), Message: detail}
+		}
+		return nil
 	}, f.ExtractError)
 	if err != nil {
 		return harness.ReviewOutput{}, err
@@ -158,6 +170,17 @@ func (f *FakeHarness) scrubErr(err error) error {
 	msg := f.scrubber().Scrub(err.Error())
 	if errors.Is(err, model.ErrAuthFault) {
 		return fmt.Errorf("%w: %s", model.ErrAuthFault, msg)
+	}
+	if errors.Is(err, model.ErrModelInvalid) {
+		return fmt.Errorf("%w: %s", model.ErrModelInvalid, msg)
+	}
+	var qe model.QuotaExhaustedError
+	if errors.As(err, &qe) {
+		return model.QuotaExhaustedError{RetryAfter: qe.RetryAfter, Message: f.scrubber().Scrub(qe.Message)}
+	}
+	var qep *model.QuotaExhaustedError
+	if errors.As(err, &qep) && qep != nil {
+		return model.QuotaExhaustedError{RetryAfter: qep.RetryAfter, Message: f.scrubber().Scrub(qep.Message)}
 	}
 	return errors.New(msg)
 }

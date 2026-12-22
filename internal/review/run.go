@@ -135,6 +135,8 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 					tokSecret = req.Config.Auth[harnessAuth].TokenSecret
 				}
 				_ = harness.LatchFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), harness.CredKey(tokSecret, req.Store), err.Error(), sc)
+			} else if errors.Is(err, model.ErrModelInvalid) {
+				_ = harness.LatchModelFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), err.Error(), sc)
 			}
 			return RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: prep.PR.HeadSHA, Model: prep.Model}, scrubWrap(sc, err)
 		}

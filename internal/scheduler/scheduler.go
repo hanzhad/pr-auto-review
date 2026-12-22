@@ -169,7 +169,7 @@ func (s *Scheduler) Tick(ctx context.Context, cfg model.Config) (model.StatusSna
 		go s.execJob(ctx, cfg, sc, rtDir, &snap, &mu, sem, &wg, job)
 	}
 	wg.Wait()
-	snap.Phase, snap.Active, snap.RecentResults = "idle", []model.ActiveReview{}, maps.Clone(s.recentResults)
+	snap.Phase, snap.Active, snap.RecentResults, snap.Faults = "idle", []model.ActiveReview{}, maps.Clone(s.recentResults), s.collectFaults(cfg, rtDir, sc)
 	return snap, writeJSON(rtDir, "status.json", snap)
 }
 func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string, r model.RepoConfig, idx int) ([]reviewJob, *model.RateLimitInfo, error) {
@@ -237,7 +237,9 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			modID = rm.ID
 		}
 	}
-	_, fault, fErr := harness.ActiveFault(rtDir, hName, modID, harness.CredKey(hProf.TokenSecret, s.opts.Store))
+	_, authFault, fErr := harness.ActiveFault(rtDir, hName, modID, harness.CredKey(hProf.TokenSecret, s.opts.Store))
+	_, modelFault, mErr := harness.ActiveModelFault(rtDir, hName, modID)
+	fault := (fErr == nil && authFault) || (mErr == nil && modelFault)
 	var jobs []reviewJob
 	for _, pr := range rc.openPRs {
 		if pr.IsDraft || review.MatchesAnyGlob(pr.HeadRef, skipBr) || (skipBots && pr.AuthorIsBot) || (!selfRev && strings.EqualFold(pr.Author, id.Login)) || slices.ContainsFunc(pr.Labels, func(l string) bool {
@@ -248,7 +250,7 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		cached, hasCached := rc.prCache[pr.Number]
 		sameSnap := hasCached && cached.sha == pr.HeadSHA && cached.baseRef == pr.BaseRef && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
 		retargeted := hasCached && (cached.retargeted || (cached.baseRef != "" && cached.baseRef != pr.BaseRef))
-		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable)) {
+		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable && rr.ErrorKind != "auth_fault" && rr.ErrorKind != "model_invalid")) {
 			continue
 		}
 		if sameSnap && cached.skipDecided {
@@ -287,7 +289,7 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		if ci.State == model.CIPending {
 			rc.ciPending[pr.Number] = true
 			continue
-		} else if delete(rc.ciPending, pr.Number); (ci.State == model.CIFailed && ciGate) || (fErr == nil && fault) {
+		} else if delete(rc.ciPending, pr.Number); (ci.State == model.CIFailed && ciGate) || fault {
 			continue
 		}
 		if cached.retargeted {
@@ -343,6 +345,12 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 		rr.Result, rr.Reason, rr.ErrorKind, rr.Retryable = "error", sc.Scrub(err.Error()), "review_failed", true
 		if subErr := (*forge.SubmitError)(nil); errors.Is(err, review.ErrMalformedVerdict) {
 			rr.Result, rr.ErrorKind, rr.Retryable = "malformed_verdict", "malformed_verdict", rr.Attempts < 2
+		} else if errors.Is(err, model.ErrAuthFault) {
+			rr.ErrorKind, rr.Retryable = "auth_fault", false
+		} else if errors.Is(err, model.ErrModelInvalid) {
+			rr.ErrorKind, rr.Retryable = "model_invalid", false
+		} else if errors.Is(err, model.ErrQuotaExhausted) {
+			rr.ErrorKind, rr.Retryable = "quota_exhausted", true
 		} else if errors.As(err, &subErr) {
 			if rr.ErrorKind, rr.Retryable = subErr.Kind, subErr.Retryable; subErr.HTTPStatus > 0 {
 				rr.HTTPStatus = &subErr.HTTPStatus
@@ -479,4 +487,71 @@ func readProcMemMB() (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+func (s *Scheduler) collectFaults(cfg model.Config, rtDir string, sc *secret.Scrubber) []model.HarnessFault {
+	type target struct {
+		hName, modID, credKey string
+	}
+	var targets []target
+	seenTargets := map[target]bool{}
+	d := cfg.Defaults
+	addTarget := func(r model.RepoConfig) {
+		mod := cmp.Or(r.Model, d.Model)
+		hProf := cmp.Or(cfg.Auth[cmp.Or(r.HarnessAuth, d.HarnessAuth)], model.AuthProfile{Kind: cmp.Or(r.Harness, d.Harness)})
+		hName, modID := cmp.Or(hProf.Kind, r.Harness, d.Harness), mod
+		if h, hErr := factory.New(hProf, s.opts.Store, ""); hErr == nil {
+			hName = h.Name()
+			if rm, rErr := h.ResolveModel(cmp.Or(mod, h.DefaultModel())); rErr == nil {
+				modID = rm.ID
+			}
+		}
+		if hName == "" {
+			return
+		}
+		t := target{hName: hName, modID: modID, credKey: harness.CredKey(hProf.TokenSecret, s.opts.Store)}
+		if !seenTargets[t] {
+			seenTargets[t] = true
+			targets = append(targets, t)
+		}
+	}
+	for _, r := range cfg.Repos {
+		if !r.Paused {
+			addTarget(r)
+		}
+	}
+	seenFault := map[string]bool{}
+	var out []model.HarnessFault
+	appendFault := func(kind string, f harness.Fault) {
+		k := kind + "|" + f.Harness + "|" + f.Model
+		if seenFault[k] {
+			return
+		}
+		seenFault[k] = true
+		out = append(out, model.HarnessFault{
+			Kind:      kind,
+			Harness:   f.Harness,
+			Model:     f.Model,
+			Reason:    sc.Scrub(f.Reason),
+			LatchedAt: f.LatchedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	for _, t := range targets {
+		if f, ok, err := harness.ActiveFault(rtDir, t.hName, t.modID, t.credKey); err == nil && ok {
+			appendFault(cmp.Or(f.Kind, harness.FaultKindAuth), f)
+		}
+		if f, ok, err := harness.ActiveModelFault(rtDir, t.hName, t.modID); err == nil && ok {
+			appendFault(cmp.Or(f.Kind, harness.FaultKindModelInvalid), f)
+		}
+	}
+	slices.SortFunc(out, func(a, b model.HarnessFault) int {
+		if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Harness, b.Harness); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Model, b.Model)
+	})
+	return out
 }

@@ -18,7 +18,7 @@ func TestFakeHarnessContract(t *testing.T) {
 		Name:            "fake-harness",
 		ExpectedAliases: []string{"fake"},
 		DefaultModel:    "sonnet",
-		InvalidModel:    "unknown-fake-model",
+		InvalidModel:    "--bad-flag",
 		NewAdapter: func(t *testing.T, r sandbox.Runner, store secret.Store) harness.Harness {
 			if err := store.Set(context.Background(), "fake-tok", []byte(tok)); err != nil {
 				t.Fatalf("store.Set: %v", err)

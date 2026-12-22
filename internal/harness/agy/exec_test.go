@@ -380,6 +380,11 @@ func TestExecuteErrorsAndDeniedActions(t *testing.T) {
 			name: "empty_json_rejected",
 			res:  sandbox.RunResult{Stdout: readAgyFixture(t, "empty.json")},
 		},
+		{
+			name:   "transient_oauth_token_io_timeout_not_auth_fault",
+			res:    sandbox.RunResult{Stderr: []byte("error reading antigravity-oauth-token: i/o timeout"), ExitCode: 1},
+			runErr: errors.New("exit status 1"),
+		},
 	}
 
 	for _, tc := range cases {
