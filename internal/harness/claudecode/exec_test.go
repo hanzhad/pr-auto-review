@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/claudecode"
@@ -242,49 +243,56 @@ func TestExecuteEnvelopeAndAuthFaultErrors(t *testing.T) {
 	})
 
 	cases := []struct {
-		name      string
-		res       sandbox.RunResult
-		runErr    error
-		wantFault bool
+		name             string
+		res              sandbox.RunResult
+		runErr           error
+		wantAuth         bool
+		wantModelInvalid bool
+		wantQuota        bool
+		wantRetryAfter   time.Duration
 	}{
 		{
-			name:      "api_error_401_exit0",
-			res:       sandbox.RunResult{Stdout: readClaudeFixture(t, "error-401.json"), ExitCode: 0},
-			wantFault: true,
+			name:     "api_error_401_exit0",
+			res:      sandbox.RunResult{Stdout: readClaudeFixture(t, "error-401.json"), ExitCode: 0},
+			wantAuth: true,
 		},
 		{
-			name:      "api_error_401_exit1",
-			res:       sandbox.RunResult{Stdout: readClaudeFixture(t, "error-401.json"), ExitCode: 1},
-			runErr:    errors.New("exit status 1"),
-			wantFault: true,
+			name:     "api_error_401_exit1",
+			res:      sandbox.RunResult{Stdout: readClaudeFixture(t, "error-401.json"), ExitCode: 1},
+			runErr:   errors.New("exit status 1"),
+			wantAuth: true,
 		},
 		{
-			name:      "api_error_404",
-			res:       sandbox.RunResult{Stdout: readClaudeFixture(t, "error-404.json"), ExitCode: 1},
-			runErr:    errors.New("exit status 1"),
-			wantFault: true,
+			name:             "api_error_404",
+			res:              sandbox.RunResult{Stdout: readClaudeFixture(t, "error-404.json"), ExitCode: 1},
+			runErr:           errors.New("exit status 1"),
+			wantModelInvalid: true,
 		},
 		{
 			name:      "api_error_429_not_auth_fault",
 			res:       sandbox.RunResult{Stdout: readClaudeFixture(t, "error.json"), ExitCode: 1},
 			runErr:    errors.New("exit status 1"),
-			wantFault: false,
+			wantQuota: true,
 		},
 		{
-			name:      "wrong_type",
-			res:       sandbox.RunResult{Stdout: []byte(`{"type":"system","subtype":"success","is_error":false,"result":"ok","usage":{"output_tokens":5}}`)},
-			wantFault: false,
+			name:           "api_error_429_resets_in",
+			res:            sandbox.RunResult{Stdout: []byte(`{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"You have hit your limit. Resets in 45m"}`), ExitCode: 1},
+			runErr:         errors.New("exit status 1"),
+			wantQuota:      true,
+			wantRetryAfter: 45 * time.Minute,
 		},
 		{
-			name:      "wrong_subtype",
-			res:       sandbox.RunResult{Stdout: []byte(`{"type":"result","subtype":"error_max_turns","is_error":false,"result":"ok","usage":{"output_tokens":5}}`)},
-			wantFault: false,
+			name: "wrong_type",
+			res:  sandbox.RunResult{Stdout: []byte(`{"type":"system","subtype":"success","is_error":false,"result":"ok","usage":{"output_tokens":5}}`)},
 		},
 		{
-			name:      "invalid_json",
-			res:       sandbox.RunResult{Stdout: []byte("not json"), Stderr: []byte("boom"), ExitCode: 1},
-			runErr:    errors.New("exit status 1"),
-			wantFault: false,
+			name: "wrong_subtype",
+			res:  sandbox.RunResult{Stdout: []byte(`{"type":"result","subtype":"error_max_turns","is_error":false,"result":"ok","usage":{"output_tokens":5}}`)},
+		},
+		{
+			name:   "invalid_json",
+			res:    sandbox.RunResult{Stdout: []byte("not json"), Stderr: []byte("boom"), ExitCode: 1},
+			runErr: errors.New("exit status 1"),
 		},
 	}
 
@@ -305,8 +313,23 @@ func TestExecuteEnvelopeAndAuthFaultErrors(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
-			if gotFault := errors.Is(err, model.ErrAuthFault); gotFault != tc.wantFault {
-				t.Fatalf("errors.Is(err, ErrAuthFault) = %v, want %v (err=%v)", gotFault, tc.wantFault, err)
+			if got := errors.Is(err, model.ErrAuthFault); got != tc.wantAuth {
+				t.Fatalf("errors.Is(err, ErrAuthFault) = %v, want %v (err=%v)", got, tc.wantAuth, err)
+			}
+			if got := errors.Is(err, model.ErrModelInvalid); got != tc.wantModelInvalid {
+				t.Fatalf("errors.Is(err, ErrModelInvalid) = %v, want %v (err=%v)", got, tc.wantModelInvalid, err)
+			}
+			if got := errors.Is(err, model.ErrQuotaExhausted); got != tc.wantQuota {
+				t.Fatalf("errors.Is(err, ErrQuotaExhausted) = %v, want %v (err=%v)", got, tc.wantQuota, err)
+			}
+			if tc.wantRetryAfter > 0 {
+				var qe model.QuotaExhaustedError
+				if !errors.As(err, &qe) {
+					t.Fatalf("expected errors.As(err, QuotaExhaustedError), got %v", err)
+				}
+				if qe.RetryAfter != tc.wantRetryAfter {
+					t.Fatalf("RetryAfter = %v, want %v", qe.RetryAfter, tc.wantRetryAfter)
+				}
 			}
 			if strings.Contains(err.Error(), oauthSecret) || strings.Contains(err.Error(), skTok) {
 				t.Fatalf("error leaked secret: %q", err.Error())

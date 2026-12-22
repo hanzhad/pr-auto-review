@@ -240,11 +240,36 @@ func TestResolveModel(t *testing.T) {
 		})
 	}
 
+	passThroughCases := []struct {
+		raw        string
+		wantID     string
+		wantEffort string
+	}{
+		{raw: "helium", wantID: "helium"},
+		{raw: "gemini-5-helium", wantID: "gemini-5-helium"},
+		{raw: "helium:high", wantID: "helium", wantEffort: "high"},
+	}
+	for _, tc := range passThroughCases {
+		t.Run(fmt.Sprintf("passthrough=%q", tc.raw), func(t *testing.T) {
+			got, err := h.ResolveModel(tc.raw)
+			if err != nil {
+				t.Fatalf("ResolveModel(%q) unexpected error: %v", tc.raw, err)
+			}
+			if got.ID != tc.wantID {
+				t.Fatalf("ResolveModel(%q).ID = %q, want %q", tc.raw, got.ID, tc.wantID)
+			}
+			if got.Effort != tc.wantEffort {
+				t.Fatalf("ResolveModel(%q).Effort = %q, want %q", tc.raw, got.Effort, tc.wantEffort)
+			}
+		})
+	}
+
 	invalidCases := []string{
-		"invalid",
-		"unknown-model",
-		"haiku",
-		"gpt-4o",
+		"--bad-flag",
+		"-m",
+		"model\tname",
+		"model\x00name",
+		strings.Repeat("a", harness.MaxModelIDLength+1),
 		"auto:",
 		":high",
 		"orchestrator:bogus",
@@ -446,8 +471,8 @@ func TestAgyContractExpectations(t *testing.T) {
 	if err != nil || def.ID == "" {
 		t.Fatalf("ResolveModel(\"\") = %+v, err=%v", def, err)
 	}
-	if _, err := h.ResolveModel("invalid-agy-model"); err == nil {
-		t.Fatal("ResolveModel(invalid-agy-model) expected error")
+	if _, err := h.ResolveModel("--bad-flag"); err == nil {
+		t.Fatal("ResolveModel(--bad-flag) expected error")
 	}
 	for _, tc := range []struct {
 		text string
@@ -472,7 +497,7 @@ func TestAgyHarnessContract(t *testing.T) {
 		Name:            "agy",
 		ExpectedAliases: []string{"antigravity"},
 		DefaultModel:    "auto",
-		InvalidModel:    "invalid-agy-model",
+		InvalidModel:    "--bad-flag",
 		NewAdapter: func(t *testing.T, r sandbox.Runner, store secret.Store) harness.Harness {
 			if err := store.Set(context.Background(), "agy-oauth", []byte(oauthSec)); err != nil {
 				t.Fatalf("store.Set: %v", err)

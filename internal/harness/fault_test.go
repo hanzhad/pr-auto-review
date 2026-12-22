@@ -374,3 +374,153 @@ func TestCredKeyCrossProcessAndRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateModelSyntax(t *testing.T) {
+	if harness.MaxModelIDLength != 128 {
+		t.Fatalf("MaxModelIDLength = %d, want 128", harness.MaxModelIDLength)
+	}
+	valid := []string{
+		"helium",
+		"claude-sonnet-5-5-medium",
+		"gemini-4-hydrogen:high",
+		strings.Repeat("a", harness.MaxModelIDLength),
+	}
+	for _, raw := range valid {
+		if err := harness.ValidateModelSyntax(raw); err != nil {
+			t.Fatalf("ValidateModelSyntax(%q) unexpected error: %v", raw, err)
+		}
+	}
+	invalid := []string{
+		"",
+		strings.Repeat("a", harness.MaxModelIDLength+1),
+		"--bad-flag",
+		"-m",
+		"model name",
+		"model\tname",
+		" helium",
+		"helium ",
+		"model\x00name",
+		"model\nname",
+		"model\x7fname",
+	}
+	for _, raw := range invalid {
+		if err := harness.ValidateModelSyntax(raw); err == nil {
+			t.Fatalf("ValidateModelSyntax(%q) expected error", raw)
+		}
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want time.Duration
+	}{
+		{"quota exceeded. Resets in 2h 30m", 2*time.Hour + 30*time.Minute},
+		{"Resets in 45m", 45 * time.Minute},
+		{"Resets in 1h5m10s", time.Hour + 5*time.Minute + 10*time.Second},
+		{"Resets in 30 seconds", 30 * time.Second},
+		{"HTTP 429; Retry-After: 120", 120 * time.Second},
+		{"no retry hint in message", 0},
+		{"", 0},
+	}
+	for _, tc := range cases {
+		if got := harness.ParseRetryAfter(tc.msg); got != tc.want {
+			t.Fatalf("ParseRetryAfter(%q) = %v, want %v", tc.msg, got, tc.want)
+		}
+	}
+}
+
+func TestModelFaultLifecycleScrubbingAndSymlinks(t *testing.T) {
+	rtDir := filepath.Join(t.TempDir(), "runtime")
+	store := secret.NewMemoryStore()
+	oauthSec := "model-fault-oauth-" + strings.Repeat("Q2", 8)
+	if err := store.Set(context.Background(), "agy-oauth", []byte(oauthSec)); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	sc := store.Scrubber()
+
+	if err := harness.LatchFault(rtDir, "agy", "auto", "gen:1", "auth 401", sc); err != nil {
+		t.Fatalf("LatchFault: %v", err)
+	}
+	if err := harness.LatchModelFault(rtDir, "agy", "helium", "404 model not found token="+oauthSec, sc); err != nil {
+		t.Fatalf("LatchModelFault: %v", err)
+	}
+
+	faultsDir := filepath.Join(rtDir, "faults")
+	entries, err := os.ReadDir(faultsDir)
+	if err != nil {
+		t.Fatalf("ReadDir(%s): %v", faultsDir, err)
+	}
+	foundModelFile := false
+	for _, e := range entries {
+		if e.Name() == "agy.json" {
+			continue
+		}
+		foundModelFile = true
+		p := filepath.Join(faultsDir, e.Name())
+		info, err := os.Lstat(p)
+		if err != nil {
+			t.Fatalf("Lstat(%s): %v", p, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+			t.Fatalf("unexpected model fault file mode for %s: %v", e.Name(), info.Mode())
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", p, err)
+		}
+		if strings.Contains(string(raw), oauthSec) {
+			t.Fatalf("model fault file leaked secret: %s", raw)
+		}
+		if !strings.Contains(string(raw), "[REDACTED]") {
+			t.Fatalf("model fault file missing [REDACTED]: %s", raw)
+		}
+	}
+	if !foundModelFile {
+		t.Fatalf("expected model fault file in %s, entries=%v", faultsDir, entries)
+	}
+
+	if f, ok, err := harness.ActiveModelFault(rtDir, "agy", "helium"); err != nil || !ok {
+		t.Fatalf("ActiveModelFault(agy, helium) = (%+v, %v, %v), want ok=true", f, ok, err)
+	}
+	if f, ok, err := harness.ActiveModelFault(rtDir, "agy", "flash"); err != nil || ok {
+		t.Fatalf("ActiveModelFault(agy, flash) = (%+v, %v, %v), want ok=false", f, ok, err)
+	}
+	if f, ok, err := harness.ActiveModelFault(rtDir, "claude-code", "helium"); err != nil || ok {
+		t.Fatalf("ActiveModelFault(claude-code, helium) = (%+v, %v, %v), want ok=false", f, ok, err)
+	}
+
+	if err := harness.ClearModelFaults(rtDir); err != nil {
+		t.Fatalf("ClearModelFaults: %v", err)
+	}
+	if _, ok, err := harness.ActiveModelFault(rtDir, "agy", "helium"); err != nil || ok {
+		t.Fatalf("ActiveModelFault after ClearModelFaults = (%v, %v), want (false, nil)", ok, err)
+	}
+	if _, ok, err := harness.ActiveFault(rtDir, "agy", "auto", "gen:1"); err != nil || !ok {
+		t.Fatalf("auth fault should remain after ClearModelFaults: ok=%v err=%v", ok, err)
+	}
+
+	t.Run("refuses-symlinked-faults-dir", func(t *testing.T) {
+		base := t.TempDir()
+		symRT := filepath.Join(base, "rt")
+		if err := os.MkdirAll(symRT, 0o700); err != nil {
+			t.Fatalf("mkdir symRT: %v", err)
+		}
+		target := filepath.Join(base, "elsewhere")
+		if err := os.MkdirAll(target, 0o700); err != nil {
+			t.Fatalf("mkdir target: %v", err)
+		}
+		if err := os.Symlink(target, filepath.Join(symRT, "faults")); err != nil {
+			t.Fatalf("symlink faults: %v", err)
+		}
+		if err := harness.LatchModelFault(symRT, "agy", "helium", "404", nil); err == nil {
+			t.Fatal("LatchModelFault succeeded through symlinked faults dir")
+		}
+		if _, _, err := harness.ActiveModelFault(symRT, "agy", "helium"); err == nil {
+			t.Fatal("ActiveModelFault succeeded through symlinked faults dir")
+		}
+		if err := harness.ClearModelFaults(symRT); err == nil {
+			t.Fatal("ClearModelFaults succeeded through symlinked faults dir")
+		}
+	})
+}
