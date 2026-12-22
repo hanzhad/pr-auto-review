@@ -30,13 +30,15 @@ type TrackerHealth struct {
 	Error   string `json:"error"`
 }
 type HarnessHealth struct {
-	Profile   string `json:"profile"`
-	Kind      string `json:"kind"`
-	Model     string `json:"model"`
-	OK        bool   `json:"ok"`
-	Faulted   bool   `json:"faulted"`
-	FaultKind string `json:"fault_kind,omitempty"`
-	Error     string `json:"error"`
+	Profile       string `json:"profile"`
+	Kind          string `json:"kind"`
+	Model         string `json:"model"`
+	OK            bool   `json:"ok"`
+	Faulted       bool   `json:"faulted"`
+	FaultKind     string `json:"fault_kind,omitempty"`
+	Cooldown      bool   `json:"cooldown,omitempty"`
+	CooldownUntil string `json:"cooldown_until,omitempty"`
+	Error         string `json:"error"`
 }
 type HealthPayload struct {
 	OK         bool            `json:"ok"`
@@ -135,6 +137,7 @@ func probeTrackerHealth(ctx context.Context, cfg model.Config, store secret.Stor
 
 func probeHarnessHealth(ctx context.Context, runtimeDir string, cfg model.Config, names []string, store secret.Store, sc *secret.Scrubber) []HarnessHealth {
 	out := make([]HarnessHealth, 0, len(names))
+	now := time.Now()
 	for _, name := range names {
 		prof, models := cfg.Auth[name], []string(nil)
 		addM := func(m string) {
@@ -142,24 +145,39 @@ func probeHarnessHealth(ctx context.Context, runtimeDir string, cfg model.Config
 				models = append(models, m)
 			}
 		}
-		if cfg.Defaults.HarnessAuth == name {
+		for _, rt := range cfg.Defaults.Routes {
+			if rt.HarnessAuth == name {
+				addM(rt.EffectiveModel())
+			}
+		}
+		if cfg.Defaults.HarnessAuth == name && len(cfg.Defaults.Routes) == 0 {
 			addM(cfg.Defaults.Model)
 		}
 		for _, r := range cfg.Repos {
-			if cmp.Or(r.Harness, cfg.Defaults.Harness) == prof.Kind && cmp.Or(r.HarnessAuth, cfg.Defaults.HarnessAuth) == name {
+			for _, rt := range r.Routes {
+				if rt.HarnessAuth == name {
+					addM(rt.EffectiveModel())
+				}
+			}
+			if len(r.Routes) == 0 && cmp.Or(r.Harness, cfg.Defaults.Harness) == prof.Kind && cmp.Or(r.HarnessAuth, cfg.Defaults.HarnessAuth) == name {
 				addM(cmp.Or(r.Model, cfg.Defaults.Model))
 			}
 		}
 		if len(models) == 0 {
 			addM(map[bool]string{true: cfg.Defaults.Model}[prof.Kind == cfg.Defaults.Harness || cfg.Defaults.Harness == ""])
 		}
+		credKey := harness.CredKey(prof.TokenSecret, store)
 		for _, m := range models {
 			hh := HarnessHealth{Profile: name, Kind: prof.Kind, Model: m}
 			if h, err := factory.New(prof, store, ""); err != nil {
 				hh.Error = sc.Scrub(err.Error())
 			} else if rm, err := h.ResolveModel(cmp.Or(m, h.DefaultModel())); err != nil {
 				hh.Model, hh.Error = cmp.Or(m, h.DefaultModel()), sc.Scrub(err.Error())
-			} else if fault, faulted, fErr := harness.ActiveFault(runtimeDir, h.Name(), rm.ID, harness.CredKey(prof.TokenSecret, store)); fErr != nil {
+			} else if authF, authFaulted, afErr := harness.ActiveAuthFault(runtimeDir, name, h.Name(), credKey); afErr != nil {
+				hh.Model, hh.Error = rm.Alias, sc.Scrub(afErr.Error())
+			} else if authFaulted {
+				hh.Model, hh.Faulted, hh.FaultKind, hh.Error = rm.Alias, true, harness.FaultKindAuth, cmp.Or(sc.Scrub(authF.Reason), "latched authentication fault")
+			} else if fault, faulted, fErr := harness.ActiveFault(runtimeDir, h.Name(), rm.ID, credKey); fErr != nil {
 				hh.Model, hh.Error = rm.Alias, sc.Scrub(fErr.Error())
 			} else if faulted {
 				hh.Model, hh.Faulted, hh.FaultKind, hh.Error = rm.Alias, true, harness.FaultKindAuth, cmp.Or(sc.Scrub(fault.Reason), "latched authentication fault")
@@ -167,6 +185,10 @@ func probeHarnessHealth(ctx context.Context, runtimeDir string, cfg model.Config
 				hh.Model, hh.Error = rm.Alias, sc.Scrub(mErr.Error())
 			} else if mFaulted {
 				hh.Model, hh.Faulted, hh.FaultKind, hh.Error = rm.Alias, true, harness.FaultKindModelInvalid, cmp.Or(sc.Scrub(mFault.Reason), "latched model fault")
+			} else if cd, cdActive, cdErr := findActiveCooldown(runtimeDir, name, h.Name(), m, rm.Alias, rm.ID, now); cdErr != nil {
+				hh.Model, hh.Error = rm.Alias, sc.Scrub(cdErr.Error())
+			} else if cdActive {
+				hh.Model, hh.Cooldown, hh.CooldownUntil, hh.Error = rm.Alias, true, cd.Until.UTC().Format(time.RFC3339), cmp.Or(sc.Scrub(cd.Reason), "route cooldown active")
 			} else {
 				hh.Model = rm.Alias
 				pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -181,4 +203,20 @@ func probeHarnessHealth(ctx context.Context, runtimeDir string, cfg model.Config
 		}
 	}
 	return out
+}
+
+func findActiveCooldown(runtimeDir, harnessAuth, harnessName, rawModel, alias, modelID string, now time.Time) (harness.Cooldown, bool, error) {
+	var candidates []string
+	for _, c := range []string{modelID, alias, rawModel} {
+		if c != "" && !slices.Contains(candidates, c) {
+			candidates = append(candidates, c)
+		}
+	}
+	for _, c := range candidates {
+		cd, ok, err := harness.ActiveCooldown(runtimeDir, harnessAuth, harnessName, c, now)
+		if err != nil || ok {
+			return cd, ok, err
+		}
+	}
+	return harness.Cooldown{}, false, nil
 }

@@ -18,16 +18,18 @@ import (
 const (
 	FaultKindAuth         = "auth"
 	FaultKindModelInvalid = "model_invalid"
+	DefaultQuotaCooldown  = 15 * time.Minute
 )
 
 // Fault records a latched authentication or model fault for a harness tuple.
 type Fault struct {
-	Kind      string    `json:"kind,omitempty"`
-	Harness   string    `json:"harness"`
-	Model     string    `json:"model"`
-	CredKey   string    `json:"cred_key"`
-	Reason    string    `json:"reason"`
-	LatchedAt time.Time `json:"latched_at"`
+	Kind        string    `json:"kind,omitempty"`
+	Harness     string    `json:"harness"`
+	HarnessAuth string    `json:"harness_auth,omitempty"`
+	Model       string    `json:"model"`
+	CredKey     string    `json:"cred_key"`
+	Reason      string    `json:"reason"`
+	LatchedAt   time.Time `json:"latched_at"`
 }
 
 type credentialKeyer interface {
@@ -324,4 +326,96 @@ func ClearModelFaults(runtimeDir string) error {
 		}
 	}
 	return nil
+}
+
+// Cooldown records a temporary quota cooldown for a harness profile and model.
+type Cooldown struct {
+	Harness     string    `json:"harness"`
+	HarnessAuth string    `json:"harness_auth,omitempty"`
+	Model       string    `json:"model"`
+	Reason      string    `json:"reason"`
+	Until       time.Time `json:"until"`
+}
+
+func hashedFaultPath(runtimeDir, prefix, key string) (string, string, error) {
+	if strings.TrimSpace(runtimeDir) == "" {
+		return "", "", errors.New("runtime_dir is empty")
+	}
+	sum := sha256.Sum256([]byte(key))
+	dir := filepath.Join(runtimeDir, "faults")
+	return dir, filepath.Join(dir, prefix+hex.EncodeToString(sum[:])[:16]+".json"), nil
+}
+
+func writeHashedRecord(runtimeDir, prefix, key string, rec any) error {
+	dir, p, err := hashedFaultPath(runtimeDir, prefix, key)
+	if err != nil {
+		return err
+	}
+	if err := cmp.Or(secret.EnsureRuntimeDir(runtimeDir), secret.EnsureRuntimeDir(dir)); err != nil {
+		return err
+	}
+	if _, err := checkExistingRegularFile(p); err != nil {
+		return err
+	}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	return writeFaultAtomic(dir, p, append(data, '\n'))
+}
+
+func readHashedRecord(runtimeDir, prefix, key string, out any) (bool, error) {
+	dir, p, err := hashedFaultPath(runtimeDir, prefix, key)
+	if err != nil {
+		return false, err
+	}
+	for _, check := range []struct {
+		fn func(string) (bool, error)
+		v  string
+	}{{checkExistingDir, runtimeDir}, {checkExistingDir, dir}, {checkExistingRegularFile, p}} {
+		ok, err := check.fn(check.v)
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	data, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, json.Unmarshal(data, out)
+}
+
+// LatchAuthFault writes a scrubbed auth fault scoped to a harness_auth profile.
+func LatchAuthFault(runtimeDir, harnessAuth, harnessName, credKey, reason string, scrubber *secret.Scrubber) error {
+	rec := Fault{Kind: FaultKindAuth, Harness: harnessName, HarnessAuth: harnessAuth, CredKey: credKey, Reason: cmp.Or(scrubber, secret.NewScrubber()).Scrub(reason), LatchedAt: time.Now().UTC()}
+	return writeHashedRecord(runtimeDir, "auth-", cmp.Or(harnessAuth, harnessName), rec)
+}
+
+// ActiveAuthFault returns the latched auth fault for (harnessAuth, credKey).
+func ActiveAuthFault(runtimeDir, harnessAuth, harnessName, credKey string) (Fault, bool, error) {
+	var f Fault
+	ok, err := readHashedRecord(runtimeDir, "auth-", cmp.Or(harnessAuth, harnessName), &f)
+	if err != nil || !ok || f.HarnessAuth != harnessAuth || f.CredKey != credKey {
+		return Fault{}, false, err
+	}
+	return f, true, nil
+}
+
+// LatchCooldown writes a scrubbed quota cooldown for (harnessAuth, harnessName, modelName).
+func LatchCooldown(runtimeDir, harnessName, harnessAuth, modelName string, until time.Time, reason string, scrubber *secret.Scrubber) error {
+	rec := Cooldown{Harness: harnessName, HarnessAuth: harnessAuth, Model: modelName, Reason: cmp.Or(scrubber, secret.NewScrubber()).Scrub(reason), Until: until.UTC()}
+	return writeHashedRecord(runtimeDir, "cooldown-", cmp.Or(harnessAuth, harnessName)+"|"+modelName, rec)
+}
+
+// ActiveCooldown returns the cooldown when it matches and now is before Until.
+func ActiveCooldown(runtimeDir, harnessAuth, harnessName, modelName string, now time.Time) (Cooldown, bool, error) {
+	var c Cooldown
+	ok, err := readHashedRecord(runtimeDir, "cooldown-", cmp.Or(harnessAuth, harnessName)+"|"+modelName, &c)
+	if err != nil || !ok || c.HarnessAuth != harnessAuth || c.Harness != harnessName || c.Model != modelName || !now.Before(c.Until) {
+		return Cooldown{}, false, err
+	}
+	return c, true, nil
 }

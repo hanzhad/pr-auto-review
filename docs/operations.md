@@ -123,3 +123,30 @@ The daemon writes scrubbed JSON lines to `<runtime_dir>/daemon.log` (rotated at 
 - **`security perimeter violation: /var/run/docker.sock exists`:** Remove the `docker.sock` mount from the container configuration immediately.
 - **No PRs reviewed with `github-pat`:** By default `github-pat` reviews only PRs assigned to the token login. Enable `review_all: true` or pass `--all` to `repo add`.
 - **Reviews remain skipped:** Verify CI status (`ci_gate: true` skips failed or pending CI) and confirm the PR does not carry the `no-review` label.
+
+## 6. Ordered Fallback Routes
+
+Define `routes` under `defaults` or a repository entry to configure ordered fallback across credentials, models, and harnesses.
+
+```yaml
+defaults:
+  forge: github
+  forge_auth: app
+  tracker: github-issues
+  routes:
+    - harness: agy
+      harness_auth: agy_primary
+      model: sonnet
+      effort: high
+    - harness: agy
+      harness_auth: agy_secondary
+      model: flash
+    - harness: claude-code
+      harness_auth: cc_primary
+      model: sonnet
+```
+
+- **Backward compatibility:** Existing `harness`, `harness_auth`, and `model` fields resolve as a single route. Do not mix `routes` with legacy fields in the same `defaults` or `repo` block.
+- **Effort suffixes:** `effort` applies only to `agy` routes whose `model` does not contain `:`.
+- **Scoped faults and cooldowns:** Authentication faults apply per `harness_auth` profile. Model faults apply per `(harness, model)`. Quota exhaustion applies a temporary cooldown per `(harness_auth, model)` (default `15m`).
+- **Observability:** `status --json` reports `faults[].harness_auth` and active `cooldowns[]`. `health --json` reports `cooldown` and `cooldown_until` on harness entries.

@@ -33,6 +33,7 @@ type RunRequest struct {
 	Forge                                    forge.Forge
 	Tracker                                  tracker.Tracker
 	Harness                                  harness.Harness
+	Route                                    *model.RouteConfig
 }
 
 type RunResult struct {
@@ -68,9 +69,14 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		return RunResult{}, errors.New("invalid review run request")
 	}
 	sc := harness.ScrubberOf(req.Store)
+	modelOverride := ""
+	if req.Route != nil {
+		modelOverride = req.Route.EffectiveModel()
+	}
 	prep, err := Prepare(ctx, PrepareRequest{
 		Repo: req.Repo, CloneRoot: req.CloneRoot, RemoteURL: req.RemoteURL,
-		PR: req.PR, Config: req.Config, Forge: req.Forge, Tracker: req.Tracker,
+		ModelOverride: modelOverride,
+		PR:            req.PR, Config: req.Config, Forge: req.Forge, Tracker: req.Tracker,
 	})
 	if err != nil {
 		return RunResult{}, scrubWrap(sc, err)
@@ -90,6 +96,9 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 			harnessAuth = cmp.Or(r.HarnessAuth, harnessAuth)
 			break
 		}
+	}
+	if req.Route != nil {
+		harnessAuth = req.Route.HarnessAuth
 	}
 
 	var verdict model.Verdict
@@ -134,9 +143,18 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 				if harnessAuth != "" {
 					tokSecret = req.Config.Auth[harnessAuth].TokenSecret
 				}
-				_ = harness.LatchFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), harness.CredKey(tokSecret, req.Store), err.Error(), sc)
+				credKey := harness.CredKey(tokSecret, req.Store)
+				_ = harness.LatchAuthFault(rtDir, harnessAuth, req.Harness.Name(), credKey, err.Error(), sc)
+				_ = harness.LatchFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), credKey, err.Error(), sc)
 			} else if errors.Is(err, model.ErrModelInvalid) {
 				_ = harness.LatchModelFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), err.Error(), sc)
+			} else if errors.Is(err, model.ErrQuotaExhausted) {
+				retryAfter := harness.DefaultQuotaCooldown
+				var qe model.QuotaExhaustedError
+				if errors.As(err, &qe) && qe.RetryAfter > 0 {
+					retryAfter = qe.RetryAfter
+				}
+				_ = harness.LatchCooldown(rtDir, req.Harness.Name(), harnessAuth, cmp.Or(prep.Model, rm.ID), time.Now().UTC().Add(retryAfter), err.Error(), sc)
 			}
 			return RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: prep.PR.HeadSHA, Model: prep.Model}, scrubWrap(sc, err)
 		}

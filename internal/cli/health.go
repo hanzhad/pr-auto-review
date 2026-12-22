@@ -63,11 +63,14 @@ func formatHealthText(hp daemon.HealthPayload) string {
 		fmt.Fprintf(&b, "tracker=%s\tkind=%s\tok=%v\terror=%s\n", th.Profile, th.Kind, th.OK, th.Error)
 	}
 	for _, hh := range hp.Harnesses {
+		extra := ""
 		if hh.FaultKind != "" {
-			fmt.Fprintf(&b, "harness=%s\tkind=%s\tmodel=%s\tok=%v\tfaulted=%v\tfault_kind=%s\terror=%s\n", hh.Profile, hh.Kind, hh.Model, hh.OK, hh.Faulted, hh.FaultKind, hh.Error)
-		} else {
-			fmt.Fprintf(&b, "harness=%s\tkind=%s\tmodel=%s\tok=%v\tfaulted=%v\terror=%s\n", hh.Profile, hh.Kind, hh.Model, hh.OK, hh.Faulted, hh.Error)
+			extra += fmt.Sprintf("\tfault_kind=%s", hh.FaultKind)
 		}
+		if hh.Cooldown {
+			extra += fmt.Sprintf("\tcooldown=true\tcooldown_until=%s", hh.CooldownUntil)
+		}
+		fmt.Fprintf(&b, "harness=%s\tkind=%s\tmodel=%s\tok=%v\tfaulted=%v%s\terror=%s\n", hh.Profile, hh.Kind, hh.Model, hh.OK, hh.Faulted, extra, hh.Error)
 	}
 	return b.String()
 }

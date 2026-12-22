@@ -24,6 +24,7 @@ import (
 
 type PrepareRequest struct {
 	Repo, CloneRoot, RemoteURL string
+	ModelOverride              string
 	PR                         int
 	Config                     model.Config
 	Forge                      forge.Forge
@@ -106,7 +107,9 @@ func Prepare(ctx context.Context, req PrepareRequest) (PreparedReview, error) {
 			}
 		}
 	}
-	if small != "" && under > 0 && lines < under {
+	if req.ModelOverride != "" {
+		selModel = req.ModelOverride
+	} else if small != "" && under > 0 && lines < under {
 		selModel = small
 	}
 	if p, err := time.ParseDuration(d.Timeout); err == nil && p > 0 {
