@@ -31,6 +31,7 @@ import (
 
 type Options struct {
 	Store         secret.Store
+	Now           func() time.Time
 	AvailMemoryMB func() (int, bool)
 	ForgeFactory  func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error)
 	ReviewFunc    func(context.Context, review.RunRequest) (review.RunResult, error)
@@ -74,7 +75,67 @@ func New(opts Options) *Scheduler {
 	if opts.AvailMemoryMB == nil {
 		opts.AvailMemoryMB = readProcMemMB
 	}
-	return &Scheduler{opts: opts, startedAt: nowUTC(), repos: map[string]*repoState{}, recentResults: map[string]model.RecentResult{}}
+	if opts.Now == nil {
+		opts.Now = time.Now
+	}
+	return &Scheduler{opts: opts, startedAt: opts.Now().UTC().Format(time.RFC3339), repos: map[string]*repoState{}, recentResults: map[string]model.RecentResult{}}
+}
+
+func (s *Scheduler) now() time.Time {
+	if s.opts.Now != nil {
+		return s.opts.Now()
+	}
+	return time.Now()
+}
+
+type resolvedRoute struct {
+	cfg     model.RouteConfig
+	prof    model.AuthProfile
+	hName   string
+	modID   string
+	effMod  string
+	credKey string
+}
+
+func (s *Scheduler) resolveRoute(cfg model.Config, rt model.RouteConfig) resolvedRoute {
+	hProf := cmp.Or(cfg.Auth[rt.HarnessAuth], model.AuthProfile{Kind: rt.Harness})
+	effMod := rt.EffectiveModel()
+	hName, modID := cmp.Or(hProf.Kind, rt.Harness), effMod
+	if h, hErr := factory.New(hProf, s.opts.Store, ""); hErr == nil {
+		hName = h.Name()
+		if rm, rErr := h.ResolveModel(cmp.Or(effMod, h.DefaultModel())); rErr == nil {
+			modID = rm.ID
+		}
+	}
+	return resolvedRoute{
+		cfg:     rt,
+		prof:    hProf,
+		hName:   hName,
+		modID:   modID,
+		effMod:  effMod,
+		credKey: harness.CredKey(hProf.TokenSecret, s.opts.Store),
+	}
+}
+
+func (s *Scheduler) routeBlocked(rtDir string, rr resolvedRoute, now time.Time) bool {
+	if _, ok, err := harness.ActiveAuthFault(rtDir, rr.cfg.HarnessAuth, rr.hName, rr.credKey); err == nil && ok {
+		return true
+	}
+	if _, ok, err := harness.ActiveFault(rtDir, rr.hName, rr.modID, rr.credKey); err == nil && ok {
+		return true
+	}
+	if _, ok, err := harness.ActiveModelFault(rtDir, rr.hName, rr.modID); err == nil && ok {
+		return true
+	}
+	if _, ok, err := harness.ActiveCooldown(rtDir, rr.cfg.HarnessAuth, rr.hName, rr.effMod, now); err == nil && ok {
+		return true
+	}
+	if rr.modID != rr.effMod {
+		if _, ok, err := harness.ActiveCooldown(rtDir, rr.cfg.HarnessAuth, rr.hName, rr.modID, now); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 func AcquireDaemonLock(rtDir string) (io.Closer, error) {
 	if err := secret.EnsureRuntimeDir(rtDir); err != nil {
@@ -169,7 +230,8 @@ func (s *Scheduler) Tick(ctx context.Context, cfg model.Config) (model.StatusSna
 		go s.execJob(ctx, cfg, sc, rtDir, &snap, &mu, sem, &wg, job)
 	}
 	wg.Wait()
-	snap.Phase, snap.Active, snap.RecentResults, snap.Faults = "idle", []model.ActiveReview{}, maps.Clone(s.recentResults), s.collectFaults(cfg, rtDir, sc)
+	faults, cooldowns := s.collectFaultsAndCooldowns(cfg, rtDir, sc, s.now())
+	snap.Phase, snap.Active, snap.RecentResults, snap.Faults, snap.Cooldowns = "idle", []model.ActiveReview{}, maps.Clone(s.recentResults), faults, cooldowns
 	return snap, writeJSON(rtDir, "status.json", snap)
 }
 func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string, r model.RepoConfig, idx int) ([]reviewJob, *model.RateLimitInfo, error) {
@@ -206,7 +268,8 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 	if !id.IsApp && !revAll {
 		listOpts.Assignee = id.Login
 	}
-	sig := fmt.Sprintf("%s|%s|%s|%s|%s|%v|%v|%v|%v|%v|%v", r.Repo, fAuth, harness.CredKey(cmp.Or(cfg.Auth[fAuth].TokenSecret, cfg.Auth[fAuth].PrivateKeySecret), s.opts.Store), mod, listOpts.Assignee, revAll, selfRev, skipBots, ciGate, skipBr, skipLbl)
+	routes := config.EffectiveRoutes(cfg, r)
+	sig := fmt.Sprintf("%s|%s|%s|%s|%v|%s|%v|%v|%v|%v|%v|%v", r.Repo, fAuth, harness.CredKey(cmp.Or(cfg.Auth[fAuth].TokenSecret, cfg.Auth[fAuth].PrivateKeySecret), s.opts.Store), mod, routes, listOpts.Assignee, revAll, selfRev, skipBots, ciGate, skipBr, skipLbl)
 	if rc.sig != sig {
 		rc.etag, rc.sig = "", sig
 	}
@@ -229,17 +292,14 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			return !slices.ContainsFunc(res.PRs, func(p model.PullRequest) bool { return p.Number == n })
 		})
 	}
-	hProf := cmp.Or(cfg.Auth[cmp.Or(r.HarnessAuth, d.HarnessAuth)], model.AuthProfile{Kind: cmp.Or(r.Harness, d.Harness)})
-	hName, modID := cmp.Or(hProf.Kind, r.Harness, d.Harness), mod
-	if h, hErr := factory.New(hProf, s.opts.Store, ""); hErr == nil {
-		hName = h.Name()
-		if rm, rErr := h.ResolveModel(cmp.Or(mod, h.DefaultModel())); rErr == nil {
-			modID = rm.ID
+	now := s.now()
+	fault := len(routes) > 0
+	for _, rt := range routes {
+		if !s.routeBlocked(rtDir, s.resolveRoute(cfg, rt), now) {
+			fault = false
+			break
 		}
 	}
-	_, authFault, fErr := harness.ActiveFault(rtDir, hName, modID, harness.CredKey(hProf.TokenSecret, s.opts.Store))
-	_, modelFault, mErr := harness.ActiveModelFault(rtDir, hName, modID)
-	fault := (fErr == nil && authFault) || (mErr == nil && modelFault)
 	var jobs []reviewJob
 	for _, pr := range rc.openPRs {
 		if pr.IsDraft || review.MatchesAnyGlob(pr.HeadRef, skipBr) || (skipBots && pr.AuthorIsBot) || (!selfRev && strings.EqualFold(pr.Author, id.Login)) || slices.ContainsFunc(pr.Labels, func(l string) bool {
@@ -305,8 +365,13 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 	to, _ := time.ParseDuration(cfg.Defaults.Timeout)
 	to = cmp.Or(to, 900*time.Second)
 	key := fmt.Sprintf("%s#%d", job.r.Repo, job.pr.Number)
+	routes := config.EffectiveRoutes(cfg, job.r)
+	initialModel := cmp.Or(job.r.Model, cfg.Defaults.Model)
+	if len(routes) > 0 {
+		initialModel = routes[0].EffectiveModel()
+	}
 	mu.Lock()
-	snap.Active = append(snap.Active, model.ActiveReview{Repo: job.r.Repo, PR: job.pr.Number, SHA: job.pr.HeadSHA, Model: cmp.Or(job.r.Model, cfg.Defaults.Model), StartedAt: nowUTC(), TimeoutS: int(to / time.Second)})
+	snap.Active = append(snap.Active, model.ActiveReview{Repo: job.r.Repo, PR: job.pr.Number, SHA: job.pr.HeadSHA, Model: initialModel, StartedAt: s.now().UTC().Format(time.RFC3339), TimeoutS: int(to / time.Second)})
 	_ = writeJSON(rtDir, "status.json", *snap)
 	mu.Unlock()
 	res, err := review.RunResult{}, error(nil)
@@ -318,20 +383,57 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 		}()
 		runCtx, cancel := context.WithTimeout(ctx, 4*to)
 		defer cancel()
-		req := review.RunRequest{Repo: job.r.Repo, PR: job.pr.Number, Config: cfg, Store: s.opts.Store, Forge: job.fg}
-		if s.opts.ReviewFunc != nil {
-			res, err = s.opts.ReviewFunc(runCtx, req)
-		} else {
-			if tr, tAuth := cmp.Or(job.r.Tracker, cfg.Defaults.Tracker), cmp.Or(job.r.TrackerAuth, cfg.Defaults.TrackerAuth); tAuth != "" || tr == "github-issues" {
-				if tAuth = cmp.Or(tAuth, cmp.Or(job.r.ForgeAuth, cfg.Defaults.ForgeAuth)); tAuth != "" {
-					req.Tracker, err = trackerfactory.New(tr, cfg.Auth[tAuth], s.opts.Store, nil)
+		attempted := false
+		for _, rt := range routes {
+			rr := s.resolveRoute(cfg, rt)
+			if s.routeBlocked(rtDir, rr, s.now()) {
+				continue
+			}
+			attempted = true
+			rtCopy := rt
+			req := review.RunRequest{Repo: job.r.Repo, PR: job.pr.Number, Config: cfg, Store: s.opts.Store, Forge: job.fg, Route: &rtCopy}
+			if s.opts.ReviewFunc != nil {
+				res, err = s.opts.ReviewFunc(runCtx, req)
+			} else {
+				err = nil
+				if tr, tAuth := cmp.Or(job.r.Tracker, cfg.Defaults.Tracker), cmp.Or(job.r.TrackerAuth, cfg.Defaults.TrackerAuth); tAuth != "" || tr == "github-issues" {
+					if tAuth = cmp.Or(tAuth, cmp.Or(job.r.ForgeAuth, cfg.Defaults.ForgeAuth)); tAuth != "" {
+						req.Tracker, err = trackerfactory.New(tr, cfg.Auth[tAuth], s.opts.Store, nil)
+					}
+				}
+				if err == nil {
+					if req.Harness, err = factory.New(rr.prof, s.opts.Store, ""); err == nil {
+						res, err = review.Run(runCtx, req)
+					}
 				}
 			}
 			if err == nil {
-				if req.Harness, err = factory.New(cmp.Or(cfg.Auth[cmp.Or(job.r.HarnessAuth, cfg.Defaults.HarnessAuth)], model.AuthProfile{Kind: cmp.Or(job.r.Harness, cfg.Defaults.Harness)}), s.opts.Store, ""); err == nil {
-					res, err = review.Run(runCtx, req)
-				}
+				break
 			}
+			if errors.Is(err, model.ErrQuotaExhausted) {
+				retryAfter := harness.DefaultQuotaCooldown
+				var qe model.QuotaExhaustedError
+				if errors.As(err, &qe) && qe.RetryAfter > 0 {
+					retryAfter = qe.RetryAfter
+				}
+				_ = harness.LatchCooldown(rtDir, rr.hName, rr.cfg.HarnessAuth, rr.effMod, s.now().UTC().Add(retryAfter), err.Error(), sc)
+				continue
+			}
+			if errors.Is(err, model.ErrAuthFault) {
+				_ = harness.LatchAuthFault(rtDir, rr.cfg.HarnessAuth, rr.hName, rr.credKey, err.Error(), sc)
+				if rr.cfg.HarnessAuth == "" {
+					_ = harness.LatchFault(rtDir, rr.hName, rr.modID, rr.credKey, err.Error(), sc)
+				}
+				continue
+			}
+			if errors.Is(err, model.ErrModelInvalid) {
+				_ = harness.LatchModelFault(rtDir, rr.hName, rr.modID, err.Error(), sc)
+				continue
+			}
+			break
+		}
+		if !attempted && err == nil {
+			err = fmt.Errorf("%w: all routes blocked", model.ErrQuotaExhausted)
 		}
 	}()
 	mu.Lock()
@@ -489,69 +591,59 @@ func readProcMemMB() (int, bool) {
 	return 0, false
 }
 
-func (s *Scheduler) collectFaults(cfg model.Config, rtDir string, sc *secret.Scrubber) []model.HarnessFault {
-	type target struct {
-		hName, modID, credKey string
-	}
-	var targets []target
-	seenTargets := map[target]bool{}
-	d := cfg.Defaults
-	addTarget := func(r model.RepoConfig) {
-		mod := cmp.Or(r.Model, d.Model)
-		hProf := cmp.Or(cfg.Auth[cmp.Or(r.HarnessAuth, d.HarnessAuth)], model.AuthProfile{Kind: cmp.Or(r.Harness, d.Harness)})
-		hName, modID := cmp.Or(hProf.Kind, r.Harness, d.Harness), mod
-		if h, hErr := factory.New(hProf, s.opts.Store, ""); hErr == nil {
-			hName = h.Name()
-			if rm, rErr := h.ResolveModel(cmp.Or(mod, h.DefaultModel())); rErr == nil {
-				modID = rm.ID
+func (s *Scheduler) collectFaultsAndCooldowns(cfg model.Config, rtDir string, sc *secret.Scrubber, now time.Time) ([]model.HarnessFault, []model.RouteCooldown) {
+	var targets []resolvedRoute
+	seenT := map[string]bool{}
+	for _, r := range cfg.Repos {
+		if r.Paused {
+			continue
+		}
+		for _, rt := range config.EffectiveRoutes(cfg, r) {
+			rr := s.resolveRoute(cfg, rt)
+			k := rr.hName + "|" + rr.cfg.HarnessAuth + "|" + rr.modID + "|" + rr.effMod + "|" + rr.credKey
+			if rr.hName != "" && !seenT[k] {
+				seenT[k], targets = true, append(targets, rr)
 			}
 		}
-		if hName == "" {
-			return
-		}
-		t := target{hName: hName, modID: modID, credKey: harness.CredKey(hProf.TokenSecret, s.opts.Store)}
-		if !seenTargets[t] {
-			seenTargets[t] = true
-			targets = append(targets, t)
+	}
+	seenF, seenCD := map[string]bool{}, map[string]bool{}
+	var faults []model.HarnessFault
+	var cooldowns []model.RouteCooldown
+	addF := func(kind string, f harness.Fault) {
+		if k := kind + "|" + f.Harness + "|" + f.HarnessAuth + "|" + f.Model; !seenF[k] {
+			seenF[k] = true
+			faults = append(faults, model.HarnessFault{Kind: kind, Harness: f.Harness, HarnessAuth: f.HarnessAuth, Model: f.Model, Reason: sc.Scrub(f.Reason), LatchedAt: f.LatchedAt.UTC().Format(time.RFC3339)})
 		}
 	}
-	for _, r := range cfg.Repos {
-		if !r.Paused {
-			addTarget(r)
+	addCD := func(cd harness.Cooldown) {
+		if k := cd.Harness + "|" + cd.HarnessAuth + "|" + cd.Model; !seenCD[k] {
+			seenCD[k] = true
+			cooldowns = append(cooldowns, model.RouteCooldown{Harness: cd.Harness, HarnessAuth: cd.HarnessAuth, Model: cd.Model, Reason: sc.Scrub(cd.Reason), Until: cd.Until.UTC().Format(time.RFC3339)})
 		}
-	}
-	seenFault := map[string]bool{}
-	var out []model.HarnessFault
-	appendFault := func(kind string, f harness.Fault) {
-		k := kind + "|" + f.Harness + "|" + f.Model
-		if seenFault[k] {
-			return
-		}
-		seenFault[k] = true
-		out = append(out, model.HarnessFault{
-			Kind:      kind,
-			Harness:   f.Harness,
-			Model:     f.Model,
-			Reason:    sc.Scrub(f.Reason),
-			LatchedAt: f.LatchedAt.UTC().Format(time.RFC3339),
-		})
 	}
 	for _, t := range targets {
+		if f, ok, err := harness.ActiveAuthFault(rtDir, t.cfg.HarnessAuth, t.hName, t.credKey); err == nil && ok {
+			addF(cmp.Or(f.Kind, harness.FaultKindAuth), f)
+		}
 		if f, ok, err := harness.ActiveFault(rtDir, t.hName, t.modID, t.credKey); err == nil && ok {
-			appendFault(cmp.Or(f.Kind, harness.FaultKindAuth), f)
+			addF(cmp.Or(f.Kind, harness.FaultKindAuth), f)
 		}
 		if f, ok, err := harness.ActiveModelFault(rtDir, t.hName, t.modID); err == nil && ok {
-			appendFault(cmp.Or(f.Kind, harness.FaultKindModelInvalid), f)
+			addF(cmp.Or(f.Kind, harness.FaultKindModelInvalid), f)
+		}
+		if cd, ok, err := harness.ActiveCooldown(rtDir, t.cfg.HarnessAuth, t.hName, t.effMod, now); err == nil && ok {
+			addCD(cd)
+		} else if t.modID != t.effMod {
+			if cd, ok, err := harness.ActiveCooldown(rtDir, t.cfg.HarnessAuth, t.hName, t.modID, now); err == nil && ok {
+				addCD(cd)
+			}
 		}
 	}
-	slices.SortFunc(out, func(a, b model.HarnessFault) int {
-		if c := cmp.Compare(a.Kind, b.Kind); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.Harness, b.Harness); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Model, b.Model)
+	slices.SortFunc(faults, func(a, b model.HarnessFault) int {
+		return cmp.Or(cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.Harness, b.Harness), cmp.Compare(a.HarnessAuth, b.HarnessAuth), cmp.Compare(a.Model, b.Model))
 	})
-	return out
+	slices.SortFunc(cooldowns, func(a, b model.RouteCooldown) int {
+		return cmp.Or(cmp.Compare(a.Harness, b.Harness), cmp.Compare(a.HarnessAuth, b.HarnessAuth), cmp.Compare(a.Model, b.Model))
+	})
+	return faults, cooldowns
 }

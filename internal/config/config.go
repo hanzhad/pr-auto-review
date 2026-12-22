@@ -181,7 +181,10 @@ func applyDefaults(cfg *model.Config) {
 		cfg.Secrets.RuntimeDir = DefaultRuntimeDir()
 	}
 	d := &cfg.Defaults
-	d.Forge, d.Tracker, d.Harness, d.Model = cmp.Or(d.Forge, "github"), cmp.Or(d.Tracker, "github-issues"), cmp.Or(d.Harness, "claude-code"), cmp.Or(d.Model, "sonnet")
+	d.Forge, d.Tracker = cmp.Or(d.Forge, "github"), cmp.Or(d.Tracker, "github-issues")
+	if len(d.Routes) == 0 {
+		d.Harness, d.Model = cmp.Or(d.Harness, "claude-code"), cmp.Or(d.Model, "sonnet")
+	}
 	d.PlanOver, d.PlanOverFiles, d.ReadBudget = cmp.Or(d.PlanOver, 1500), cmp.Or(d.PlanOverFiles, 40), cmp.Or(d.ReadBudget, 150000)
 	d.Timeout, d.CheckRunName = cmp.Or(d.Timeout, "900s"), cmp.Or(d.CheckRunName, "auto-review")
 	if d.CIGate == nil {
@@ -211,7 +214,21 @@ func validate(cfg *model.Config) error {
 			return invalidErr("invalid auth profile %q (%s)", name, p.Kind)
 		}
 	}
-	if err := validateBinding(cfg.Auth, d.Forge, d.Tracker, d.Harness, d.ForgeAuth, d.TrackerAuth, d.HarnessAuth, d.PublishCheckRun, "defaults"); err != nil {
+	if d.Routes != nil && len(d.Routes) == 0 {
+		return invalidErr("defaults.routes must not be empty")
+	}
+	defHasLegacy := d.Harness != "" || d.HarnessAuth != "" || d.Model != ""
+	if len(d.Routes) > 0 && defHasLegacy {
+		return invalidErr("defaults cannot mix routes with harness, harness_auth, or model")
+	}
+	if len(d.Routes) > 0 {
+		if err := validateRoutes(cfg.Auth, d.Routes, "defaults"); err != nil {
+			return err
+		}
+		if err := validateBinding(cfg.Auth, d.Forge, d.Tracker, d.Routes[0].Harness, d.ForgeAuth, d.TrackerAuth, "", d.PublishCheckRun, "defaults"); err != nil {
+			return err
+		}
+	} else if err := validateBinding(cfg.Auth, d.Forge, d.Tracker, d.Harness, d.ForgeAuth, d.TrackerAuth, d.HarnessAuth, d.PublishCheckRun, "defaults"); err != nil {
 		return err
 	}
 	seen := make(map[string]struct{}, len(cfg.Repos))
@@ -225,12 +242,38 @@ func validate(cfg *model.Config) error {
 			(r.SmallUnder != nil && *r.SmallUnder <= 0) || ((r.SmallModel != "") != (r.SmallUnder != nil)) {
 			return invalidErr("invalid repo config for %q", r.Repo)
 		}
+		if r.Routes != nil && len(r.Routes) == 0 {
+			return invalidErr("repo %s routes must not be empty", r.Repo)
+		}
+		repoHasLegacy := r.Harness != "" || r.HarnessAuth != "" || r.Model != ""
+		if len(r.Routes) > 0 && repoHasLegacy {
+			return invalidErr("repo %s cannot mix routes with harness, harness_auth, or model", r.Repo)
+		}
 		pub := d.PublishCheckRun
 		if r.PublishCheckRun != nil {
 			pub = *r.PublishCheckRun
 		}
-		if err := validateBinding(cfg.Auth, cmp.Or(r.Forge, d.Forge), cmp.Or(r.Tracker, d.Tracker), cmp.Or(r.Harness, d.Harness),
-			cmp.Or(r.ForgeAuth, d.ForgeAuth), cmp.Or(r.TrackerAuth, d.TrackerAuth), cmp.Or(r.HarnessAuth, d.HarnessAuth), pub, "repo "+r.Repo,
+		scope := "repo " + r.Repo
+		var bindHarness, bindHarnessAuth string
+		if len(r.Routes) > 0 {
+			if err := validateRoutes(cfg.Auth, r.Routes, scope); err != nil {
+				return err
+			}
+			bindHarness = r.Routes[0].Harness
+		} else if len(d.Routes) > 0 {
+			if repoHasLegacy {
+				if r.Harness == "" || r.Model == "" {
+					return invalidErr("%s: legacy override with defaults.routes requires both harness and model", scope)
+				}
+				bindHarness, bindHarnessAuth = r.Harness, r.HarnessAuth
+			} else {
+				bindHarness = d.Routes[0].Harness
+			}
+		} else {
+			bindHarness, bindHarnessAuth = cmp.Or(r.Harness, d.Harness), cmp.Or(r.HarnessAuth, d.HarnessAuth)
+		}
+		if err := validateBinding(cfg.Auth, cmp.Or(r.Forge, d.Forge), cmp.Or(r.Tracker, d.Tracker), bindHarness,
+			cmp.Or(r.ForgeAuth, d.ForgeAuth), cmp.Or(r.TrackerAuth, d.TrackerAuth), bindHarnessAuth, pub, scope,
 		); err != nil {
 			return err
 		}
@@ -265,6 +308,59 @@ func validateBinding(auth map[string]model.AuthProfile, forge, tracker, harness,
 		return invalidErr("%s: publish_check_run requires github-app", scope)
 	}
 	return nil
+}
+
+func validateRoutes(auth map[string]model.AuthProfile, routes []model.RouteConfig, scope string) error {
+	for i, rt := range routes {
+		if rt.Harness != "claude-code" && rt.Harness != "agy" {
+			return invalidErr("%s.routes[%d]: unsupported harness %q", scope, i, rt.Harness)
+		}
+		if strings.TrimSpace(rt.Model) == "" {
+			return invalidErr("%s.routes[%d]: model is required", scope, i)
+		}
+		if hasLiteralSecret(rt.Harness, rt.HarnessAuth, rt.Model, rt.Effort) {
+			return invalidErr("%s.routes[%d]: literal secret detected", scope, i)
+		}
+		if rt.HarnessAuth != "" {
+			if prof, ok := auth[rt.HarnessAuth]; !ok || prof.Kind != rt.Harness {
+				return invalidErr("%s.routes[%d].harness_auth invalid or incompatible profile %q", scope, i, rt.HarnessAuth)
+			}
+		}
+		if rt.Effort != "" {
+			if strings.Contains(rt.Model, ":") {
+				return invalidErr("%s.routes[%d]: effort cannot be set when model already contains ':'", scope, i)
+			}
+			if rt.Harness == "claude-code" {
+				return invalidErr("%s.routes[%d]: effort is not supported for claude-code", scope, i)
+			}
+			if strings.ContainsAny(rt.Effort, " \t\r\n:") {
+				return invalidErr("%s.routes[%d]: effort must not contain whitespace or ':'", scope, i)
+			}
+		}
+	}
+	return nil
+}
+
+// EffectiveRoutes returns the ordered fallback routes for a repository.
+func EffectiveRoutes(cfg model.Config, r model.RepoConfig) []model.RouteConfig {
+	if len(r.Routes) > 0 {
+		return slices.Clone(r.Routes)
+	}
+	if r.Harness != "" || r.HarnessAuth != "" || r.Model != "" {
+		return []model.RouteConfig{{
+			Harness:     cmp.Or(r.Harness, cfg.Defaults.Harness),
+			HarnessAuth: cmp.Or(r.HarnessAuth, cfg.Defaults.HarnessAuth),
+			Model:       cmp.Or(r.Model, cfg.Defaults.Model),
+		}}
+	}
+	if len(cfg.Defaults.Routes) > 0 {
+		return slices.Clone(cfg.Defaults.Routes)
+	}
+	return []model.RouteConfig{{
+		Harness:     cfg.Defaults.Harness,
+		HarnessAuth: cfg.Defaults.HarnessAuth,
+		Model:       cfg.Defaults.Model,
+	}}
 }
 
 func isForgeKind(k string) bool { return k == "github-app" || k == "github-pat" }

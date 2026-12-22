@@ -364,12 +364,15 @@ func TestRunLatchesAuthFaultAndScrubs(t *testing.T) {
 	}
 
 	credKey := harness.CredKey("claude-oauth", store)
-	fault, active, fErr := harness.ActiveFault(rtDir, "claude-code", "sonnet", credKey)
+	fault, active, fErr := harness.ActiveAuthFault(rtDir, "claude", "claude-code", credKey)
 	if fErr != nil || !active {
-		t.Fatalf("expected latched fault in %s/faults/claude-code.json, got active=%v err=%v", rtDir, active, fErr)
+		t.Fatalf("expected latched scoped auth fault for claude, got active=%v err=%v", active, fErr)
 	}
-	if strings.Contains(fault.Reason, oauthTok) || fault.Harness != "claude-code" || fault.Model != "sonnet" {
+	if strings.Contains(fault.Reason, oauthTok) || fault.Harness != "claude-code" || fault.HarnessAuth != "claude" {
 		t.Fatalf("unexpected or leaked fault record: %+v", fault)
+	}
+	if _, legacyActive, lErr := harness.ActiveFault(rtDir, "claude-code", "sonnet", credKey); lErr != nil || legacyActive {
+		t.Fatalf("expected no legacy unscoped fault when harness_auth is set, got active=%v err=%v", legacyActive, lErr)
 	}
 	_ = time.Now()
 	assertRunCleanup(t, matRoot, cloneRoot)

@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -158,11 +159,12 @@ type TickError struct {
 }
 
 type HarnessFault struct {
-	Kind      string `json:"kind"`
-	Harness   string `json:"harness"`
-	Model     string `json:"model"`
-	Reason    string `json:"reason"`
-	LatchedAt string `json:"latched_at"`
+	Kind        string `json:"kind"`
+	Harness     string `json:"harness"`
+	HarnessAuth string `json:"harness_auth,omitempty"`
+	Model       string `json:"model"`
+	Reason      string `json:"reason"`
+	LatchedAt   string `json:"latched_at"`
 }
 
 type StatusSnapshot struct {
@@ -180,6 +182,29 @@ type StatusSnapshot struct {
 	TickErrors    map[string]TickError    `json:"tick_errors,omitempty"`
 	RecentResults map[string]RecentResult `json:"recent_results,omitempty"`
 	Faults        []HarnessFault          `json:"faults,omitempty"`
+	Cooldowns     []RouteCooldown         `json:"cooldowns,omitempty"`
+}
+
+type RouteCooldown struct {
+	Harness     string `json:"harness"`
+	HarnessAuth string `json:"harness_auth,omitempty"`
+	Model       string `json:"model"`
+	Reason      string `json:"reason"`
+	Until       string `json:"until"`
+}
+
+type RouteConfig struct {
+	Harness     string `yaml:"harness"`
+	HarnessAuth string `yaml:"harness_auth,omitempty"`
+	Model       string `yaml:"model"`
+	Effort      string `yaml:"effort,omitempty"`
+}
+
+func (r RouteConfig) EffectiveModel() string {
+	if r.Effort != "" && r.Model != "" && !strings.Contains(r.Model, ":") {
+		return r.Model + ":" + r.Effort
+	}
+	return r.Model
 }
 
 type Config struct {
@@ -241,6 +266,8 @@ type DefaultsConfig struct {
 	CIGate          *bool    `yaml:"ci_gate"`
 	PublishCheckRun bool     `yaml:"publish_check_run"`
 	CheckRunName    string   `yaml:"check_run_name"`
+
+	Routes []RouteConfig `yaml:"routes,omitempty"`
 }
 
 type RepoConfig struct {
@@ -264,4 +291,6 @@ type RepoConfig struct {
 	SkipIfOnly      []string `yaml:"skip_if_only"`
 	CIGate          *bool    `yaml:"ci_gate"`
 	PublishCheckRun *bool    `yaml:"publish_check_run"`
+
+	Routes []RouteConfig `yaml:"routes,omitempty"`
 }
