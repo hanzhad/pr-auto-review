@@ -16,6 +16,8 @@ func TestSentinelErrorsDistinctAndWrappable(t *testing.T) {
 		err  error
 	}{
 		{"ErrAuthFault", model.ErrAuthFault},
+		{"ErrQuotaExhausted", model.ErrQuotaExhausted},
+		{"ErrModelInvalid", model.ErrModelInvalid},
 		{"ErrRateLimited", model.ErrRateLimited},
 		{"ErrSecretNotFound", model.ErrSecretNotFound},
 		{"ErrConfigInvalid", model.ErrConfigInvalid},
@@ -127,11 +129,43 @@ func TestJSONContractsRoundTrip(t *testing.T) {
 				At:         "2026-12-17T00:03:09Z",
 			},
 		},
+		Faults: []model.HarnessFault{
+			{
+				Kind:      "model",
+				Harness:   "agy",
+				Model:     "helium",
+				Reason:    "404 model not found",
+				LatchedAt: "2026-12-17T00:02:00Z",
+			},
+		},
 	}
 
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		t.Fatalf("marshal StatusSnapshot: %v", err)
+	}
+	var rawSnap map[string]any
+	if err := json.Unmarshal(raw, &rawSnap); err != nil {
+		t.Fatalf("unmarshal raw StatusSnapshot map: %v", err)
+	}
+	faultsList, ok := rawSnap["faults"].([]any)
+	if !ok || len(faultsList) != 1 {
+		t.Fatalf("expected 1 fault in JSON output: %s", raw)
+	}
+	faultObj, ok := faultsList[0].(map[string]any)
+	if !ok {
+		t.Fatalf("expected fault object in JSON output: %s", raw)
+	}
+	for _, want := range []struct{ field, val string }{
+		{"kind", "model"},
+		{"harness", "agy"},
+		{"model", "helium"},
+		{"reason", "404 model not found"},
+		{"latched_at", "2026-12-17T00:02:00Z"},
+	} {
+		if got, _ := faultObj[want.field].(string); got != want.val {
+			t.Fatalf("fault JSON field %q = %q, want %q", want.field, got, want.val)
+		}
 	}
 	var decoded model.StatusSnapshot
 	if err := json.Unmarshal(raw, &decoded); err != nil {
@@ -139,6 +173,9 @@ func TestJSONContractsRoundTrip(t *testing.T) {
 	}
 	if decoded.Phase != snap.Phase || len(decoded.Active) != 1 || decoded.Active[0].PR != 12 {
 		t.Fatalf("unexpected decoded StatusSnapshot: %+v", decoded)
+	}
+	if len(decoded.Faults) != 1 || decoded.Faults[0] != snap.Faults[0] {
+		t.Fatalf("unexpected decoded Faults: %+v", decoded.Faults)
 	}
 	if decoded.RecentResults["acme/webapp#12"].HTTPStatus == nil || *decoded.RecentResults["acme/webapp#12"].HTTPStatus != 422 {
 		t.Fatalf("unexpected HTTPStatus in RecentResults: %+v", decoded.RecentResults)
@@ -297,5 +334,28 @@ func TestDomainAndConfigTypes(t *testing.T) {
 	}
 	if cfg.Defaults.CIGate == nil || !*cfg.Defaults.CIGate || *cfg.Repos[0].SmallUnder != 120 {
 		t.Fatalf("unexpected Config pointer overrides")
+	}
+}
+
+func TestQuotaExhaustedError(t *testing.T) {
+	wantRetry := 2*time.Hour + 30*time.Minute
+	base := model.QuotaExhaustedError{
+		RetryAfter: wantRetry,
+		Message:    "quota exhausted; resets in 2h 30m",
+	}
+	var err error = base
+	if err.Error() == "" {
+		t.Fatal("QuotaExhaustedError.Error() must be non-empty")
+	}
+	wrapped := fmt.Errorf("execute: %w", err)
+	if !errors.Is(wrapped, model.ErrQuotaExhausted) {
+		t.Fatalf("errors.Is(wrapped, ErrQuotaExhausted) = false for %v", wrapped)
+	}
+	var got model.QuotaExhaustedError
+	if !errors.As(wrapped, &got) {
+		t.Fatalf("errors.As(wrapped, *QuotaExhaustedError) = false for %v", wrapped)
+	}
+	if got.RetryAfter != wantRetry {
+		t.Fatalf("QuotaExhaustedError.RetryAfter = %v, want %v", got.RetryAfter, wantRetry)
 	}
 }

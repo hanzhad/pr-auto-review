@@ -90,8 +90,13 @@ func TestResolveModel(t *testing.T) {
 		{raw: "sonnet", want: harness.ResolvedModel{Alias: "sonnet", ID: "sonnet"}},
 		{raw: "opus", want: harness.ResolvedModel{Alias: "opus", ID: "opus"}},
 		{raw: "haiku", want: harness.ResolvedModel{Alias: "haiku", ID: "haiku"}},
-		{raw: "invalid", wantErr: true},
-		{raw: "unknown-model", wantErr: true},
+		{raw: "claude-opus-5", want: harness.ResolvedModel{Alias: "claude-opus-5", ID: "claude-opus-5"}},
+		{raw: "custom-model-v1", want: harness.ResolvedModel{Alias: "custom-model-v1", ID: "custom-model-v1"}},
+		{raw: "--bad-flag", wantErr: true},
+		{raw: "-m", wantErr: true},
+		{raw: "model\tname", wantErr: true},
+		{raw: "model\x00name", wantErr: true},
+		{raw: strings.Repeat("a", harness.MaxModelIDLength+1), wantErr: true},
 		{raw: "sonnet:high", wantErr: true},
 		{raw: "opus:low", wantErr: true},
 		{raw: "sonnet --effort high", wantErr: true},
@@ -288,8 +293,8 @@ func TestClaudeCodeContractExpectations(t *testing.T) {
 	if err != nil || def.ID == "" {
 		t.Fatalf("ResolveModel(\"\") = %+v, err=%v", def, err)
 	}
-	if _, err := h.ResolveModel("invalid-claude-model"); err == nil {
-		t.Fatal("ResolveModel(invalid-claude-model) expected error")
+	if _, err := h.ResolveModel("--bad-flag"); err == nil {
+		t.Fatal("ResolveModel(--bad-flag) expected error")
 	}
 	for _, tc := range []struct {
 		text string
@@ -314,7 +319,7 @@ func TestClaudeCodeHarnessContract(t *testing.T) {
 		Name:            "claude-code",
 		ExpectedAliases: []string{"claude"},
 		DefaultModel:    "sonnet",
-		InvalidModel:    "invalid-claude-model",
+		InvalidModel:    "--bad-flag",
 		NewAdapter: func(t *testing.T, r sandbox.Runner, store secret.Store) harness.Harness {
 			if err := store.Set(context.Background(), "claude-oauth", []byte(oauthSec)); err != nil {
 				t.Fatalf("store.Set: %v", err)

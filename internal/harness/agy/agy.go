@@ -178,8 +178,8 @@ func (*Harness) ResolveModel(raw string) (harness.ResolvedModel, error) {
 	if raw == "" {
 		raw = defaultModel
 	}
-	if strings.ContainsAny(raw, " \t\r\n") {
-		return harness.ResolvedModel{}, fmt.Errorf("agy: unsupported model %q", raw)
+	if err := harness.ValidateModelSyntax(raw); err != nil {
+		return harness.ResolvedModel{}, fmt.Errorf("agy: unsupported model %q: %w", raw, err)
 	}
 	base, eff, hasColon := strings.Cut(raw, ":")
 	if !hasColon {
@@ -194,10 +194,13 @@ func (*Harness) ResolveModel(raw string) (harness.ResolvedModel, error) {
 				return harness.ResolvedModel{Alias: alias, ID: raw}, nil
 			}
 		}
-		return harness.ResolvedModel{}, fmt.Errorf("agy: unsupported model %q", raw)
+		return harness.ResolvedModel{Alias: raw, ID: raw}, nil
 	}
 	if base == "" || eff == "" || strings.Contains(eff, ":") {
 		return harness.ResolvedModel{}, fmt.Errorf("agy: unsupported model %q", raw)
+	}
+	if err := harness.ValidateModelSyntax(base); err != nil {
+		return harness.ResolvedModel{}, fmt.Errorf("agy: unsupported model %q: %w", raw, err)
 	}
 	if !slices.Contains(validEfforts, eff) {
 		return harness.ResolvedModel{}, fmt.Errorf("agy: unsupported effort %q for model %q", eff, base)
@@ -216,7 +219,10 @@ func (*Harness) ResolveModel(raw string) (harness.ResolvedModel, error) {
 	if explicitEffortBases[normBase] {
 		return harness.ResolvedModel{Alias: normBase, ID: modelTable[normBase], Effort: eff}, nil
 	}
-	return harness.ResolvedModel{}, fmt.Errorf("agy: unsupported model %q", raw)
+	if id, ok := modelTable[normBase]; ok {
+		return harness.ResolvedModel{Alias: normBase, ID: id, Effort: eff}, nil
+	}
+	return harness.ResolvedModel{Alias: base, ID: base, Effort: eff}, nil
 }
 
 // Probe verifies the agy CLI binary and optional OAuth secret with a scrubbed environment.
@@ -322,7 +328,36 @@ func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (h
 			args = append(args, "--effort", req.Model.Effort)
 		}
 		return harness.InvocationSpec{Binary: h.binary, Args: append(args, "--disable-slash-commands", "--output-format", "json"), StripEnv: harness.CommonStripEnv, SeedFiles: seeds, HarvestFiles: harvest, HarvestMaxBytes: hMax}, nil
-	}, &env, func() bool { return env.Error != nil && (env.Error.Code == 401 || env.Error.Code == 404) }, h.ExtractError)
+	}, &env, func(parsed bool, stdout, stderr []byte, runErr error) error {
+		detail := h.ExtractError(stdout, stderr)
+		if parsed && env.Error != nil {
+			typ := strings.ToLower(env.Error.Type)
+			msg := strings.ToLower(env.Error.Message)
+			if env.Error.Code == 401 || isAuthText(typ) {
+				return fmt.Errorf("%w: %s", model.ErrAuthFault, detail)
+			}
+			if env.Error.Code == 404 || isModelInvalidText(msg) {
+				return fmt.Errorf("%w: %s", model.ErrModelInvalid, detail)
+			}
+			if env.Error.Code == 429 || isQuotaText(typ) || isQuotaText(msg) {
+				return model.QuotaExhaustedError{RetryAfter: harness.ParseRetryAfter(env.Error.Message), Message: detail}
+			}
+			return nil
+		}
+		if !parsed && runErr != nil {
+			low := strings.ToLower(detail)
+			if isModelInvalidText(low) {
+				return fmt.Errorf("%w: %s", model.ErrModelInvalid, detail)
+			}
+			if isQuotaText(low) {
+				return model.QuotaExhaustedError{RetryAfter: harness.ParseRetryAfter(detail), Message: detail}
+			}
+			if isAuthText(low) {
+				return fmt.Errorf("%w: %s", model.ErrAuthFault, detail)
+			}
+		}
+		return nil
+	}, h.ExtractError)
 	if len(tok) > 0 {
 		if b := bytes.TrimRight(res.Harvested[agyOAuthToken], "\r\n"); len(b) > 0 && !bytes.Equal(b, tok) {
 			wCtx, cancel := context.WithTimeout(context.WithoutCancel(cmp.Or(ctx, context.Background())), 5*time.Second)
@@ -364,4 +399,30 @@ func buildProbeEnv() []string {
 		env = append(env, entry)
 	}
 	return env
+}
+
+func isModelInvalidText(low string) bool {
+	return strings.Contains(low, "model not found") || strings.Contains(low, "unknown model") || strings.Contains(low, "invalid model") || strings.Contains(low, "unsupported model")
+}
+
+func isQuotaText(low string) bool {
+	return strings.Contains(low, "rate limit") || strings.Contains(low, "ratelimit") || strings.Contains(low, "rate_limit") || strings.Contains(low, "quota") || strings.Contains(low, "resource_exhausted") || strings.Contains(low, "resource exhausted") || strings.Contains(low, "too many requests")
+}
+
+func isAuthText(low string) bool {
+	return strings.Contains(low, "unauthenticated") ||
+		strings.Contains(low, "unauthorized") ||
+		strings.Contains(low, "invalid api key") ||
+		strings.Contains(low, "api key") ||
+		strings.Contains(low, "authentication failed") ||
+		strings.Contains(low, "authentication error") ||
+		strings.Contains(low, "authenticationerror") ||
+		strings.Contains(low, "auth failed") ||
+		strings.Contains(low, "auth error") ||
+		strings.Contains(low, "autherror") ||
+		strings.Contains(low, "not authenticated") ||
+		strings.Contains(low, "login required") ||
+		strings.Contains(low, "token expired") ||
+		strings.Contains(low, "invalid token") ||
+		strings.Contains(low, "permission denied")
 }

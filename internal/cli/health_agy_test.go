@@ -104,7 +104,7 @@ defaults:
 
 	t.Run("invalid-model-and-effort-rejected", func(t *testing.T) {
 		installFakeAgyInPATH(t, 0, "")
-		for _, badModel := range []string{"invalid-agy-model", "orchestrator:bogus"} {
+		for _, badModel := range []string{"--bad-flag", "orchestrator:bogus"} {
 			t.Run(badModel, func(t *testing.T) {
 				dir := t.TempDir()
 				rtDir := filepath.Join(dir, "rt")

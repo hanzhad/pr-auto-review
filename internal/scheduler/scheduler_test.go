@@ -745,3 +745,69 @@ func TestSchedulerRepairSlice3Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestResumeAfterModelFaultCleared(t *testing.T) {
+	ctx := context.Background()
+	rtDir := filepath.Join(t.TempDir(), "rt")
+	fg := newFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
+	fg.ETag = `"etag-mf1"`
+	fg.PRs = []model.PullRequest{{Number: 42, Title: "PR 42", Author: "alice", HeadSHA: "s42", HeadRef: "feat/42", BaseRef: "main", UpdatedAt: time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)}}
+
+	var calls atomic.Int32
+	forges := map[string]*forgetest.FakeForge{"acme/api": fg}
+	sched := scheduler.New(scheduler.Options{
+		Store: secret.NewMemoryStore(), AvailMemoryMB: func() (int, bool) { return 8192, true },
+		ForgeFactory: func(_ context.Context, _ model.Config, r model.RepoConfig, _ secret.Store) (forge.Forge, error) {
+			return forges[r.Repo], nil
+		},
+		ReviewFunc: func(_ context.Context, req review.RunRequest) (review.RunResult, error) {
+			if calls.Add(1) == 1 {
+				if err := harness.LatchModelFault(rtDir, "agy", "bad-model", "404 model not found", nil); err != nil {
+					return review.RunResult{}, err
+				}
+				return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "s42"}, fmt.Errorf("%w: 404 model not found", model.ErrModelInvalid)
+			}
+			return review.RunResult{Repo: req.Repo, PR: req.PR, HeadSHA: "s42", Verdict: model.Verdict{Kind: model.VerdictClean}}, nil
+		},
+	})
+
+	cfg := testConfig(rtDir, model.RepoConfig{Repo: "acme/api", Harness: "agy", HarnessAuth: "agy", Model: "bad-model"})
+	cfg.Auth["agy"] = model.AuthProfile{Kind: "agy"}
+	cfg.Defaults.Harness = "agy"
+	cfg.Defaults.HarnessAuth = "agy"
+
+	snap1, err := sched.Tick(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Tick 1: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls after Tick 1 = %d, want 1", calls.Load())
+	}
+	if rr := snap1.RecentResults["acme/api#42"]; rr.ErrorKind != "model_invalid" || rr.Retryable {
+		t.Fatalf("unexpected Tick 1 RecentResult: %+v", rr)
+	}
+
+	// Still gated while the model fault is active.
+	if _, err := sched.Tick(ctx, cfg); err != nil {
+		t.Fatalf("Tick 2: %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls after Tick 2 (active fault) = %d, want 1", calls.Load())
+	}
+
+	// Clear model faults and switch to a valid model; PR snapshot is unchanged.
+	if err := harness.ClearModelFaults(rtDir); err != nil {
+		t.Fatalf("ClearModelFaults: %v", err)
+	}
+	cfg.Repos[0].Model = "good-model"
+	snap3, err := sched.Tick(ctx, cfg)
+	if err != nil {
+		t.Fatalf("Tick 3: %v", err)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls after Tick 3 (fault cleared) = %d, want 2", calls.Load())
+	}
+	if rr := snap3.RecentResults["acme/api#42"]; rr.Result != "clean" || rr.ErrorKind != "" {
+		t.Fatalf("unexpected Tick 3 RecentResult: %+v", rr)
+	}
+}

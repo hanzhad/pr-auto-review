@@ -30,12 +30,13 @@ type TrackerHealth struct {
 	Error   string `json:"error"`
 }
 type HarnessHealth struct {
-	Profile string `json:"profile"`
-	Kind    string `json:"kind"`
-	Model   string `json:"model"`
-	OK      bool   `json:"ok"`
-	Faulted bool   `json:"faulted"`
-	Error   string `json:"error"`
+	Profile   string `json:"profile"`
+	Kind      string `json:"kind"`
+	Model     string `json:"model"`
+	OK        bool   `json:"ok"`
+	Faulted   bool   `json:"faulted"`
+	FaultKind string `json:"fault_kind,omitempty"`
+	Error     string `json:"error"`
 }
 type HealthPayload struct {
 	OK         bool            `json:"ok"`
@@ -161,7 +162,11 @@ func probeHarnessHealth(ctx context.Context, runtimeDir string, cfg model.Config
 			} else if fault, faulted, fErr := harness.ActiveFault(runtimeDir, h.Name(), rm.ID, harness.CredKey(prof.TokenSecret, store)); fErr != nil {
 				hh.Model, hh.Error = rm.Alias, sc.Scrub(fErr.Error())
 			} else if faulted {
-				hh.Model, hh.Faulted, hh.Error = rm.Alias, true, cmp.Or(sc.Scrub(fault.Reason), "latched authentication fault")
+				hh.Model, hh.Faulted, hh.FaultKind, hh.Error = rm.Alias, true, harness.FaultKindAuth, cmp.Or(sc.Scrub(fault.Reason), "latched authentication fault")
+			} else if mFault, mFaulted, mErr := harness.ActiveModelFault(runtimeDir, h.Name(), rm.ID); mErr != nil {
+				hh.Model, hh.Error = rm.Alias, sc.Scrub(mErr.Error())
+			} else if mFaulted {
+				hh.Model, hh.Faulted, hh.FaultKind, hh.Error = rm.Alias, true, harness.FaultKindModelInvalid, cmp.Or(sc.Scrub(mFault.Reason), "latched model fault")
 			} else {
 				hh.Model = rm.Alias
 				pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)

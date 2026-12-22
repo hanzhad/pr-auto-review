@@ -2,16 +2,33 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
 var (
-	ErrAuthFault       = errors.New("harness authentication or model fault")
+	ErrAuthFault       = errors.New("harness authentication fault")
+	ErrQuotaExhausted  = errors.New("harness quota exhausted")
+	ErrModelInvalid    = errors.New("harness model invalid")
 	ErrRateLimited     = errors.New("api rate limit exceeded")
 	ErrSecretNotFound  = errors.New("secret not found")
 	ErrConfigInvalid   = errors.New("configuration invalid")
 	ErrPerimeterFailed = errors.New("sandbox perimeter check failed")
 )
+
+type QuotaExhaustedError struct {
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e QuotaExhaustedError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("%s: %s", ErrQuotaExhausted, e.Message)
+	}
+	return ErrQuotaExhausted.Error()
+}
+
+func (e QuotaExhaustedError) Unwrap() error { return ErrQuotaExhausted }
 
 type VerdictKind string
 
@@ -140,6 +157,14 @@ type TickError struct {
 	At        string `json:"at"`
 }
 
+type HarnessFault struct {
+	Kind      string `json:"kind"`
+	Harness   string `json:"harness"`
+	Model     string `json:"model"`
+	Reason    string `json:"reason"`
+	LatchedAt string `json:"latched_at"`
+}
+
 type StatusSnapshot struct {
 	Phase         string                  `json:"phase"`
 	Active        []ActiveReview          `json:"active"`
@@ -154,6 +179,7 @@ type StatusSnapshot struct {
 	RateLimit     *RateLimitInfo          `json:"rate_limit,omitempty"`
 	TickErrors    map[string]TickError    `json:"tick_errors,omitempty"`
 	RecentResults map[string]RecentResult `json:"recent_results,omitempty"`
+	Faults        []HarnessFault          `json:"faults,omitempty"`
 }
 
 type Config struct {

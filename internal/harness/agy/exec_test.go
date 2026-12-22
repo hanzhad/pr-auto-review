@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/agy"
@@ -319,52 +320,70 @@ func TestExecuteErrorsAndDeniedActions(t *testing.T) {
 	yaTok := "ya" + "29." + strings.Repeat("Xy34_-", 5)
 
 	cases := []struct {
-		name      string
-		res       sandbox.RunResult
-		runErr    error
-		wantFault bool
+		name             string
+		res              sandbox.RunResult
+		runErr           error
+		wantAuth         bool
+		wantModelInvalid bool
+		wantQuota        bool
+		wantRetryAfter   time.Duration
 	}{
 		{
-			name:      "error_401_exit0",
-			res:       sandbox.RunResult{Stdout: readAgyFixture(t, "error.json"), ExitCode: 0},
-			wantFault: true,
+			name:     "error_401_exit0",
+			res:      sandbox.RunResult{Stdout: readAgyFixture(t, "error.json"), ExitCode: 0},
+			wantAuth: true,
 		},
 		{
-			name:      "error_401_exit1",
-			res:       sandbox.RunResult{Stdout: readAgyFixture(t, "error.json"), ExitCode: 1},
-			runErr:    errors.New("exit status 1"),
-			wantFault: true,
+			name:     "error_401_exit1",
+			res:      sandbox.RunResult{Stdout: readAgyFixture(t, "error.json"), ExitCode: 1},
+			runErr:   errors.New("exit status 1"),
+			wantAuth: true,
 		},
 		{
-			name:      "error_404",
-			res:       sandbox.RunResult{Stdout: []byte(`{"error":{"type":"NotFoundError","code":404,"message":"model not found"}}`), ExitCode: 1},
-			runErr:    errors.New("exit status 1"),
-			wantFault: true,
+			name:             "error_404",
+			res:              sandbox.RunResult{Stdout: []byte(`{"error":{"type":"NotFoundError","code":404,"message":"model not found"}}`), ExitCode: 1},
+			runErr:           errors.New("exit status 1"),
+			wantModelInvalid: true,
+		},
+		{
+			name:             "error_unknown_model_text",
+			res:              sandbox.RunResult{Stdout: []byte(`{"error":{"type":"InvalidArgument","code":400,"message":"unknown model gemini-9-vapor"}}`), ExitCode: 1},
+			runErr:           errors.New("exit status 1"),
+			wantModelInvalid: true,
 		},
 		{
 			name:      "error_429_not_auth_fault",
 			res:       sandbox.RunResult{Stdout: []byte(`{"error":{"type":"RateLimit","code":429,"message":"quota exceeded"}}`), ExitCode: 1},
 			runErr:    errors.New("exit status 1"),
-			wantFault: false,
+			wantQuota: true,
+		},
+		{
+			name:           "error_429_resets_in",
+			res:            sandbox.RunResult{Stdout: []byte(`{"error":{"type":"RateLimit","code":429,"message":"quota exceeded. Resets in 2h 30m"}}`), ExitCode: 1},
+			runErr:         errors.New("exit status 1"),
+			wantQuota:      true,
+			wantRetryAfter: 2*time.Hour + 30*time.Minute,
 		},
 		{
 			name: "denied_actions_objects_rejected",
 			res: sandbox.RunResult{
 				Stdout: []byte(`{"response":"**No findings.**\n","denied_actions":[{"action":"command(ls)"}],"stats":{"outputTokens":10}}`),
 			},
-			wantFault: false,
 		},
 		{
 			name: "denied_actions_strings_rejected",
 			res: sandbox.RunResult{
 				Stdout: []byte(`{"response":"**No findings.**\n","denied_actions":["write_file(foo)"],"stats":{"outputTokens":10}}`),
 			},
-			wantFault: false,
 		},
 		{
-			name:      "empty_json_rejected",
-			res:       sandbox.RunResult{Stdout: readAgyFixture(t, "empty.json")},
-			wantFault: false,
+			name: "empty_json_rejected",
+			res:  sandbox.RunResult{Stdout: readAgyFixture(t, "empty.json")},
+		},
+		{
+			name:   "transient_oauth_token_io_timeout_not_auth_fault",
+			res:    sandbox.RunResult{Stderr: []byte("error reading antigravity-oauth-token: i/o timeout"), ExitCode: 1},
+			runErr: errors.New("exit status 1"),
 		},
 	}
 
@@ -388,8 +407,23 @@ func TestExecuteErrorsAndDeniedActions(t *testing.T) {
 			if err == nil {
 				t.Fatal("expected error, got nil")
 			}
-			if gotFault := errors.Is(err, model.ErrAuthFault); gotFault != tc.wantFault {
-				t.Fatalf("errors.Is(err, ErrAuthFault) = %v, want %v (err=%v)", gotFault, tc.wantFault, err)
+			if got := errors.Is(err, model.ErrAuthFault); got != tc.wantAuth {
+				t.Fatalf("errors.Is(err, ErrAuthFault) = %v, want %v (err=%v)", got, tc.wantAuth, err)
+			}
+			if got := errors.Is(err, model.ErrModelInvalid); got != tc.wantModelInvalid {
+				t.Fatalf("errors.Is(err, ErrModelInvalid) = %v, want %v (err=%v)", got, tc.wantModelInvalid, err)
+			}
+			if got := errors.Is(err, model.ErrQuotaExhausted); got != tc.wantQuota {
+				t.Fatalf("errors.Is(err, ErrQuotaExhausted) = %v, want %v (err=%v)", got, tc.wantQuota, err)
+			}
+			if tc.wantRetryAfter > 0 {
+				var qe model.QuotaExhaustedError
+				if !errors.As(err, &qe) {
+					t.Fatalf("expected errors.As(err, QuotaExhaustedError), got %v", err)
+				}
+				if qe.RetryAfter != tc.wantRetryAfter {
+					t.Fatalf("RetryAfter = %v, want %v", qe.RetryAfter, tc.wantRetryAfter)
+				}
 			}
 			if strings.Contains(err.Error(), oauthSecret) || strings.Contains(err.Error(), yaTok) {
 				t.Fatalf("error leaked secret: %q", err.Error())

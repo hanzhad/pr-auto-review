@@ -281,7 +281,7 @@ func TestExecuteJSONForwardsRuntimeDir(t *testing.T) {
 			return harness.InvocationSpec{Binary: "fake"}, nil
 		},
 		&out,
-		func() bool { return false },
+		func(bool, []byte, []byte, error) error { return nil },
 		func(_, stderr []byte) string { return string(stderr) },
 	)
 	if err != nil {

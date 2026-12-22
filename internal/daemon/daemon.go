@@ -233,6 +233,7 @@ func (d *Daemon) runTickLocked(ctx context.Context) (model.StatusSnapshot, error
 		d.cfgMu.Lock()
 		if d.cfg = newCfg; string(b) != d.cfgJSON {
 			d.cfgJSON, reset = string(b), true
+			_ = harness.ClearModelFaults(d.opts.RuntimeDir)
 		}
 		d.cfgMu.Unlock()
 	}

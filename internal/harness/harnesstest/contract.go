@@ -121,8 +121,16 @@ func RunContract(t *testing.T, cfg ContractConfig) {
 		if err != nil || rm.ID != defRM.ID {
 			t.Fatalf("ResolveModel(\"\").ID = %q, DefaultModel().ID = %q (err=%v)", rm.ID, defRM.ID, err)
 		}
-		if _, err := h.ResolveModel(cmp.Or(cfg.InvalidModel, "invalid-harness-model")); err == nil {
+		if _, err := h.ResolveModel(cmp.Or(cfg.InvalidModel, "--bad-flag")); err == nil {
 			t.Fatal("ResolveModel(invalid) expected error")
+		}
+		const futureModel = "custom-future-model-v1"
+		futureRM, err := h.ResolveModel(futureModel)
+		if err != nil {
+			t.Fatalf("ResolveModel(%q) expected pass-through, got error: %v", futureModel, err)
+		}
+		if futureRM.ID != futureModel {
+			t.Fatalf("ResolveModel(%q).ID = %q, want %q", futureModel, futureRM.ID, futureModel)
 		}
 	})
 

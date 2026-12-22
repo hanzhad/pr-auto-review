@@ -70,8 +70,11 @@ func (*Harness) ResolveModel(raw string) (harness.ResolvedModel, error) {
 	if raw == "" {
 		raw = defaultModel
 	}
-	if !slices.Contains(supportedModels, raw) {
-		return harness.ResolvedModel{}, fmt.Errorf("claudecode: unsupported model %q", raw)
+	if err := harness.ValidateModelSyntax(raw); err != nil {
+		return harness.ResolvedModel{}, fmt.Errorf("claudecode: unsupported model %q: %w", raw, err)
+	}
+	if strings.Contains(raw, ":") {
+		return harness.ResolvedModel{}, fmt.Errorf("claudecode: effort suffix not supported in model %q", raw)
 	}
 	return harness.ResolvedModel{Alias: raw, ID: raw}, nil
 }
@@ -164,8 +167,32 @@ func (h *Harness) Execute(ctx context.Context, req harness.InvocationRequest) (h
 			Binary: h.binary, ExtraEnv: extra, StripEnv: strip,
 			Args: []string{"-p", req.Task, "--model", cmp.Or(req.Model.ID, req.Model.Alias, defaultModel), "--append-system-prompt", req.Guidance, "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--mcp-config", `{"mcpServers":{}}`, "--output-format", "json"},
 		}, nil
-	}, &env, func() bool {
-		return env.APIErrorStatus != nil && (*env.APIErrorStatus == 401 || *env.APIErrorStatus == 404)
+	}, &env, func(parsed bool, stdout, stderr []byte, runErr error) error {
+		detail := h.ExtractError(stdout, stderr)
+		if parsed {
+			if env.APIErrorStatus != nil {
+				switch *env.APIErrorStatus {
+				case 401:
+					return fmt.Errorf("%w: %s", model.ErrAuthFault, detail)
+				case 404:
+					return fmt.Errorf("%w: %s", model.ErrModelInvalid, detail)
+				case 429:
+					return model.QuotaExhaustedError{RetryAfter: harness.ParseRetryAfter(env.Result), Message: detail}
+				}
+			}
+			var sum int
+			for _, m := range env.ModelUsage {
+				sum += m.OutputTokens
+			}
+			if env.IsError || max(env.Usage.OutputTokens, sum) < 1 {
+				return classifyClaudeText(env.Result, detail)
+			}
+			return nil
+		}
+		if runErr != nil {
+			return classifyClaudeText(detail, detail)
+		}
+		return nil
 	}, h.ExtractError)
 	if err != nil {
 		return harness.ReviewOutput{}, err
@@ -198,4 +225,18 @@ func buildProbeEnv(oauthToken string) []string {
 		env = append(env, "CLAUDE_CODE_OAUTH_TOKEN="+oauthToken)
 	}
 	return env
+}
+
+func classifyClaudeText(text, detail string) error {
+	low := strings.ToLower(text)
+	if strings.Contains(low, "model not found") || strings.Contains(low, "unknown model") || strings.Contains(low, "invalid model") || strings.Contains(low, "unsupported model") {
+		return fmt.Errorf("%w: %s", model.ErrModelInvalid, detail)
+	}
+	if strings.Contains(low, "hit your limit") || strings.Contains(low, "session limit") || strings.Contains(low, "usage limit") || strings.Contains(low, "rate limit") || strings.Contains(low, "quota") || strings.Contains(low, "too many requests") {
+		return model.QuotaExhaustedError{RetryAfter: harness.ParseRetryAfter(text), Message: detail}
+	}
+	if strings.Contains(low, "invalid api key") || strings.Contains(low, "unauthorized") || strings.Contains(low, "unauthenticated") || strings.Contains(low, "not logged in") || strings.Contains(low, "authentication failed") || strings.Contains(low, "authentication error") || strings.Contains(low, "auth failed") || strings.Contains(low, "auth error") || strings.Contains(low, "not authenticated") || strings.Contains(low, "login required") || strings.Contains(low, "token expired") || strings.Contains(low, "invalid token") {
+		return fmt.Errorf("%w: %s", model.ErrAuthFault, detail)
+	}
+	return nil
 }
