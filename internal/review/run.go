@@ -144,8 +144,11 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 					tokSecret = req.Config.Auth[harnessAuth].TokenSecret
 				}
 				credKey := harness.CredKey(tokSecret, req.Store)
-				_ = harness.LatchAuthFault(rtDir, harnessAuth, req.Harness.Name(), credKey, err.Error(), sc)
-				_ = harness.LatchFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), credKey, err.Error(), sc)
+				if harnessAuth != "" {
+					_ = harness.LatchAuthFault(rtDir, harnessAuth, req.Harness.Name(), credKey, err.Error(), sc)
+				} else {
+					_ = harness.LatchFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), credKey, err.Error(), sc)
+				}
 			} else if errors.Is(err, model.ErrModelInvalid) {
 				_ = harness.LatchModelFault(rtDir, req.Harness.Name(), cmp.Or(rm.ID, prep.Model), err.Error(), sc)
 			} else if errors.Is(err, model.ErrQuotaExhausted) {
