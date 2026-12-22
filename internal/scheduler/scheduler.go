@@ -54,6 +54,7 @@ type prEntry struct {
 	at          time.Time
 	revs        []model.Review
 	skipDecided bool
+	retargeted  bool
 }
 type reviewMatch struct {
 	exactMatch      bool
@@ -246,7 +247,7 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		}
 		cached, hasCached := rc.prCache[pr.Number]
 		sameSnap := hasCached && cached.sha == pr.HeadSHA && cached.baseRef == pr.BaseRef && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
-		retargeted := hasCached && cached.baseRef != "" && cached.baseRef != pr.BaseRef
+		retargeted := hasCached && (cached.retargeted || (cached.baseRef != "" && cached.baseRef != pr.BaseRef))
 		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable)) {
 			continue
 		}
@@ -258,11 +259,15 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			if revs, err = fg.ListReviews(ctx, r.Repo, pr.Number); err != nil {
 				return nil, &res.RateLimit, err
 			}
-			cached = prEntry{sha: pr.HeadSHA, baseRef: pr.BaseRef, at: pr.UpdatedAt, revs: revs}
+			cached = prEntry{sha: pr.HeadSHA, baseRef: pr.BaseRef, at: pr.UpdatedAt, revs: revs, retargeted: retargeted}
 			rc.prCache[pr.Number] = cached
 		}
 		rm := classifyReviews(revs, id.Login, pr.HeadSHA)
 		if rm.exactMatch {
+			if cached.retargeted {
+				cached.retargeted = false
+				rc.prCache[pr.Number] = cached
+			}
 			continue
 		}
 		if !rm.latestDismissed && !retargeted && rm.lastSHA != "" && skipByTreeOrPatchID(ctx, fg, r.Repo, pr, rm.lastSHA) {
@@ -284,6 +289,10 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			continue
 		} else if delete(rc.ciPending, pr.Number); (ci.State == model.CIFailed && ciGate) || (fErr == nil && fault) {
 			continue
+		}
+		if cached.retargeted {
+			cached.retargeted = false
+			rc.prCache[pr.Number] = cached
 		}
 		jobs = append(jobs, reviewJob{r, idx, pr, fg})
 	}
