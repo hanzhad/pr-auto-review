@@ -321,8 +321,11 @@ repos:
 	if afterSubmits != beforeSubmits {
 		t.Fatalf("auth fault must not submit review (before=%d after=%d)", beforeSubmits, afterSubmits)
 	}
-	fault, ok, fErr := harness.ReadFault(rtDir, "claude-code")
-	if fErr != nil || !ok || fault.Model != "haiku" || strings.Contains(fault.Reason, oauthTok) {
-		t.Fatalf("unexpected fault record: ok=%v err=%v fault=%+v", ok, fErr, fault)
+	if legacy, legacyOK, lErr := harness.ReadFault(rtDir, "claude-code"); lErr != nil || legacyOK {
+		t.Fatalf("expected no legacy unscoped fault record, got ok=%v err=%v fault=%+v", legacyOK, lErr, legacy)
+	}
+	fault, ok, fErr := harness.ActiveAuthFault(rtDir, "claude", "claude-code", "env:AUTO_REVIEW_TICK_RUN_CLAUDE")
+	if fErr != nil || !ok || fault.HarnessAuth != "claude" || strings.Contains(fault.Reason, oauthTok) {
+		t.Fatalf("unexpected scoped auth fault record: ok=%v err=%v fault=%+v", ok, fErr, fault)
 	}
 }
