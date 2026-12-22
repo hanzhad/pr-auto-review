@@ -14,22 +14,13 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/forge/github"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/model"
-	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/tracker"
 	trackerfactory "github.com/hanzhad/pr-auto-review/internal/tracker/factory"
 )
 
 type checkResult struct {
-	OK        bool                  `json:"ok"`
-	Repo      string                `json:"repo"`
-	PR        int                   `json:"pr"`
-	HeadSHA   string                `json:"head_sha"`
-	Reviewed  bool                  `json:"reviewed"`
-	Verdict   string                `json:"verdict"`
-	Findings  int                   `json:"findings"`
-	Stale     bool                  `json:"stale"`
-	ReviewSHA string                `json:"review_sha"`
-	Briefing  *tracker.TaskBriefing `json:"briefing,omitempty"`
+	daemon.CheckResult
+	Briefing *tracker.TaskBriefing `json:"briefing,omitempty"`
 }
 
 func RunCheck(args []string, stdout, stderr io.Writer) int {
@@ -56,13 +47,7 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 		if err := callDaemon(cfg.Secrets.RuntimeDir, 30*time.Second, "check.run", map[string]any{"repo": repo, "pr": prNum}, &res); err != nil {
 			return emitCLIResult(args, stdout, stderr, nil, "", sc, err)
 		}
-		code := 0
-		if !res.Reviewed {
-			code = 2
-		} else if res.Verdict == string(model.VerdictFindings) {
-			code = 3
-		}
-		return emitCheckResult(args, stdout, res, code)
+		return emitCheckResult(args, stdout, res, daemon.CheckExitCode(res.CheckResult))
 	}
 	forgeName, forgeAuth := cfg.Defaults.Forge, cfg.Defaults.ForgeAuth
 	trackerName, trackerAuth := cfg.Defaults.Tracker, cfg.Defaults.TrackerAuth
@@ -89,7 +74,8 @@ func RunCheck(args []string, stdout, stderr io.Writer) int {
 		if id, err = fg.WhoAmI(ctx); err == nil {
 			if prObj, err = fg.GetPR(ctx, repo, prNum); err == nil {
 				if reviews, err = fg.ListReviews(ctx, repo, prNum); err == nil {
-					res, code := evaluateCheck(repo, prObj, id.Login, reviews)
+					eval, code := daemon.EvaluateCheck(repo, prObj, id.Login, reviews)
+					res := checkResult{CheckResult: eval}
 					if bools["--briefing"] {
 						if trackerAuth == "" {
 							return emitCLIResult(args, stdout, stderr, nil, "", sc, fmt.Errorf("unsupported or unconfigured tracker %q", trackerName))
@@ -126,39 +112,4 @@ func emitCheckResult(args []string, stdout io.Writer, res checkResult, code int)
 		}
 	}
 	return code
-}
-
-func evaluateCheck(repo string, pr model.PullRequest, login string, reviews []model.Review) (checkResult, int) {
-	res, staleSHA := checkResult{OK: true, Repo: repo, PR: pr.Number, HeadSHA: pr.HeadSHA}, ""
-	for i := len(reviews) - 1; i >= 0; i-- {
-		rv := reviews[i]
-		if !strings.EqualFold(rv.Author, login) || strings.EqualFold(rv.State, "DISMISSED") {
-			continue
-		}
-		sha, verdict, findings := rv.CommitID, "clean", 0
-		if mark, err := prompt.ParseMachineMark(rv.Body); err == nil {
-			if mark.Verdict == string(model.VerdictMalformed) || (rv.CommitID != "" && mark.SHA != "" && mark.SHA != rv.CommitID) {
-				continue
-			}
-			sha, verdict, findings = cmp.Or(rv.CommitID, mark.SHA), mark.Verdict, mark.Findings
-		} else if !prompt.IsAutomatedReview(rv.Body) {
-			continue
-		} else if strings.EqualFold(rv.State, "REQUEST_CHANGES") || strings.EqualFold(rv.State, "CHANGES_REQUESTED") {
-			verdict = "findings"
-		}
-		if sha == pr.HeadSHA && sha != "" {
-			res.Reviewed, res.Verdict, res.Findings, res.ReviewSHA = true, verdict, findings, pr.HeadSHA
-			if verdict == string(model.VerdictFindings) {
-				return res, 3
-			}
-			return res, 0
-		}
-		if sha != "" && staleSHA == "" {
-			staleSHA = sha
-		}
-	}
-	if staleSHA != "" {
-		res.Stale, res.ReviewSHA = true, staleSHA
-	}
-	return res, 2
 }

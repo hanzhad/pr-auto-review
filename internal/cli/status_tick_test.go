@@ -82,7 +82,7 @@ func TestRunTickStandaloneWithoutPRAndStatus(t *testing.T) {
 				}`, headSHA)))
 			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/api/pulls/7/reviews":
 				if reviewed.Load() {
-					body, _ := prompt.FormatReviewWithMark("ok", headSHA, model.Verdict{Kind: model.VerdictClean}, 1700000000)
+					body := prompt.FormatReview("**No findings.**", headSHA)
 					_ = json.NewEncoder(w).Encode([]map[string]any{{
 						"id": 201, "user": map[string]string{"login": "sched-app[bot]"},
 						"commit_id": headSHA, "state": "APPROVED", "body": body,

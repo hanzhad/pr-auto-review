@@ -16,7 +16,6 @@ import (
 	"testing"
 
 	assets "github.com/hanzhad/pr-auto-review"
-	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
@@ -540,18 +539,9 @@ func TestCLICheckAndForgeHealthDispatch(t *testing.T) {
 	envName := "AUTO_REVIEW_MAIN_CHECK_PAT"
 	t.Setenv(envName, tok)
 
-	cleanBody, err := prompt.FormatReviewWithMark("ok", headSHA, model.Verdict{Kind: model.VerdictClean}, 1700000001)
-	if err != nil {
-		t.Fatalf("FormatReviewWithMark clean: %v", err)
-	}
-	findingsBody, err := prompt.FormatReviewWithMark("issues", headSHA, model.Verdict{Kind: model.VerdictFindings, Findings: 3}, 1700000002)
-	if err != nil {
-		t.Fatalf("FormatReviewWithMark findings: %v", err)
-	}
-	staleBody, err := prompt.FormatReviewWithMark("stale", oldSHA, model.Verdict{Kind: model.VerdictClean}, 1700000000)
-	if err != nil {
-		t.Fatalf("FormatReviewWithMark stale: %v", err)
-	}
+	cleanBody := prompt.FormatReview("**No findings.**", headSHA)
+	findingsBody := prompt.FormatReview("**3 findings.**", headSHA)
+	staleBody := prompt.FormatReview("**No findings.**", oldSHA)
 
 	var mode atomic.Value
 	mode.Store("")
@@ -665,8 +655,8 @@ repos:
 		wantFindings int
 	}{
 		{"clean", 0, true, false, 0},
-		{"forged", 2, false, false, 0},
-		{"stale", 2, false, true, 0},
+		{"forged", 4, false, false, 0},
+		{"stale", 4, false, true, 0},
 		{"findings", 3, true, false, 3},
 	}
 

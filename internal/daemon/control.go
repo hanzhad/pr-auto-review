@@ -167,6 +167,69 @@ func (d *Daemon) rpcHealth(ctx context.Context) (HealthPayload, error) {
 	return EvaluateHealth(ctx, cfg, cfg.Secrets.Mode, d.opts.RuntimeDir, d.opts.Store, d.forgeFor)
 }
 
+type CheckResult struct {
+	OK          bool   `json:"ok"`
+	Repo        string `json:"repo"`
+	PR          int    `json:"pr"`
+	HeadSHA     string `json:"head_sha"`
+	Reviewed    bool   `json:"reviewed"`
+	Verdict     string `json:"verdict"`
+	Findings    int    `json:"findings"`
+	NonBlocking bool   `json:"non_blocking"`
+	Stale       bool   `json:"stale"`
+	ReviewSHA   string `json:"review_sha"`
+}
+
+func CheckExitCode(res CheckResult) int {
+	if !res.Reviewed {
+		return 4
+	}
+	if res.Verdict == string(model.VerdictFindings) && !res.NonBlocking {
+		return 3
+	}
+	return 0
+}
+
+func EvaluateCheck(repo string, pr model.PullRequest, login string, reviews []model.Review) (CheckResult, int) {
+	res, staleSHA := CheckResult{OK: true, Repo: repo, PR: pr.Number, HeadSHA: pr.HeadSHA}, ""
+	for i := len(reviews) - 1; i >= 0; i-- {
+		rv := reviews[i]
+		if !strings.EqualFold(rv.Author, login) || strings.EqualFold(rv.State, "DISMISSED") || !prompt.IsAutomatedReview(rv.Body) {
+			continue
+		}
+		if rv.CommitID == "" {
+			continue
+		}
+		if rv.CommitID == pr.HeadSHA {
+			verdict, findings, nonBlocking := parseReviewVerdict(rv)
+			res.Reviewed, res.Verdict, res.Findings, res.NonBlocking, res.ReviewSHA = true, verdict, findings, nonBlocking, pr.HeadSHA
+			return res, CheckExitCode(res)
+		}
+		if staleSHA == "" {
+			staleSHA = rv.CommitID
+		}
+	}
+	if staleSHA != "" {
+		res.Stale, res.ReviewSHA = true, staleSHA
+	}
+	return res, CheckExitCode(res)
+}
+
+func parseReviewVerdict(rv model.Review) (string, int, bool) {
+	v := harness.ParseVerdict(rv.Body)
+	switch v.Kind {
+	case model.VerdictClean, model.VerdictSkippedLowRisk, model.VerdictSkippedGenerated:
+		return "clean", 0, false
+	case model.VerdictFindings:
+		return string(model.VerdictFindings), v.Findings, v.NonBlocking
+	default:
+		if strings.EqualFold(rv.State, "REQUEST_CHANGES") || strings.EqualFold(rv.State, "CHANGES_REQUESTED") {
+			return string(model.VerdictFindings), 0, false
+		}
+		return "clean", 0, false
+	}
+}
+
 func (d *Daemon) rpcCheck(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		Repo string
@@ -196,31 +259,7 @@ func (d *Daemon) rpcCheck(ctx context.Context, raw json.RawMessage) (any, error)
 	if err != nil {
 		return nil, err
 	}
-	res := map[string]any{"ok": true, "repo": p.Repo, "pr": pr.Number, "head_sha": pr.HeadSHA, "reviewed": false, "verdict": "", "findings": 0, "stale": false, "review_sha": ""}
-	for i := len(revs) - 1; i >= 0; i-- {
-		rv := revs[i]
-		if !strings.EqualFold(rv.Author, id.Login) || strings.EqualFold(rv.State, "DISMISSED") {
-			continue
-		}
-		sha, verd, find := rv.CommitID, "clean", 0
-		if mark, mErr := prompt.ParseMachineMark(rv.Body); mErr == nil {
-			if mark.Verdict == string(model.VerdictMalformed) || (rv.CommitID != "" && mark.SHA != "" && mark.SHA != rv.CommitID) {
-				continue
-			}
-			sha, verd, find = cmp.Or(rv.CommitID, mark.SHA), mark.Verdict, mark.Findings
-		} else if !prompt.IsAutomatedReview(rv.Body) {
-			continue
-		} else if strings.EqualFold(rv.State, "REQUEST_CHANGES") || strings.EqualFold(rv.State, "CHANGES_REQUESTED") {
-			verd = "findings"
-		}
-		if sha == pr.HeadSHA && sha != "" {
-			res["reviewed"], res["verdict"], res["findings"], res["stale"], res["review_sha"] = true, verd, find, false, pr.HeadSHA
-			return res, nil
-		}
-		if res["review_sha"] == "" && sha != "" {
-			res["stale"], res["review_sha"] = true, sha
-		}
-	}
+	res, _ := EvaluateCheck(p.Repo, pr, id.Login, revs)
 	return res, nil
 }
 

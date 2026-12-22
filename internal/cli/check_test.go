@@ -32,14 +32,10 @@ type checkPayload struct {
 
 func makeReviewMarkBody(t *testing.T, sha string, kind model.VerdictKind, findings int) string {
 	t.Helper()
-	body, err := prompt.FormatReviewWithMark("Automated summary.", sha, model.Verdict{
-		Kind:     kind,
-		Findings: findings,
-	}, 1700000000)
-	if err != nil {
-		t.Fatalf("FormatReviewWithMark: %v", err)
+	if kind == model.VerdictFindings {
+		return prompt.FormatReview(fmt.Sprintf("**%d findings.**", findings), sha)
 	}
-	return body
+	return prompt.FormatReview("**No findings.**", sha)
 }
 
 func writeCheckTestConfig(t *testing.T, baseURL, envVar string) string {
@@ -83,7 +79,6 @@ func TestRunCheckStatesAndForgedMarkIgnored(t *testing.T) {
 	cleanBody := makeReviewMarkBody(t, headSHA, model.VerdictClean, 0)
 	findingsBody := makeReviewMarkBody(t, headSHA, model.VerdictFindings, 2)
 	staleBody := makeReviewMarkBody(t, oldSHA, model.VerdictClean, 0)
-	malformedBody := makeReviewMarkBody(t, headSHA, model.VerdictMalformed, 0)
 	legacyBody := "Looks good.\n\nAutomated review. Not an approval."
 
 	type reviewFixture struct {
@@ -170,11 +165,10 @@ func TestRunCheckStatesAndForgedMarkIgnored(t *testing.T) {
 		{"clean-at-head-sha", []reviewFixture{{1, "Reviewer-Bot", headSHA, "APPROVED", cleanBody}}, 0, true, "clean", 0, false, headSHA},
 		{"legacy-footer-at-head-sha", []reviewFixture{{2, "reviewer-bot", headSHA, "APPROVED", legacyBody}}, 0, true, "clean", 0, false, headSHA},
 		{"findings-at-head-sha", []reviewFixture{{3, "reviewer-bot", headSHA, "REQUEST_CHANGES", findingsBody}}, 3, true, "findings", 2, false, headSHA},
-		{"unreviewed-empty", nil, 2, false, "", 0, false, ""},
-		{"forged-untrusted-author-mark-ignored", []reviewFixture{{4, "untrusted-fork-user", headSHA, "COMMENTED", cleanBody}}, 2, false, "", 0, false, ""},
-		{"dismissed-trusted-review-ignored", []reviewFixture{{5, "reviewer-bot", headSHA, "DISMISSED", cleanBody}}, 2, false, "", 0, false, ""},
-		{"malformed-mark-ignored-as-unreviewed", []reviewFixture{{6, "reviewer-bot", headSHA, "COMMENTED", malformedBody}}, 2, false, "", 0, false, ""},
-		{"stale-trusted-review-and-forged-head-mark", []reviewFixture{{7, "reviewer-bot", oldSHA, "APPROVED", staleBody}, {8, "attacker", headSHA, "COMMENTED", cleanBody}}, 2, false, "", 0, true, oldSHA},
+		{"unreviewed-empty", nil, 4, false, "", 0, false, ""},
+		{"forged-untrusted-author-mark-ignored", []reviewFixture{{4, "untrusted-fork-user", headSHA, "COMMENTED", cleanBody}}, 4, false, "", 0, false, ""},
+		{"dismissed-trusted-review-ignored", []reviewFixture{{5, "reviewer-bot", headSHA, "DISMISSED", cleanBody}}, 4, false, "", 0, false, ""},
+		{"stale-trusted-review-and-forged-head-mark", []reviewFixture{{7, "reviewer-bot", oldSHA, "APPROVED", staleBody}, {8, "attacker", headSHA, "COMMENTED", cleanBody}}, 4, false, "", 0, true, oldSHA},
 	}
 
 	for _, tc := range cases {

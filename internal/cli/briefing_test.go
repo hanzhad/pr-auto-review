@@ -271,8 +271,8 @@ repos:
 	stdout.Reset()
 	stderr.Reset()
 	code = cli.RunCheck([]string{"acme/api", "7", "--briefing", "--vps-secrets", "--config", cfgUnrev, "--json"}, &stdout, &stderr)
-	if code != 2 {
-		t.Fatalf("unreviewed check --briefing exit = %d, want 2 (out=%q err=%q)", code, stdout.String(), stderr.String())
+	if code != 4 {
+		t.Fatalf("unreviewed check --briefing exit = %d, want 4 (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "Fix auth race") {
 		t.Fatalf("unreviewed check --briefing missing issue context: %s", stdout.String())

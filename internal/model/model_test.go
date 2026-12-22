@@ -144,28 +144,6 @@ func TestJSONContractsRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected HTTPStatus in RecentResults: %+v", decoded.RecentResults)
 	}
 
-	mark := model.MachineMark{
-		Version:  1,
-		Tool:     "auto-review",
-		SHA:      "0123456789abcdef0123456789abcdef01234567",
-		Verdict:  "clean",
-		Findings: 0,
-		TS:       1797465600,
-	}
-	markRaw, err := json.Marshal(mark)
-	if err != nil {
-		t.Fatalf("marshal MachineMark: %v", err)
-	}
-	var markMap map[string]any
-	if err := json.Unmarshal(markRaw, &markMap); err != nil {
-		t.Fatalf("unmarshal MachineMark map: %v", err)
-	}
-	for _, key := range []string{"v", "tool", "sha", "verdict", "findings", "ts"} {
-		if _, ok := markMap[key]; !ok {
-			t.Errorf("MachineMark JSON missing key %q: %s", key, markRaw)
-		}
-	}
-
 	id := model.Identity{Login: "reviewer", IsApp: false}
 	idRaw, err := json.Marshal(id)
 	if err != nil {

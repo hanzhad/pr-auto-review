@@ -358,9 +358,9 @@ func TestCLIDelegationWithLiveDaemon(t *testing.T) {
 	patTok := "gh" + "p_" + strings.Repeat("DelegPat7", 5)
 	impTok := "sk-" + "ant-" + strings.Repeat("DelegImp8", 3)
 
-	cleanBody, _ := prompt.FormatReviewWithMark("ok", headSHA, model.Verdict{Kind: model.VerdictClean}, 1700000001)
-	findingsBody, _ := prompt.FormatReviewWithMark("bad", headSHA, model.Verdict{Kind: model.VerdictFindings, Findings: 2}, 1700000002)
-	staleBody, _ := prompt.FormatReviewWithMark("old", oldSHA, model.Verdict{Kind: model.VerdictClean}, 1700000000)
+	cleanBody := prompt.FormatReview("**No findings.**", headSHA)
+	findingsBody := prompt.FormatReview("**2 findings.**", headSHA)
+	staleBody := prompt.FormatReview("**No findings.**", oldSHA)
 
 	var checkMode atomic.Value
 	checkMode.Store("clean")
@@ -557,8 +557,8 @@ func TestCLIDelegationWithLiveDaemon(t *testing.T) {
 		wantCode int
 	}{
 		{"clean", 0},
-		{"unreviewed", 2},
-		{"stale", 2},
+		{"unreviewed", 4},
+		{"stale", 4},
 		{"findings", 3},
 		{"error", 1},
 	}

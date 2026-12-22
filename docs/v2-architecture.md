@@ -26,7 +26,7 @@ Module `github.com/hanzhad/pr-auto-review` uses Go 1.24, the standard library, `
 | `internal/config` | All | Discover `config.yaml`, decode strict YAML, validate references, update repo entries atomically. |
 | `internal/secret` | `linux`, `!linux` | Provide `Store`, `MemoryStore`, `TmpfsStore`, `VPSStore`, and `Scrubber`. |
 | `internal/diff` | All | Strip generated files, classify paths, estimate read tokens, enforce diff scope. |
-| `internal/prompt` | All | Render embedded `prompt/*.md` templates, parse machine marks, append review footers. |
+| `internal/prompt` | All | Render embedded `prompt/*.md` templates and append review footers. |
 | `internal/gitops` | All | Run credential-free clones, fetch `refs/pull/<pr>/head`, manage worktrees, compute diffs. |
 | `internal/sandbox` | `linux`, `darwin`, `!linux && !darwin` | Stage `.git`-free scratch checkouts, spawn `uid 10002` workers, run `bwrap` or `sandbox-exec`. |
 | `internal/forge` | All | Define `Forge` interface and `github` adapter (`github-app` and `github-pat`). |

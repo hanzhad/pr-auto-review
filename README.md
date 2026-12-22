@@ -61,8 +61,7 @@ docker exec -i auto-review auto-review status --json
 1. **[high]** `src/auth/session.go:42` — `verifyToken()` falls back to an empty secret when the key is unset.
 
 ---
-_Automated review._ • Commit: a1b2c3d4
-<!-- auto-review: {"v":1,"tool":"auto-review","sha":"a1b2c3d4","verdict":"findings","findings":1,"ts":1766000000} -->
+_Automated review._ • Commit: a1b2c3d
 ```
 
 When a pull request has no issues, `pr-auto-review` posts a clean review so downstream gates verify the exact `head_sha`.

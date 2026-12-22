@@ -20,7 +20,6 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
-	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/scheduler"
 )
@@ -132,10 +131,7 @@ func TestDaemonMainLifecycleSignalAndCLIDelegation(t *testing.T) {
 	patTok := "gh" + "p_" + strings.Repeat("MainDaemon4", 4)
 	impTok := "sk-" + "ant-" + strings.Repeat("MainImp5", 3)
 
-	cleanBody, err := prompt.FormatReviewWithMark("ok", headSHA, model.Verdict{Kind: model.VerdictClean}, 1700000000)
-	if err != nil {
-		t.Fatalf("FormatReviewWithMark: %v", err)
-	}
+	cleanBody := prompt.FormatReview("**No findings.**", headSHA)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+patTok {

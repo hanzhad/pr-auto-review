@@ -17,7 +17,6 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/cli"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
-	"github.com/hanzhad/pr-auto-review/internal/prompt"
 )
 
 func setupTickExecDirs(t *testing.T) (binDir, matRoot string) {
@@ -274,9 +273,6 @@ repos:
 
 	if rev.CommitID != headSHA || rev.Event != "APPROVE" || !strings.Contains(rev.Body, "_Automated review._ • Commit: "+headSHA[:7]) {
 		t.Fatalf("unexpected posted review: %+v", rev)
-	}
-	if mark, err := prompt.ParseMachineMark(rev.Body); err != nil || mark.Verdict != "clean" || mark.SHA != headSHA {
-		t.Fatalf("unexpected MachineMark in posted review: %+v (err=%v)", mark, err)
 	}
 	if chk.HeadSHA != headSHA || chk.Status != "completed" || chk.Conclusion != "success" || chk.Name != "auto-review" {
 		t.Fatalf("unexpected posted check run: %+v", chk)

@@ -161,22 +161,10 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 		summaryBody, inlineComments = SplitInlineFindings(reviewBody, dm)
 	}
 
-	nowTS := time.Now().Unix()
-	markOpts := []prompt.MarkOption{
-		prompt.WithTree(prep.HeadTree),
-		prompt.WithPatchID(prep.PatchID),
-		prompt.WithBase(prep.PR.BaseRef),
-	}
-	body, err := prompt.FormatReviewWithMark(summaryBody, prep.PR.HeadSHA, verdict, nowTS, markOpts...)
-	if err != nil {
-		return RunResult{}, scrubWrap(sc, err)
-	}
+	body := prompt.FormatReview(summaryBody, prep.PR.HeadSHA)
 	fallbackBody := body
 	if len(inlineComments) > 0 {
-		fallbackBody, err = prompt.FormatReviewWithMark(reviewBody, prep.PR.HeadSHA, verdict, nowTS, markOpts...)
-		if err != nil {
-			return RunResult{}, scrubWrap(sc, err)
-		}
+		fallbackBody = prompt.FormatReview(reviewBody, prep.PR.HeadSHA)
 	}
 	subRes, err := req.Forge.SubmitReview(ctx, req.Repo, req.PR, forge.SubmitReviewRequest{
 		CommitID: prep.PR.HeadSHA, Body: body, FallbackBody: fallbackBody,
