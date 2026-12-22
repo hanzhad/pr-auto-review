@@ -75,10 +75,7 @@ func TestControlSockPermissionsAllowlistAndClient(t *testing.T) {
 	}
 
 	fg := newControlFakeForge(model.Identity{Login: "bot[bot]", IsApp: true})
-	mark, err := prompt.FormatReviewWithMark("ok", "sha1", model.Verdict{Kind: model.VerdictClean}, 1700000000)
-	if err != nil {
-		t.Fatalf("FormatReviewWithMark: %v", err)
-	}
+	mark := prompt.FormatReview("**No findings.**", "sha1")
 	fg.PRs = []model.PullRequest{{Number: 1, Author: "dev", HeadSHA: "sha1", HeadRef: "f/1", BaseRef: "v2"}}
 	fg.ReviewsByPR[1] = []model.Review{{ID: 11, Author: "bot[bot]", CommitID: "sha1", State: "APPROVED", Body: mark}}
 

@@ -581,9 +581,9 @@ func TestSmokeRepoAndCheckExitCodesJSON(t *testing.T) {
 		oldSHA  = "1111111111111111111111111111111111111111"
 	)
 	tok := "gh" + "p_" + strings.Repeat("SmokeChk7Z", 4)
-	cleanBody, _ := prompt.FormatReviewWithMark("ok", headSHA, model.Verdict{Kind: model.VerdictClean}, 1700000001)
-	findingsBody, _ := prompt.FormatReviewWithMark("bad", headSHA, model.Verdict{Kind: model.VerdictFindings, Findings: 3}, 1700000002)
-	staleBody, _ := prompt.FormatReviewWithMark("old", oldSHA, model.Verdict{Kind: model.VerdictClean}, 1700000000)
+	cleanBody := prompt.FormatReview("**No findings.**", headSHA)
+	findingsBody := prompt.FormatReview("**3 findings.**", headSHA)
+	staleBody := prompt.FormatReview("**No findings.**", oldSHA)
 
 	var mode atomic.Value
 	mode.Store("clean")
@@ -684,8 +684,8 @@ defaults:
 		findings int
 	}{
 		{"clean", 0, true, false, 0},
-		{"unreviewed", 2, false, false, 0},
-		{"stale", 2, false, true, 0},
+		{"unreviewed", 4, false, false, 0},
+		{"stale", 4, false, true, 0},
 		{"findings", 3, true, false, 3},
 	} {
 		mode.Store(tc.mode)
@@ -814,7 +814,7 @@ func TestSmokeTickStatusAndDaemonJSON(t *testing.T) {
 				_, _ = w.Write([]byte(fmt.Sprintf(`{"number":7,"title":"Smoke PR","body":"Closes #14","draft":false,"updated_at":"2026-03-01T12:00:00Z","user":{"login":"dev","type":"User"},"head":{"sha":%q,"ref":"feat/smoke"},"base":{"ref":"v2"},"labels":[],"assignees":[]}`, headSHA)))
 			case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/api/pulls/7/reviews":
 				if reviewed.Load() {
-					body, _ := prompt.FormatReviewWithMark("ok", headSHA, model.Verdict{Kind: model.VerdictClean}, 1700000000)
+					body := prompt.FormatReview("**No findings.**", headSHA)
 					_ = json.NewEncoder(w).Encode([]map[string]any{{
 						"id": 201, "user": map[string]string{"login": "smoke-app[bot]"},
 						"commit_id": headSHA, "state": "APPROVED", "body": body,

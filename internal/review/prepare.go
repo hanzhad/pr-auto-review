@@ -31,15 +31,15 @@ type PrepareRequest struct {
 }
 
 type PreparedReview struct {
-	Repo, RepoDir, WorktreeDir, HeadTree, PatchID, Model, DiffPatch, Metadata, History, Guidance, Task string
-	PR                                                                                                 model.PullRequest
-	Timeout                                                                                            time.Duration
-	ReadingPlan, OverBudget                                                                            bool
-	CloseTokens, PatchLines                                                                            int
-	DroppedGenerated                                                                                   []diff.GeneratedFile
-	Files                                                                                              []diff.FileEntry
-	Briefing                                                                                           tracker.TaskBriefing
-	Cleanup                                                                                            func() error
+	Repo, RepoDir, WorktreeDir, Model, DiffPatch, Metadata, History, Guidance, Task string
+	PR                                                                              model.PullRequest
+	Timeout                                                                         time.Duration
+	ReadingPlan, OverBudget                                                         bool
+	CloseTokens, PatchLines                                                         int
+	DroppedGenerated                                                                []diff.GeneratedFile
+	Files                                                                           []diff.FileEntry
+	Briefing                                                                        tracker.TaskBriefing
+	Cleanup                                                                         func() error
 }
 
 func Prepare(ctx context.Context, req PrepareRequest) (PreparedReview, error) {
@@ -78,14 +78,10 @@ func Prepare(ctx context.Context, req PrepareRequest) (PreparedReview, error) {
 			_ = cleanup()
 		}
 	}()
-	rawPatch, headTree, patchID, genPaths := "", "", "", []string(nil)
+	rawPatch, genPaths := "", []string(nil)
 	if _, err = gitops.WorktreeAdd(ctx, gitops.WorktreeAddOptions{RepoDir: repoDir, WorktreeDir: wtDir, PR: req.PR, ExpectedHeadSHA: prObj.HeadSHA}); err == nil {
 		if rawPatch, err = gitops.PatchAgainst(ctx, wtDir, prObj.BaseRef); err == nil {
-			if headTree, err = gitops.CommitTree(ctx, wtDir); err == nil {
-				if patchID, err = gitops.PatchID(ctx, rawPatch); err == nil {
-					genPaths, err = gitops.AttributesSet(ctx, repoDir, prObj.BaseRef, "linguist-generated", entryPaths(diff.ClassifyPaths(rawPatch, nil, nil)))
-				}
-			}
+			genPaths, err = gitops.AttributesSet(ctx, repoDir, prObj.BaseRef, "linguist-generated", entryPaths(diff.ClassifyPaths(rawPatch, nil, nil)))
 		}
 	}
 	if err != nil {
@@ -140,7 +136,7 @@ func Prepare(ctx context.Context, req PrepareRequest) (PreparedReview, error) {
 	}
 	ok = true
 	return PreparedReview{
-		Repo: req.Repo, PR: prObj, RepoDir: repoDir, WorktreeDir: wtDir, HeadTree: headTree, PatchID: patchID, Model: selModel,
+		Repo: req.Repo, PR: prObj, RepoDir: repoDir, WorktreeDir: wtDir, Model: selModel,
 		Timeout: diff.ReviewerTimeout(lines, needPlan, baseTO, planOver), ReadingPlan: needPlan,
 		OverBudget: overBudget, CloseTokens: closeTok, PatchLines: lines, DiffPatch: stripped,
 		DroppedGenerated: dropped, Files: entries, Briefing: briefing,

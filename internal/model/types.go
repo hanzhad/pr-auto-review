@@ -108,19 +108,6 @@ type RateLimitInfo struct {
 	Throttled        bool  `json:"throttled"`
 }
 
-type MachineMark struct {
-	Version     int    `json:"v"`
-	Tool        string `json:"tool"`
-	SHA         string `json:"sha"`
-	Verdict     string `json:"verdict"`
-	Findings    int    `json:"findings"`
-	NonBlocking bool   `json:"non_blocking,omitempty"`
-	Tree        string `json:"tree,omitempty"`
-	PatchID     string `json:"patch_id,omitempty"`
-	Base        string `json:"base,omitempty"`
-	TS          int64  `json:"ts"`
-}
-
 type ActiveReview struct {
 	Repo      string `json:"repo"`
 	PR        int    `json:"pr"`

@@ -15,7 +15,6 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
 	"github.com/hanzhad/pr-auto-review/internal/diff"
 	"github.com/hanzhad/pr-auto-review/internal/gitops"
-	"github.com/hanzhad/pr-auto-review/internal/model"
 	"github.com/hanzhad/pr-auto-review/internal/prompt"
 	"github.com/hanzhad/pr-auto-review/internal/sandbox"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
@@ -177,13 +176,9 @@ func probePrompts() (int, error) {
 		return 0, fmt.Errorf("guidance/task render failed: %v / %v", errG, errT)
 	}
 	const sha = "0123456789abcdef0123456789abcdef01234567"
-	v := model.Verdict{Kind: model.VerdictClean}
-	mark := prompt.MachineMark(sha, v, 1)
-	_, errM := prompt.FormatMachineMark(mark)
-	body, errB := prompt.FormatReviewWithMark("probe", sha, v, 1)
-	parsed, errP := prompt.ParseMachineMark(body)
-	if errM != nil || errB != nil || errP != nil || parsed.SHA != sha || !prompt.IsAutomatedReview(body) || prompt.FormatReviewFooter("") == "" {
-		return 0, fmt.Errorf("machine mark self-check failed")
+	body := prompt.FormatReview("probe", sha)
+	if !strings.Contains(body, sha[:7]) || !prompt.IsAutomatedReview(body) || prompt.FormatReviewFooter("") == "" {
+		return 0, fmt.Errorf("review footer self-check failed")
 	}
 	return len(templates), nil
 }

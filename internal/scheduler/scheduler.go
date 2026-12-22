@@ -50,6 +50,7 @@ type repoState struct {
 }
 type prEntry struct {
 	sha         string
+	baseRef     string
 	at          time.Time
 	revs        []model.Review
 	skipDecided bool
@@ -57,9 +58,7 @@ type prEntry struct {
 type reviewMatch struct {
 	exactMatch      bool
 	latestDismissed bool
-	hasLastMark     bool
 	lastSHA         string
-	lastMark        model.MachineMark
 }
 type reviewJob struct {
 	r   model.RepoConfig
@@ -246,7 +245,8 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			continue
 		}
 		cached, hasCached := rc.prCache[pr.Number]
-		sameSnap := hasCached && cached.sha == pr.HeadSHA && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
+		sameSnap := hasCached && cached.sha == pr.HeadSHA && cached.baseRef == pr.BaseRef && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
+		retargeted := hasCached && cached.baseRef != "" && cached.baseRef != pr.BaseRef
 		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable)) {
 			continue
 		}
@@ -258,19 +258,19 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			if revs, err = fg.ListReviews(ctx, r.Repo, pr.Number); err != nil {
 				return nil, &res.RateLimit, err
 			}
-			cached = prEntry{sha: pr.HeadSHA, at: pr.UpdatedAt, revs: revs}
+			cached = prEntry{sha: pr.HeadSHA, baseRef: pr.BaseRef, at: pr.UpdatedAt, revs: revs}
 			rc.prCache[pr.Number] = cached
 		}
 		rm := classifyReviews(revs, id.Login, pr.HeadSHA)
 		if rm.exactMatch {
 			continue
 		}
-		if !rm.latestDismissed && rm.hasLastMark && skipByTreeOrPatchID(ctx, fg, r.Repo, pr, rm.lastMark) {
+		if !rm.latestDismissed && !retargeted && rm.lastSHA != "" && skipByTreeOrPatchID(ctx, fg, r.Repo, pr, rm.lastSHA) {
 			cached.skipDecided = true
 			rc.prCache[pr.Number] = cached
 			continue
 		}
-		if rm.lastSHA != "" {
+		if !retargeted && rm.lastSHA != "" {
 			if ok, err := fg.OnlyBaseMergesSince(ctx, r.Repo, pr.BaseRef, rm.lastSHA, pr.HeadSHA); err == nil && ok {
 				continue
 			}
@@ -362,12 +362,8 @@ func classifyReviews(reviews []model.Review, login, headSHA string) reviewMatch 
 	var out reviewMatch
 	seenLatestAuto := false
 	for i := len(reviews) - 1; i >= 0; i-- {
-		rv, sha := reviews[i], reviews[i].CommitID
-		if !strings.EqualFold(rv.Author, login) {
-			continue
-		}
-		mark, err := prompt.ParseMachineMark(rv.Body)
-		if (err == nil && (mark.Verdict == string(model.VerdictMalformed) || (sha != "" && mark.SHA != "" && mark.SHA != sha))) || (err != nil && !prompt.IsAutomatedReview(rv.Body)) {
+		rv := reviews[i]
+		if !strings.EqualFold(rv.Author, login) || !prompt.IsAutomatedReview(rv.Body) {
 			continue
 		}
 		if !seenLatestAuto {
@@ -379,39 +375,46 @@ func classifyReviews(reviews []model.Review, login, headSHA string) reviewMatch 
 		if strings.EqualFold(rv.State, "DISMISSED") {
 			continue
 		}
-		if err == nil {
-			sha = cmp.Or(sha, mark.SHA)
-		}
+		sha := rv.CommitID
 		if sha != "" && sha == headSHA {
 			out.exactMatch = true
 			out.lastSHA = sha
 			return out
 		}
-		if out.lastSHA == "" {
+		if out.lastSHA == "" && sha != "" {
 			out.lastSHA = sha
-			if err == nil {
-				out.hasLastMark = true
-				out.lastMark = mark
-			}
 		}
 	}
 	return out
 }
 
-func skipByTreeOrPatchID(ctx context.Context, fg forge.Forge, repo string, pr model.PullRequest, lastMark model.MachineMark) bool {
-	if lastMark.Tree != "" && (lastMark.Base == "" || lastMark.Base == pr.BaseRef) {
-		if curTree, err := fg.GetCommitTree(ctx, repo, pr.HeadSHA); err == nil && curTree != "" && curTree == lastMark.Tree {
+func skipByTreeOrPatchID(ctx context.Context, fg forge.Forge, repo string, pr model.PullRequest, lastSHA string) bool {
+	if lastSHA == "" || pr.HeadSHA == "" {
+		return false
+	}
+	prevTree, err := fg.GetCommitTree(ctx, repo, lastSHA)
+	if err != nil {
+		return false
+	}
+	if prevTree != "" {
+		if curTree, err := fg.GetCommitTree(ctx, repo, pr.HeadSHA); err == nil && curTree != "" && curTree == prevTree {
 			return true
 		}
 	}
-	if lastMark.PatchID != "" {
-		if diffText, err := fg.CompareDiff(ctx, repo, pr.BaseRef, pr.HeadSHA); err == nil {
-			if curPatchID, err := gitops.PatchID(ctx, diffText); err == nil && curPatchID != "" && curPatchID == lastMark.PatchID {
-				return true
-			}
-		}
+	prevDiff, err := fg.CompareDiff(ctx, repo, pr.BaseRef, lastSHA)
+	if err != nil || strings.TrimSpace(prevDiff) == "" {
+		return false
 	}
-	return false
+	curDiff, err := fg.CompareDiff(ctx, repo, pr.BaseRef, pr.HeadSHA)
+	if err != nil || strings.TrimSpace(curDiff) == "" {
+		return false
+	}
+	prevPatchID, err := gitops.PatchID(ctx, prevDiff)
+	if err != nil || prevPatchID == "" {
+		return false
+	}
+	curPatchID, err := gitops.PatchID(ctx, curDiff)
+	return err == nil && curPatchID != "" && curPatchID == prevPatchID
 }
 func tryLock(rtDir string, flags int) (io.Closer, error) {
 	p := filepath.Join(rtDir, "daemon.lock")

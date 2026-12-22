@@ -5,14 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hanzhad/pr-auto-review/internal/forge/forgetest"
-	"github.com/hanzhad/pr-auto-review/internal/gitops"
 	"github.com/hanzhad/pr-auto-review/internal/harness"
 	"github.com/hanzhad/pr-auto-review/internal/harness/harnesstest"
 	"github.com/hanzhad/pr-auto-review/internal/model"
@@ -181,9 +179,8 @@ func TestRunFindingsReadingPlanScopeFooterAndCheckRun(t *testing.T) {
 			t.Fatalf("posted body missing %q:\n%s", want, body)
 		}
 	}
-	mark, err := prompt.ParseMachineMark(body)
-	if err != nil || mark.Version != 1 || mark.Tool != "auto-review" || mark.SHA != headSHA || mark.Verdict != "findings" || mark.Findings != 1 {
-		t.Fatalf("unexpected MachineMark: %+v (err=%v)", mark, err)
+	if !prompt.IsAutomatedReview(body) || strings.Contains(body, "<!--") {
+		t.Fatalf("unexpected formatted body:\n%s", body)
 	}
 	cr := fg.CheckRuns[0]
 	if cr.HeadSHA != headSHA || cr.Status != "completed" || cr.Conclusion != "failure" || cr.Name != "auto-review" {
@@ -214,9 +211,8 @@ func TestRunCleanAndCheckRunToggle(t *testing.T) {
 			if res.Verdict.Kind != model.VerdictClean || res.CheckRunPosted != pub || len(fg.Submitted) != 1 {
 				t.Fatalf("unexpected result: %+v submitted=%d", res, len(fg.Submitted))
 			}
-			mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
-			if err != nil || mark.Verdict != "clean" || mark.Findings != 0 || mark.SHA != headSHA {
-				t.Fatalf("unexpected MachineMark: %+v (err=%v)", mark, err)
+			if !prompt.IsAutomatedReview(fg.Submitted[0].Body) || strings.Contains(fg.Submitted[0].Body, "<!--") {
+				t.Fatalf("unexpected formatted body:\n%s", fg.Submitted[0].Body)
 			}
 			if pub {
 				if len(fg.CheckRuns) != 1 || fg.CheckRuns[0].Conclusion != "success" || fg.CheckRuns[0].HeadSHA != headSHA {
@@ -317,9 +313,8 @@ func TestRunSkipIfOnlyAndGeneratedOnly(t *testing.T) {
 			if len(fg.Submitted) != 1 || fg.Submitted[0].Verdict.Kind != tc.wantKind {
 				t.Fatalf("expected SubmitReview with %q, got %+v", tc.wantKind, fg.Submitted)
 			}
-			mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
-			if err != nil || mark.Verdict != "clean" || mark.Findings != 0 || mark.SHA != headSHA {
-				t.Fatalf("unexpected skipped MachineMark: %+v (err=%v)", mark, err)
+			if !prompt.IsAutomatedReview(fg.Submitted[0].Body) || strings.Contains(fg.Submitted[0].Body, "<!--") {
+				t.Fatalf("unexpected skipped body:\n%s", fg.Submitted[0].Body)
 			}
 			if len(fg.CheckRuns) != 1 || fg.CheckRuns[0].Conclusion != "neutral" || fg.CheckRuns[0].HeadSHA != headSHA {
 				t.Fatalf("expected neutral check run, got %+v", fg.CheckRuns)
@@ -416,9 +411,8 @@ func TestRunNonBlockingFindingsAppAndHuman(t *testing.T) {
 		if len(fg.Submitted) != 1 || !fg.Submitted[0].Verdict.NonBlocking {
 			t.Fatalf("expected 1 submitted non-blocking review, got %+v", fg.Submitted)
 		}
-		mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
-		if err != nil || mark.Verdict != "findings" || mark.Findings != 2 || !mark.NonBlocking || mark.SHA != headSHA {
-			t.Fatalf("unexpected non-blocking MachineMark: %+v (err=%v)", mark, err)
+		if !prompt.IsAutomatedReview(fg.Submitted[0].Body) || strings.Contains(fg.Submitted[0].Body, "<!--") {
+			t.Fatalf("unexpected non-blocking body:\n%s", fg.Submitted[0].Body)
 		}
 		if !res.CheckRunPosted || res.CheckConclusion != "neutral" {
 			t.Fatalf("CheckRunPosted=%v CheckConclusion=%q, want true/neutral", res.CheckRunPosted, res.CheckConclusion)
@@ -465,9 +459,8 @@ func TestRunNonBlockingFindingsAppAndHuman(t *testing.T) {
 		if len(fg.Submitted) != 1 || !fg.Submitted[0].Verdict.NonBlocking {
 			t.Fatalf("expected 1 submitted non-blocking review, got %+v", fg.Submitted)
 		}
-		mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
-		if err != nil || mark.Verdict != "findings" || mark.Findings != 1 || !mark.NonBlocking || mark.SHA != headSHA {
-			t.Fatalf("unexpected non-blocking MachineMark: %+v (err=%v)", mark, err)
+		if !prompt.IsAutomatedReview(fg.Submitted[0].Body) || strings.Contains(fg.Submitted[0].Body, "<!--") {
+			t.Fatalf("unexpected non-blocking body:\n%s", fg.Submitted[0].Body)
 		}
 		if res.CheckRunPosted || len(fg.CheckRuns) != 0 {
 			t.Fatalf("expected no check runs for human account, got posted=%v runs=%+v", res.CheckRunPosted, fg.CheckRuns)
@@ -476,111 +469,6 @@ func TestRunNonBlockingFindingsAppAndHuman(t *testing.T) {
 	})
 }
 
-func TestRunStampsTreePatchIDAndBaseInMachineMark(t *testing.T) {
-	ctx := context.Background()
-
-	expectedTreeAndPatchID := func(t *testing.T, bareDir string) (string, string) {
-		t.Helper()
-		wantTree := runGit(t, bareDir, "rev-parse", "refs/pull/7/head^{tree}")
-		rawDiffCmd := exec.Command("git", "diff", "v2...refs/pull/7/head")
-		rawDiffCmd.Dir = bareDir
-		rawDiffBytes, err := rawDiffCmd.Output()
-		if err != nil {
-			t.Fatalf("git diff v2...refs/pull/7/head: %v", err)
-		}
-		wantPatchID, err := gitops.PatchID(ctx, string(rawDiffBytes))
-		if err != nil {
-			t.Fatalf("gitops.PatchID: %v", err)
-		}
-		return wantTree, wantPatchID
-	}
-
-	cases := []struct {
-		name            string
-		baseFiles       map[string]string
-		prFiles         map[string]string
-		skipIfOnly      []string
-		rawReview       string
-		wantVerdict     string
-		wantNonBlocking bool
-	}{
-		{
-			name:        "clean",
-			rawReview:   "AUTO-REVIEW-BEGIN\n**No findings.** — clean change.\n",
-			wantVerdict: "clean",
-		},
-		{
-			name:        "findings",
-			rawReview:   "AUTO-REVIEW-BEGIN\n**1 finding.** — bug in `src/app.go`.\n\n1. Fix return value.\n",
-			wantVerdict: "findings",
-		},
-		{
-			name:            "non_blocking_findings",
-			rawReview:       "AUTO-REVIEW-BEGIN\n**1 non-blocking finding.** — PR description note.\n\n1. Add test command.\n",
-			wantVerdict:     "findings",
-			wantNonBlocking: true,
-		},
-		{
-			name:        "skipped_low_risk",
-			baseFiles:   map[string]string{"docs/guide.md": "# v1\n"},
-			prFiles:     map[string]string{"docs/guide.md": "# v2\n"},
-			skipIfOnly:  []string{"*.md", "docs/**"},
-			wantVerdict: "clean",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var bareDir, headSHA string
-			if tc.baseFiles != nil {
-				bareDir, headSHA = initCustomBareFixture(t, tc.baseFiles, tc.prFiles)
-			} else {
-				bareDir, headSHA = initReviewBareFixture(t)
-			}
-			wantTree, wantPatchID := expectedTreeAndPatchID(t, bareDir)
-
-			tmp := t.TempDir()
-			cloneRoot, matRoot, rtDir := filepath.Join(tmp, "clones"), filepath.Join(tmp, "mat"), filepath.Join(tmp, "rt")
-			cfg := baseRunConfig(rtDir, true)
-			cfg.Defaults.SkipIfOnly = tc.skipIfOnly
-
-			fg := newReviewFakeForge(model.PullRequest{
-				Number: 7, Title: tc.name, Author: "pr-author", HeadSHA: headSHA, HeadRef: "feat/m7a-prep", BaseRef: "v2",
-			})
-			h := &harnesstest.FakeHarness{
-				Out: harness.ReviewOutput{RawResult: tc.rawReview, OutputTokens: 16},
-			}
-
-			if _, err := review.Run(ctx, review.RunRequest{
-				Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir, MaterialRoot: matRoot,
-				Config: cfg, Store: secret.NewMemoryStore(), Forge: fg, Harness: h,
-			}); err != nil {
-				t.Fatalf("review.Run(%s): %v", tc.name, err)
-			}
-			if len(fg.Submitted) != 1 {
-				t.Fatalf("expected 1 submitted review, got %d", len(fg.Submitted))
-			}
-
-			mark, err := prompt.ParseMachineMark(fg.Submitted[0].Body)
-			if err != nil {
-				t.Fatalf("ParseMachineMark: %v", err)
-			}
-			if mark.Verdict != tc.wantVerdict || mark.NonBlocking != tc.wantNonBlocking {
-				t.Fatalf("mark verdict/non_blocking = (%q, %v), want (%q, %v)", mark.Verdict, mark.NonBlocking, tc.wantVerdict, tc.wantNonBlocking)
-			}
-			if len(mark.Tree) != 40 || mark.Tree != wantTree {
-				t.Fatalf("mark.Tree = %q, want %q", mark.Tree, wantTree)
-			}
-			if len(mark.PatchID) != 40 || mark.PatchID != wantPatchID {
-				t.Fatalf("mark.PatchID = %q, want %q", mark.PatchID, wantPatchID)
-			}
-			if mark.Base != "v2" {
-				t.Fatalf("mark.Base = %q, want %q", mark.Base, "v2")
-			}
-			assertRunCleanup(t, matRoot, cloneRoot)
-		})
-	}
-}
 func TestRunInlineDiffCommentsAndSummaryFallback(t *testing.T) {
 	t.Run("anchored_and_unanchored_findings", func(t *testing.T) {
 		bareDir, headSHA := initReviewBareFixture(t)
@@ -640,17 +528,15 @@ func TestRunInlineDiffCommentsAndSummaryFallback(t *testing.T) {
 		if strings.Contains(sub.Body, "return value mismatch.") {
 			t.Errorf("summary Body should not duplicate inline finding:\n%s", sub.Body)
 		}
-		mark, err := prompt.ParseMachineMark(sub.Body)
-		if err != nil || mark.Verdict != "findings" || mark.Findings != 2 || mark.SHA != headSHA {
-			t.Fatalf("unexpected summary MachineMark: %+v (err=%v)", mark, err)
+		if !prompt.IsAutomatedReview(sub.Body) || strings.Contains(sub.Body, "<!--") {
+			t.Fatalf("unexpected summary Body:\n%s", sub.Body)
 		}
 
 		if !strings.Contains(sub.FallbackBody, "return value mismatch.") || !strings.Contains(sub.FallbackBody, "PR description omits rollout plan.") {
 			t.Errorf("FallbackBody missing full findings:\n%s", sub.FallbackBody)
 		}
-		fbMark, err := prompt.ParseMachineMark(sub.FallbackBody)
-		if err != nil || fbMark.Verdict != "findings" || fbMark.Findings != 2 || fbMark.SHA != headSHA {
-			t.Fatalf("unexpected FallbackBody MachineMark: %+v (err=%v)", fbMark, err)
+		if !prompt.IsAutomatedReview(sub.FallbackBody) || strings.Contains(sub.FallbackBody, "<!--") {
+			t.Fatalf("unexpected FallbackBody:\n%s", sub.FallbackBody)
 		}
 
 		crSummary := fg.CheckRuns[0].Summary

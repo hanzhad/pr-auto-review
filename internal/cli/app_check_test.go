@@ -366,8 +366,8 @@ func TestRunCheckWithGitHubAppProfile(t *testing.T) {
 	}{
 		{"clean-bot-review", []reviewFixture{{1, "my-app[bot]", headSHA, "APPROVED", cleanBody}}, 0, true, "clean", 0, false, headSHA},
 		{"findings-bot-review", []reviewFixture{{2, "my-app[bot]", headSHA, "REQUEST_CHANGES", findingsBody}}, 3, true, "findings", 2, false, headSHA},
-		{"other-bot-ignored", []reviewFixture{{3, "other-bot[bot]", headSHA, "APPROVED", cleanBody}}, 2, false, "", 0, false, ""},
-		{"stale-bot-review", []reviewFixture{{4, "my-app[bot]", oldSHA, "APPROVED", staleBody}}, 2, false, "", 0, true, oldSHA},
+		{"other-bot-ignored", []reviewFixture{{3, "other-bot[bot]", headSHA, "APPROVED", cleanBody}}, 4, false, "", 0, false, ""},
+		{"stale-bot-review", []reviewFixture{{4, "my-app[bot]", oldSHA, "APPROVED", staleBody}}, 4, false, "", 0, true, oldSHA},
 	}
 
 	for _, tc := range cases {

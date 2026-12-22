@@ -258,8 +258,8 @@ repos:
 	stdout.Reset()
 	stderr.Reset()
 	code = cli.RunCheck([]string{"acme/api", "8", "--briefing", "--vps-secrets", "--config", cfgDefaults, "--json"}, &stdout, &stderr)
-	if code != 2 {
-		t.Fatalf("unreviewed check --briefing exit = %d, want 2 (out=%q err=%q)", code, stdout.String(), stderr.String())
+	if code != 4 {
+		t.Fatalf("unreviewed check --briefing exit = %d, want 4 (out=%q err=%q)", code, stdout.String(), stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "ENG-12") || !strings.Contains(stdout.String(), "Linear tracker factory") {
 		t.Fatalf("unreviewed check --briefing missing Linear context: %s", stdout.String())
