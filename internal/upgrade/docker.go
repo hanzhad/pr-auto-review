@@ -59,6 +59,6 @@ func mergeEnv(base, overlay []string) []string {
 }
 
 func scrubStderr(b []byte) string {
-	s := strings.TrimSpace(strings.ReplaceAll(string(b), "\n", " "))
+	s := scrubWith(nil, strings.TrimSpace(strings.ReplaceAll(string(b), "\n", " ")))
 	return s[:min(len(s), 240)]
 }

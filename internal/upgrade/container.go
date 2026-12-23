@@ -72,10 +72,9 @@ func (u *ContainerUpgrader) Execute(ctx context.Context, opts ContainerUpgradeOp
 		return res, derr
 	}
 	backupName := opts.ContainerName + "-prev"
-	cutErr := cutoverContainer(ctx, runner, res.Mode, opts.ContainerName, backupName, info, cfg, res.TargetImage, cmp.Or(opts.StopTimeoutSec, 30))
+	stopped, renamed, cutErr := cutoverContainer(ctx, runner, res.Mode, opts.ContainerName, backupName, info, cfg, res.TargetImage, cmp.Or(opts.StopTimeoutSec, 30))
 	if cutErr == nil {
-		ni, ierr := InspectContainer(ctx, runner, opts.ContainerName)
-		if ierr != nil {
+		if ni, ierr := InspectContainer(ctx, runner, opts.ContainerName); ierr != nil {
 			cutErr = wrapErr(ErrCutoverFailed, "post-cutover inspect failed", ierr)
 		} else {
 			cutErr = ValidatePerimeter(ni)
@@ -87,7 +86,7 @@ func (u *ContainerUpgrader) Execute(ctx context.Context, opts ContainerUpgradeOp
 		}
 	}
 	if cutErr != nil {
-		return rollbackContainer(ctx, runner, res, info, cfg, backupName, cutErr)
+		return rollbackContainer(ctx, runner, res, info, cfg, backupName, stopped, renamed, cutErr)
 	}
 	if res.Mode != ModeDockerCompose {
 		if _, e := runner.Run(ctx, DockerCmd{Args: []string{"rm", backupName}}); e != nil {
@@ -122,12 +121,10 @@ func (u *ContainerUpgrader) prepare(ctx context.Context, opts ContainerUpgradeOp
 	hasCompose := (info.Config.Labels["com.docker.compose.project"] != "" || info.Config.Labels["com.docker.compose.service"] != "") && func() bool { _, e := runner.Run(ctx, DockerCmd{Args: []string{"compose", "version"}}); return e == nil }()
 	mode, cfg := DetectMode(info, exists, hasCompose)
 	res.Mode = mode
+	var vEnv struct{ Version string }
 	if info.State.Running {
-		if out, err := runner.Run(ctx, DockerCmd{Args: []string{"exec", opts.ContainerName, "auto-review", "version", "--json"}}); err == nil {
-			var env struct{ Version string }
-			if json.Unmarshal(out.Stdout, &env) == nil {
-				res.PreviousVersion = env.Version
-			}
+		if out, e := runner.Run(ctx, DockerCmd{Args: []string{"exec", opts.ContainerName, "auto-review", "version", "--json"}}); e == nil && json.Unmarshal(out.Stdout, &vEnv) == nil {
+			res.PreviousVersion = vEnv.Version
 		}
 	}
 	if res.PreviousVersion == "" {
@@ -141,22 +138,20 @@ func (u *ContainerUpgrader) prepare(ctx context.Context, opts ContainerUpgradeOp
 	return res, info, cfg, runner, nil
 }
 
-func cutoverContainer(ctx context.Context, runner DockerRunner, mode, name, backupName string, info ContainerInfo, cfg ComposeConfig, targetImage string, stopSec int) error {
+func cutoverContainer(ctx context.Context, runner DockerRunner, mode, name, backupName string, info ContainerInfo, cfg ComposeConfig, targetImage string, stopSec int) (stopped, renamed bool, err error) {
 	if mode == ModeDockerCompose {
-		return runComposeUp(ctx, runner, cfg, targetImage)
+		return false, false, runComposeUp(ctx, runner, cfg, targetImage)
 	}
 	var oldEnv []string
 	if info.Image != "" {
-		if out, err := runner.Run(ctx, DockerCmd{Args: []string{"image", "inspect", info.Image}}); err == nil {
-			var imgs []struct{ Config struct{ Env []string } }
-			if json.Unmarshal(out.Stdout, &imgs) == nil && len(imgs) > 0 {
-				oldEnv = imgs[0].Config.Env
-			}
+		var imgs []struct{ Config struct{ Env []string } }
+		if out, e := runner.Run(ctx, DockerCmd{Args: []string{"image", "inspect", info.Image}}); e == nil && json.Unmarshal(out.Stdout, &imgs) == nil && len(imgs) > 0 {
+			oldEnv = imgs[0].Config.Env
 		}
 	}
 	createArgs, cmdEnv, extraNets, err := BuildCreateArgs(info, targetImage, oldEnv)
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	cmds := []DockerCmd{{Args: []string{"rename", name, backupName}}, {Args: createArgs, Env: cmdEnv}}
 	if info.State.Running {
@@ -170,10 +165,11 @@ func cutoverContainer(ctx context.Context, runner DockerRunner, mode, name, back
 	}
 	for _, c := range cmds {
 		if out, e := runner.Run(ctx, c); e != nil {
-			return wrapErr(ErrCutoverFailed, c.Args[0]+" failed: "+scrubStderr(out.Stderr), e)
+			return stopped, renamed, wrapErr(ErrCutoverFailed, c.Args[0]+" failed: "+scrubStderr(out.Stderr), e)
 		}
+		stopped, renamed = stopped || c.Args[0] == "stop", renamed || c.Args[0] == "rename"
 	}
-	return nil
+	return stopped, renamed, nil
 }
 
 func runComposeUp(ctx context.Context, runner DockerRunner, cfg ComposeConfig, image string) error {
@@ -226,18 +222,23 @@ func waitForProbe(ctx context.Context, runner DockerRunner, name string, timeout
 	}
 }
 
-func rollbackContainer(ctx context.Context, runner DockerRunner, res ContainerUpgradeResult, info ContainerInfo, cfg ComposeConfig, backupName string, cause error) (ContainerUpgradeResult, error) {
+func rollbackContainer(ctx context.Context, runner DockerRunner, res ContainerUpgradeResult, info ContainerInfo, cfg ComposeConfig, backupName string, stopped, renamed bool, cause error) (ContainerUpgradeResult, error) {
 	var rbErr error
-	if res.Mode == ModeDockerCompose {
+	switch {
+	case res.Mode == ModeDockerCompose:
 		rbErr = runComposeUp(ctx, runner, cfg, cmp.Or(info.Config.Image, info.Image))
-	} else {
+	case renamed:
 		_, _ = runner.Run(ctx, DockerCmd{Args: []string{"rm", "-f", res.Container}})
-		if out, err := runner.Run(ctx, DockerCmd{Args: []string{"rename", backupName, res.Container}}); err != nil {
-			rbErr = fmt.Errorf("restore backup failed: %s: %w", scrubStderr(out.Stderr), err)
-		} else if info.State.Running {
-			if out, serr := runner.Run(ctx, DockerCmd{Args: []string{"start", res.Container}}); serr != nil {
-				rbErr = fmt.Errorf("restart backup failed: %s: %w", scrubStderr(out.Stderr), serr)
-			}
+		if out, e := runner.Run(ctx, DockerCmd{Args: []string{"rename", backupName, res.Container}}); e != nil {
+			rbErr = fmt.Errorf("restore backup failed: %s: %w", scrubStderr(out.Stderr), e)
+		}
+	}
+	if rbErr == nil && (renamed || stopped) && info.State.Running {
+		if out, se := runner.Run(ctx, DockerCmd{Args: []string{"start", res.Container}}); se != nil {
+			rbErr = fmt.Errorf("restart failed: %s: %w", scrubStderr(out.Stderr), se)
+		}
+		if out, se := runner.Run(ctx, DockerCmd{Args: []string{"start", res.Container}}); se != nil {
+			rbErr = fmt.Errorf("restart original failed: %s: %w", scrubStderr(out.Stderr), se)
 		}
 	}
 	if rbErr != nil {
