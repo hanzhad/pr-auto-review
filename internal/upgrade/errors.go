@@ -25,6 +25,14 @@ var (
 	ErrCrossDeviceRename     = &UpgradeError{"cross_device_rename", "cross-device rename failed", false, nil}
 	ErrUpgradeLocked         = &UpgradeError{"upgrade_locked", "another upgrade is running", false, nil}
 	ErrLockUnavailable       = &UpgradeError{"lock_unavailable", "file locking is not supported", false, nil}
+	ErrDockerUnavailable     = &UpgradeError{"docker_unavailable", "docker CLI is unavailable", false, nil}
+	ErrContainerNotFound     = &UpgradeError{"container_not_found", "container not found", false, nil}
+	ErrPerimeterViolation    = &UpgradeError{"perimeter_violation", "container security perimeter violated", false, nil}
+	ErrImagePullFailed       = &UpgradeError{"image_pull_failed", "image pull failed", true, nil}
+	ErrDrainTimeout          = &UpgradeError{"drain_timeout", "container drain timed out", true, nil}
+	ErrCutoverFailed         = &UpgradeError{"cutover_failed", "container cutover failed", false, nil}
+	ErrProbeFailed           = &UpgradeError{"probe_failed", "container readiness probe failed", false, nil}
+	ErrRollbackFailed        = &UpgradeError{"rollback_failed", "container rollback failed", false, nil}
 )
 
 func wrapErr(s *UpgradeError, msg string, cause error) error {
