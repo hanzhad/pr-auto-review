@@ -225,10 +225,22 @@ func validateUpgradeOptions(opts upgradeOptions, container *string) error {
 	return nil
 }
 
+func defaultReleaseResolver(getenv func(string) string) *upgrade.GitHubReleaseResolver {
+	token := strings.TrimSpace(getenv("GITHUB_TOKEN"))
+	sc := secret.NewScrubber()
+	if token != "" {
+		sc.Add([]byte(token))
+	}
+	return &upgrade.GitHubReleaseResolver{
+		Token:    token,
+		Scrubber: sc,
+	}
+}
+
 func defaultUpgradeDeps() UpgradeDeps {
 	return UpgradeDeps{
 		Lock:      upgrade.NewFileLock(defaultUpgradeLockPath()),
-		Resolver:  &upgrade.GitHubReleaseResolver{},
+		Resolver:  defaultReleaseResolver(os.Getenv),
 		Container: &upgrade.ContainerUpgrader{},
 		Binary:    &upgrade.AtomicBinaryUpdater{},
 		GOOS:      runtime.GOOS,
@@ -241,7 +253,7 @@ func fillUpgradeDeps(deps UpgradeDeps) UpgradeDeps {
 		deps.Lock = upgrade.NewFileLock(defaultUpgradeLockPath())
 	}
 	if deps.Resolver == nil {
-		deps.Resolver = &upgrade.GitHubReleaseResolver{}
+		deps.Resolver = defaultReleaseResolver(os.Getenv)
 	}
 	if deps.Container == nil {
 		deps.Container = &upgrade.ContainerUpgrader{}
@@ -275,7 +287,11 @@ func extractUpgradeErrorCode(err error) string {
 }
 
 func scrubUpgradeError(msg string) string {
-	return secret.NewScrubber().Scrub(msg)
+	sc := secret.NewScrubber()
+	if token := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); token != "" {
+		sc.Add([]byte(token))
+	}
+	return sc.Scrub(msg)
 }
 
 func failUpgradeReport(wantJSON bool, stdout, stderr io.Writer, rep UpgradeReport, err error) int {
