@@ -10,15 +10,15 @@ import (
 
 func TestContainerUpgraderRollbackBeforeRenameNeverDeletesOriginal(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		failCmd   string
-		wantStart bool
+		name       string
+		failCmd    string
+		wantStarts int
 	}{
-		{name: "stop failure", failCmd: "stop", wantStart: false},
-		{name: "stale backup rename failure", failCmd: "rename", wantStart: true},
+		{name: "stop failure", failCmd: "stop", wantStarts: 0},
+		{name: "stale backup rename failure", failCmd: "rename", wantStarts: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var restarted bool
+			var startCalls int
 			runner := &scriptedDockerRunner{
 				fn: func(_ int, cmd DockerCmd) (DockerOutput, error) {
 					switch {
@@ -35,7 +35,7 @@ func TestContainerUpgraderRollbackBeforeRenameNeverDeletesOriginal(t *testing.T)
 					case cmd.Args[0] == "rename" && cmd.Args[1] == "auto-review-prev":
 						t.Fatalf("must not rename stale backup before rename succeeded: %v", cmd.Args)
 					case cmd.Args[0] == "start":
-						restarted = true
+						startCalls++
 					}
 					return DockerOutput{}, nil
 				},
@@ -48,8 +48,8 @@ func TestContainerUpgraderRollbackBeforeRenameNeverDeletesOriginal(t *testing.T)
 			if res.Status != "rolled_back" || !res.RolledBack {
 				t.Fatalf("unexpected result: %+v", res)
 			}
-			if restarted != tc.wantStart {
-				t.Fatalf("restarted = %v, want %v", restarted, tc.wantStart)
+			if startCalls != tc.wantStarts {
+				t.Fatalf("startCalls = %d, want %d", startCalls, tc.wantStarts)
 			}
 		})
 	}

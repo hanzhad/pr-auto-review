@@ -237,9 +237,6 @@ func rollbackContainer(ctx context.Context, runner DockerRunner, res ContainerUp
 		if out, se := runner.Run(ctx, DockerCmd{Args: []string{"start", res.Container}}); se != nil {
 			rbErr = fmt.Errorf("restart failed: %s: %w", scrubStderr(out.Stderr), se)
 		}
-		if out, se := runner.Run(ctx, DockerCmd{Args: []string{"start", res.Container}}); se != nil {
-			rbErr = fmt.Errorf("restart original failed: %s: %w", scrubStderr(out.Stderr), se)
-		}
 	}
 	if rbErr != nil {
 		combined := wrapErr(ErrRollbackFailed, "rollback failed after cutover error", errors.Join(cause, rbErr))
