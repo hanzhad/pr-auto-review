@@ -152,3 +152,38 @@ defaults:
 - **Effort suffixes:** `effort` applies only to `agy` routes whose `model` does not contain `:`.
 - **Scoped faults and cooldowns:** Authentication faults apply per `harness_auth` profile. Model faults apply per `(harness, model)`. Quota exhaustion applies a temporary cooldown per `(harness_auth, model)` (default `15m`).
 - **Observability:** `status --json` reports `faults[].harness_auth` and active `cooldowns[]`. `health --json` reports `cooldown` and `cooldown_until` on harness entries.
+
+## 7. Host CLI Proxy and Upgrades
+
+When you run `auto-review` on a host machine, operational commands (`status`, `health`, `probe`, `tick`, `check`, `repo`, `secret`, `version`) proxy through `docker exec` into the target container.
+
+- **Target container:** Pass `--container <name>` or set `AUTO_REVIEW_CONTAINER=<name>`. The default container name is `auto-review`.
+- **Run locally:** Pass `--local` or set `AUTO_REVIEW_LOCAL=1` to run a proxied command on the host instead of inside the container. `daemon` always runs locally and rejects `--container`.
+- **Flag terminator:** Use `--` before subcommand arguments that start with `--local` or `--container`.
+- **Interactive stdin:** The proxy does not allocate a TTY (`-t`). It passes `-i` and forwards `stdin` only for `secret` commands.
+- **Inside a container:** `auto-review` ignores `AUTO_REVIEW_CONTAINER`, strips `--local`, and rejects explicit `--container` and `upgrade`.
+
+Use `auto-review upgrade` on the host to upgrade the container image and the host CLI binary together:
+
+```sh
+auto-review upgrade --check --json
+auto-review upgrade --version v2.4.0 --drain-timeout 10m --json
+auto-review upgrade --container-only --json
+auto-review upgrade --cli-only --json
+auto-review upgrade --force --json
+```
+
+- `--check` or `--dry-run` resolves the target release, inspects the container, and checks the host binary without making changes.
+- `--version vX.Y.Z` selects an explicit release tag (required for downgrades).
+- `--container-only` skips the host binary download and update.
+- `--cli-only` skips container inspection, drain, cutover, and probe.
+- `--force` reinstalls the target version even when the current version matches.
+- `--drain-timeout <dur>` sets the maximum wait time for active reviews before cutover (default `10m`).
+- `--json` emits a single JSON report containing `target_version`, `image_tag`, `container`, `cli`, `secrets_mode`, and `missing_secrets` names without secret values.
+
+If the container upgrade fails or rolls back, `auto-review upgrade` stops before updating the host CLI binary so the two versions stay aligned.
+
+### Secret Behavior After Upgrade
+
+- **`ram` mode (default):** Stopping the container clears `/run/auto-review` (`tmpfs`). After cutover or rollback, `auto-review upgrade` reports missing secret names in `missing_secrets` (never values). Re-deliver each missing secret with `auto-review secret set <name>` or `auto-review secret import`.
+- **`vps` mode:** When the container restarts, `auto-review` reads configured secrets from environment variables or mounted files automatically.
