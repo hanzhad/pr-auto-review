@@ -18,11 +18,11 @@ services:
       - SETUID
       - SETGID
     tmpfs:
-      - /run/auto-review:size=32M,mode=0700,uid=10001,gid=10001
       - /tmp:size=128M,mode=1777
       - /home/reviewer:size=512M,mode=0700,uid=10001,gid=10001
       - /home/rv:size=512M,mode=0700,uid=10002,gid=10002
     volumes:
+      - auto-review-runtime:/run/auto-review
       - auto-review-state:/var/lib/auto-review
       - auto-review-clones:/var/lib/auto-review/clones
       - auto-review-material:/var/cache/auto-review-material
@@ -33,6 +33,13 @@ services:
       - AUTO_REVIEW_MATERIAL_ROOT=/var/cache/auto-review-material
 
 volumes:
+  auto-review-runtime:
+    name: auto-review-runtime
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=32m,uid=10001,gid=10001,mode=0700
   auto-review-state:
     name: auto-review-state
   auto-review-clones:

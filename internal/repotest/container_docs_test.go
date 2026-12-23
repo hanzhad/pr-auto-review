@@ -21,9 +21,9 @@ var (
 		"auto-review-state",
 		"auto-review-clones",
 		"auto-review-material",
+		"auto-review-runtime",
 	}
 	expectedTmpfsTargets = []string{
-		"/run/auto-review",
 		"/tmp",
 		"/ho" + "me/reviewer",
 		"/ho" + "me/rv",
