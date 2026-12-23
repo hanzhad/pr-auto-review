@@ -418,7 +418,50 @@ func TestConfigValidationRules(t *testing.T) {
 		{
 			name:    "github-app-missing-installation-id",
 			yaml:    "version: 2\nauth:\n  app:\n    kind: github-app\n    app_id: 1\n    private_key_secret: app-key\n",
+			wantErr: false,
+		},
+		{
+			name:    "github-app-zero-installation-id",
+			yaml:    "version: 2\nauth:\n  app:\n    kind: github-app\n    app_id: 1\n    installation_id: 0\n    private_key_secret: app-key\n",
+			wantErr: false,
+		},
+		{
+			name:    "github-app-negative-installation-id",
+			yaml:    "version: 2\nauth:\n  app:\n    kind: github-app\n    app_id: 1\n    installation_id: -7\n    private_key_secret: app-key\n",
 			wantErr: true,
+		},
+		{
+			name:    "github-app-positive-installation-id",
+			yaml:    "version: 2\nauth:\n  app:\n    kind: github-app\n    app_id: 1\n    installation_id: 2\n    private_key_secret: app-key\n",
+			wantErr: false,
+		},
+		{
+			name: "github-app-multi-profile-mixed-pat",
+			yaml: `version: 2
+auth:
+  app_auto:
+    kind: github-app
+    app_id: 10
+    private_key_secret: app-key-1
+  app_pinned:
+    kind: github-app
+    app_id: 11
+    installation_id: 22
+    private_key_secret: app-key-2
+  pat_repo:
+    kind: github-pat
+    token_secret: gh-pat
+defaults:
+  forge_auth: app_auto
+  tracker: github-issues
+repos:
+  - repo: acme/api
+  - repo: other/lib
+    forge_auth: app_pinned
+  - repo: example/service
+    forge_auth: pat_repo
+`,
+			wantErr: false,
 		},
 		{
 			name:    "github-app-missing-key-secret",

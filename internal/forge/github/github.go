@@ -178,6 +178,7 @@ func (b *baseClient) GetPR(ctx context.Context, repo string, pr int) (model.Pull
 	if err := validateRepoPR(repo, pr); err != nil {
 		return model.PullRequest{}, err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	var raw struct {
 		Number    int                          `json:"number"`
 		Title     string                       `json:"title"`
@@ -233,6 +234,7 @@ func (b *baseClient) ListOpenPRs(ctx context.Context, repo string, opts forge.Li
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return forge.PRListResult{}, err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	nextURL, out := fmt.Sprintf("%s/repos/%s/pulls?state=open&per_page=%d&sort=updated&direction=desc", b.baseURL, repo, cmp.Or(opts.PerPage, 100)), forge.PRListResult{}
 	for page := 0; nextURL != "" && page < 100; page++ {
 		var raw []rawPR
@@ -266,6 +268,7 @@ func (b *baseClient) OnlyBaseMergesSince(ctx context.Context, repo, base, oldSHA
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return false, err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	if strings.TrimSpace(base) == "" || strings.TrimSpace(oldSHA) == "" || strings.TrimSpace(newSHA) == "" || oldSHA == newSHA {
 		return false, nil
 	}
@@ -297,6 +300,7 @@ func (b *baseClient) GetCommitTree(ctx context.Context, repo, sha string) (strin
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return "", err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	sha = strings.TrimSpace(sha)
 	if sha == "" {
 		return "", errors.New("commit sha is empty")
@@ -320,6 +324,7 @@ func (b *baseClient) CompareDiff(ctx context.Context, repo, base, head string) (
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return "", err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	base, head = strings.TrimSpace(base), strings.TrimSpace(head)
 	if base == "" || head == "" {
 		return "", errors.New("compare base or head is empty")
@@ -331,6 +336,7 @@ func (b *baseClient) GetCIStatus(ctx context.Context, repo, headSHA string) (mod
 	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
 		return model.CIStatus{}, err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	if strings.TrimSpace(headSHA) == "" {
 		return model.CIStatus{}, errors.New("headSHA is empty")
 	}
@@ -390,6 +396,7 @@ func (b *baseClient) ListReviews(ctx context.Context, repo string, pr int) ([]mo
 	if err := validateRepoPR(repo, pr); err != nil {
 		return nil, err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	nextURL := fmt.Sprintf("%s/repos/%s/pulls/%d/reviews?per_page=100", b.baseURL, repo, pr)
 	var out []model.Review
 	for page := 0; nextURL != "" && page < 100; page++ {
@@ -425,6 +432,7 @@ func (b *baseClient) listComments(ctx context.Context, repo string, pr int, reso
 	if err := validateRepoPR(repo, pr); err != nil {
 		return nil, err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	nextURL := fmt.Sprintf("%s/repos/%s/%s/%d/comments?per_page=100", b.baseURL, repo, resource, pr)
 	var out []model.Comment
 	for page := 0; nextURL != "" && page < 100; page++ {
@@ -648,6 +656,7 @@ type reviewSubmitPayload struct {
 }
 
 func (b *baseClient) submitReview(ctx context.Context, repo string, pr int, event string, req forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {
+	ctx = forge.WithRepo(ctx, repo)
 	tok, err := b.tokenFn(ctx)
 	if err != nil {
 		return forge.SubmitReviewResult{}, err

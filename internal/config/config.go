@@ -208,7 +208,7 @@ func validate(cfg *model.Config) error {
 	}
 	for name, p := range cfg.Auth {
 		if strings.TrimSpace(name) == "" || hasLiteralSecret(p.PrivateKeySecret, p.TokenSecret, p.BaseURL, p.Endpoint) ||
-			(p.Kind == "github-app" && (p.AppID <= 0 || p.InstallationID <= 0 || strings.TrimSpace(p.PrivateKeySecret) == "")) ||
+			(p.Kind == "github-app" && (p.AppID <= 0 || p.InstallationID < 0 || strings.TrimSpace(p.PrivateKeySecret) == "")) ||
 			((p.Kind == "github-pat" || p.Kind == "linear") && strings.TrimSpace(p.TokenSecret) == "") ||
 			!slices.Contains([]string{"github-app", "github-pat", "linear", "claude-code", "agy"}, p.Kind) {
 			return invalidErr("invalid auth profile %q (%s)", name, p.Kind)
