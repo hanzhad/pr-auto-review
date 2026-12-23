@@ -47,6 +47,7 @@ func Prepare(ctx context.Context, req PrepareRequest) (PreparedReview, error) {
 	if _, _, err := gitops.ValidateRepoSlug(req.Repo); err != nil || req.PR <= 0 || req.Forge == nil {
 		return PreparedReview{}, cmp.Or(err, errors.New("invalid prepare request"))
 	}
+	ctx = forge.WithRepo(ctx, req.Repo)
 	tok, wtBase, repoDir, ok := "", "", "", false
 	scrub := func(err error) (PreparedReview, error) {
 		sc := secret.NewScrubber()

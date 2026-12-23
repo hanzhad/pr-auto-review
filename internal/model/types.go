@@ -234,7 +234,7 @@ type VPSConfig struct {
 type AuthProfile struct {
 	Kind             string `yaml:"kind"`
 	AppID            int64  `yaml:"app_id"`
-	InstallationID   int64  `yaml:"installation_id"`
+	InstallationID   int64  `yaml:"installation_id,omitempty"`
 	PrivateKeySecret string `yaml:"private_key_secret"`
 	TokenSecret      string `yaml:"token_secret"`
 	BaseURL          string `yaml:"base_url"`

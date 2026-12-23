@@ -40,7 +40,7 @@ auth:
   gh_app:
     kind: github-app
     app_id: 12345
-    installation_id: 67890
+    installation_id: 67890 # Optional; omit to auto-discover per owner via GET /app/installations
     private_key_secret: gh_app_key
   claude:
     kind: claude-code
@@ -54,6 +54,8 @@ defaults:
   model: sonnet
 repos: []
 ```
+
+`installation_id` is optional on `kind: github-app` profiles. When you omit `installation_id` (or set it to `0`), `auto-review` queries `GET /app/installations` per repository owner and caches discovered installation IDs and installation tokens in RAM until the key secret changes. Set a positive `installation_id` to pin one installation ID for that profile. Negative `installation_id` values fail configuration validation. When `installation_id` is omitted, `auto-review health` validates `GET /app` without requiring a pinned installation.
 
 The daemon reloads `config.yaml` on every tick and keeps the previous valid configuration if a hand edit contains an error.
 

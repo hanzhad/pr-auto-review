@@ -1087,6 +1087,22 @@ func TestGitHubAppInstallationDiscoveryAndCaching(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/app":
+				auth := r.Header.Get("Authorization")
+				now := time.Now()
+				parts := strings.Split(strings.TrimPrefix(auth, "Bearer "), ".")
+				if len(parts) != 3 {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				pay, _ := base64.RawURLEncoding.DecodeString(parts[1])
+				if strings.Contains(string(pay), `"iss":"77"`) {
+					verifyAppJWT(t, auth, &key2.PublicKey, 77, now.Add(-5*time.Second), now.Add(5*time.Second))
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 77, "slug": "app-77"})
+					return
+				}
+				verifyAppJWT(t, auth, &key1.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "slug": "app-42"})
 			case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
 				auth := r.Header.Get("Authorization")
 				now := time.Now()
@@ -1162,6 +1178,12 @@ func TestGitHubAppInstallationDiscoveryAndCaching(t *testing.T) {
 		// Pinned profile must still honor explicit installation_id=999 even without repo context.
 		if tok, err := fPinned.GitToken(ctx); err != nil || tok != tokPinned {
 			t.Fatalf("fPinned.GitToken = (%q, %v), want %q", tok, err, tokPinned)
+		}
+		if tok, err := fAuto1.GitToken(forge.WithRepo(ctx, "acme/api")); err != nil || tok != tokAuto1 {
+			t.Fatalf("fAuto1.GitToken(WithRepo) = (%q, %v), want %q", tok, err, tokAuto1)
+		}
+		if tok, err := fAuto2.GitToken(forge.WithRepo(ctx, "acme/api")); err != nil || tok != tokAuto2 {
+			t.Fatalf("fAuto2.GitToken(WithRepo) = (%q, %v), want %q", tok, err, tokAuto2)
 		}
 	})
 

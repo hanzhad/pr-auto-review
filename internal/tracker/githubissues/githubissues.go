@@ -43,6 +43,7 @@ var (
 
 // Client implements tracker.Tracker against GitHub Issues and GraphQL.
 type Client struct {
+	profile    model.AuthProfile
 	forge      forge.Forge
 	store      secret.Store
 	httpClient *http.Client
@@ -77,6 +78,7 @@ func New(profile model.AuthProfile, store secret.Store, httpClient *http.Client)
 		return nil, fmt.Errorf("invalid github base_url %q", baseURL)
 	}
 	return &Client{
+		profile:    profile,
 		forge:      fg,
 		store:      store,
 		httpClient: cmp.Or(httpClient, &http.Client{Timeout: 30 * time.Second}),
@@ -93,6 +95,9 @@ func (c *Client) Health(ctx context.Context) error {
 	}
 	if err := c.forge.Health(ctx, ""); err != nil {
 		return c.scrubErr(err, "")
+	}
+	if c.profile.Kind == "github-app" && c.profile.InstallationID == 0 && forge.RepoFromContext(ctx) == "" {
+		return nil
 	}
 	tok, err := c.forge.GitToken(ctx)
 	if err != nil {
@@ -125,6 +130,7 @@ func (c *Client) ResolveIssues(ctx context.Context, req tracker.TrackerRequest) 
 	if err != nil {
 		return tracker.TaskBriefing{}, err
 	}
+	ctx = forge.WithRepo(ctx, req.Repo)
 
 	var candidates []*refCandidate
 	byKey := map[string]int{}
@@ -295,7 +301,7 @@ func (c *Client) fetchClosingGraphQL(ctx context.Context, tok, owner, repo strin
 }
 
 func (c *Client) fetchIssue(ctx context.Context, repo string, num int) (issueData, bool) {
-	tok, err := c.forge.GitToken(ctx)
+	tok, err := c.forge.GitToken(forge.WithRepo(ctx, repo))
 	if err != nil {
 		return issueData{}, false
 	}
