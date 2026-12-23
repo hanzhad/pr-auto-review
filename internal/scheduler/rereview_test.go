@@ -519,3 +519,297 @@ func TestReReviewReactionErrorIsBestEffort(t *testing.T) {
 		t.Fatalf("expected re-review to succeed despite ReactionErr, got %+v", got)
 	}
 }
+
+func TestReReviewAfterTreeEquivalentRebase(t *testing.T) {
+	t0 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
+	t.Run("commented_issue_comment_triggers_re_review", func(t *testing.T) {
+		fg := newFakeForge(model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true})
+		fg.PRs = []model.PullRequest{{Number: 30, Author: "dev", HeadSHA: "sha2", HeadRef: "feat/rebase", BaseRef: "main", UpdatedAt: t0.Add(time.Minute)}}
+		fg.CommitTrees["sha1"] = "tree-same"
+		fg.CommitTrees["sha2"] = "tree-same"
+		fg.ReviewsByPR[30] = []model.Review{{
+			ID:          101,
+			Author:      "review-app[bot]",
+			CommitID:    "sha1",
+			State:       "COMMENTED",
+			Body:        prompt.FormatReview("**Finding.** Check boundary.", "sha1"),
+			SubmittedAt: t0,
+		}}
+		fg.IssueCommsByPR[30] = []model.Comment{{
+			ID:                201,
+			Author:            "owner",
+			AuthorAssociation: "OWNER",
+			Body:              "/re-review",
+			CreatedAt:         t0.Add(time.Minute),
+		}}
+
+		var mu sync.Mutex
+		var got []review.RunRequest
+		sched, cfg := newReReviewTestScheduler(t, fg, nil, func(req review.RunRequest) {
+			mu.Lock()
+			got = append(got, req)
+			mu.Unlock()
+		})
+
+		if _, err := sched.Tick(context.Background(), cfg); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got) != 1 || !got[0].ReReview || got[0].PR != 30 {
+			t.Fatalf("got runs = %+v, want 1 re-review for PR #30", got)
+		}
+		wantReaction := forgetest.RecordedReaction{IsReviewComment: false, CommentID: 201, Reaction: "eyes"}
+		fg.Mu.Lock()
+		reactions := append([]forgetest.RecordedReaction(nil), fg.Reactions...)
+		fg.Mu.Unlock()
+		if len(reactions) != 1 || reactions[0] != wantReaction {
+			t.Fatalf("reactions = %+v, want [%+v]", reactions, wantReaction)
+		}
+	})
+
+	t.Run("changes_requested_review_comment_triggers_re_review", func(t *testing.T) {
+		fg := newFakeForge(model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true})
+		fg.PRs = []model.PullRequest{{Number: 31, Author: "dev", HeadSHA: "sha2", HeadRef: "feat/rebase", BaseRef: "main", UpdatedAt: t0.Add(time.Minute)}}
+		fg.CommitTrees["sha1"] = "tree-same"
+		fg.CommitTrees["sha2"] = "tree-same"
+		fg.ReviewsByPR[31] = []model.Review{{
+			ID:          102,
+			Author:      "review-app[bot]",
+			CommitID:    "sha1",
+			State:       "CHANGES_REQUESTED",
+			Body:        prompt.FormatReview("**Finding.** Missing guard.", "sha1"),
+			SubmittedAt: t0,
+		}}
+		fg.ReviewCommsByPR[31] = []model.Comment{{
+			ID:                202,
+			Author:            "maintainer",
+			AuthorAssociation: "MEMBER",
+			Body:              "False positive after rebase. /re-review",
+			CreatedAt:         t0.Add(2 * time.Minute),
+		}}
+
+		var mu sync.Mutex
+		var got []review.RunRequest
+		sched, cfg := newReReviewTestScheduler(t, fg, nil, func(req review.RunRequest) {
+			mu.Lock()
+			got = append(got, req)
+			mu.Unlock()
+		})
+
+		if _, err := sched.Tick(context.Background(), cfg); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(got) != 1 || !got[0].ReReview || got[0].PR != 31 {
+			t.Fatalf("got runs = %+v, want 1 re-review for PR #31", got)
+		}
+		wantReaction := forgetest.RecordedReaction{IsReviewComment: true, CommentID: 202, Reaction: "eyes"}
+		fg.Mu.Lock()
+		reactions := append([]forgetest.RecordedReaction(nil), fg.Reactions...)
+		fg.Mu.Unlock()
+		if len(reactions) != 1 || reactions[0] != wantReaction {
+			t.Fatalf("reactions = %+v, want [%+v]", reactions, wantReaction)
+		}
+	})
+
+	t.Run("no_comment_skips", func(t *testing.T) {
+		fg := newFakeForge(model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true})
+		fg.PRs = []model.PullRequest{{Number: 32, Author: "dev", HeadSHA: "sha2", HeadRef: "feat/rebase", BaseRef: "main", UpdatedAt: t0.Add(time.Minute)}}
+		fg.CommitTrees["sha1"] = "tree-same"
+		fg.CommitTrees["sha2"] = "tree-same"
+		fg.ReviewsByPR[32] = []model.Review{{
+			ID:          103,
+			Author:      "review-app[bot]",
+			CommitID:    "sha1",
+			State:       "CHANGES_REQUESTED",
+			Body:        prompt.FormatReview("**Finding.** Missing guard.", "sha1"),
+			SubmittedAt: t0,
+		}}
+
+		var runs atomic.Int32
+		sched, cfg := newReReviewTestScheduler(t, fg, nil, func(review.RunRequest) { runs.Add(1) })
+		if _, err := sched.Tick(context.Background(), cfg); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		if runs.Load() != 0 || len(fg.Reactions) != 0 {
+			t.Fatalf("expected 0 runs and 0 reactions, got runs=%d reactions=%+v", runs.Load(), fg.Reactions)
+		}
+	})
+
+	t.Run("approved_review_skips", func(t *testing.T) {
+		fg := newFakeForge(model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true})
+		fg.PRs = []model.PullRequest{{Number: 33, Author: "dev", HeadSHA: "sha2", HeadRef: "feat/rebase", BaseRef: "main", UpdatedAt: t0.Add(time.Minute)}}
+		fg.CommitTrees["sha1"] = "tree-same"
+		fg.CommitTrees["sha2"] = "tree-same"
+		fg.ReviewsByPR[33] = []model.Review{{
+			ID:          104,
+			Author:      "review-app[bot]",
+			CommitID:    "sha1",
+			State:       "APPROVED",
+			Body:        prompt.FormatReview("**No findings.**", "sha1"),
+			SubmittedAt: t0,
+		}}
+		fg.IssueCommsByPR[33] = []model.Comment{{
+			ID:                203,
+			Author:            "owner",
+			AuthorAssociation: "OWNER",
+			Body:              "/re-review",
+			CreatedAt:         t0.Add(time.Minute),
+		}}
+
+		var runs atomic.Int32
+		sched, cfg := newReReviewTestScheduler(t, fg, nil, func(review.RunRequest) { runs.Add(1) })
+		if _, err := sched.Tick(context.Background(), cfg); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		if runs.Load() != 0 || len(fg.Reactions) != 0 {
+			t.Fatalf("expected 0 runs and 0 reactions for APPROVED review, got runs=%d reactions=%+v", runs.Load(), fg.Reactions)
+		}
+	})
+}
+
+func TestReReviewAfterBaseMergeOnly(t *testing.T) {
+	t0 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name            string
+		state           string
+		assoc           string
+		isReviewComment bool
+	}{
+		{name: "changes_requested_issue_comment", state: "CHANGES_REQUESTED", assoc: "OWNER", isReviewComment: false},
+		{name: "commented_review_comment", state: "COMMENTED", assoc: "COLLABORATOR", isReviewComment: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fg := newFakeForge(model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true})
+			fg.PRs = []model.PullRequest{{Number: 40, Author: "dev", HeadSHA: "sha2", HeadRef: "feat/merge-base", BaseRef: "main", UpdatedAt: t0.Add(time.Minute)}}
+			fg.BaseMerges["sha1..sha2"] = true
+			fg.ReviewsByPR[40] = []model.Review{{
+				ID:          110,
+				Author:      "review-app[bot]",
+				CommitID:    "sha1",
+				State:       tc.state,
+				Body:        prompt.FormatReview("**Finding.** Re-check logic.", "sha1"),
+				SubmittedAt: t0,
+			}}
+			trigger := model.Comment{
+				ID:                210,
+				Author:            "reviewer",
+				AuthorAssociation: tc.assoc,
+				Body:              "/re-review",
+				CreatedAt:         t0.Add(time.Minute),
+			}
+			if tc.isReviewComment {
+				fg.ReviewCommsByPR[40] = []model.Comment{trigger}
+			} else {
+				fg.IssueCommsByPR[40] = []model.Comment{trigger}
+			}
+
+			var mu sync.Mutex
+			var got []review.RunRequest
+			sched, cfg := newReReviewTestScheduler(t, fg, nil, func(req review.RunRequest) {
+				mu.Lock()
+				got = append(got, req)
+				mu.Unlock()
+			})
+
+			if _, err := sched.Tick(context.Background(), cfg); err != nil {
+				t.Fatalf("Tick: %v", err)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(got) != 1 || !got[0].ReReview || got[0].PR != 40 {
+				t.Fatalf("got runs = %+v, want 1 re-review for PR #40", got)
+			}
+			wantReaction := forgetest.RecordedReaction{IsReviewComment: tc.isReviewComment, CommentID: 210, Reaction: "eyes"}
+			fg.Mu.Lock()
+			reactions := append([]forgetest.RecordedReaction(nil), fg.Reactions...)
+			fg.Mu.Unlock()
+			if len(reactions) != 1 || reactions[0] != wantReaction {
+				t.Fatalf("reactions = %+v, want [%+v]", reactions, wantReaction)
+			}
+		})
+	}
+}
+
+func TestReReviewAfterRebaseDeferredOn304(t *testing.T) {
+	t0 := time.Date(2026, 3, 1, 10, 0, 0, 0, time.UTC)
+
+	fg := newFakeForge(model.Identity{Login: "review-app[bot]", AppSlug: "review-app", IsApp: true})
+	fg.ETag = `"e2"`
+	fg.PRs = []model.PullRequest{{Number: 50, Author: "dev", HeadSHA: "sha2", HeadRef: "feat/rebase-defer", BaseRef: "main", UpdatedAt: t0.Add(time.Minute)}}
+	fg.CommitTrees["sha1"] = "tree-same"
+	fg.CommitTrees["sha2"] = "tree-same"
+	fg.ReviewsByPR[50] = []model.Review{{
+		ID:          120,
+		Author:      "review-app[bot]",
+		CommitID:    "sha1",
+		State:       "CHANGES_REQUESTED",
+		Body:        prompt.FormatReview("**Finding.** Check.", "sha1"),
+		SubmittedAt: t0,
+	}}
+	fg.ReviewCommsByPR[50] = []model.Comment{{
+		ID:                220,
+		Author:            "owner",
+		AuthorAssociation: "OWNER",
+		Body:              "/re-review",
+		CreatedAt:         t0.Add(time.Minute),
+	}}
+	fg.CIBySHA["sha2"] = model.CIStatus{State: model.CIPending}
+
+	var availMB atomic.Int32
+	availMB.Store(16384)
+	var mu sync.Mutex
+	var got []review.RunRequest
+	sched, cfg := newReReviewTestScheduler(t, fg, &availMB, func(req review.RunRequest) {
+		mu.Lock()
+		got = append(got, req)
+		mu.Unlock()
+	})
+
+	// Tick 1: CI pending defers the re-review.
+	if _, err := sched.Tick(context.Background(), cfg); err != nil {
+		t.Fatalf("Tick 1: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("Tick 1 expected 0 runs while CI pending, got %+v", got)
+	}
+
+	// Tick 2: 304 Not Modified with CI settled runs the deferred re-review.
+	fg.Mu.Lock()
+	fg.NotModified = true
+	fg.CIBySHA["sha2"] = model.CIStatus{State: model.CISettled}
+	fg.Mu.Unlock()
+	if _, err := sched.Tick(context.Background(), cfg); err != nil {
+		t.Fatalf("Tick 2 (304): %v", err)
+	}
+	mu.Lock()
+	runCountAfterTick2 := len(got)
+	var firstReq review.RunRequest
+	if runCountAfterTick2 > 0 {
+		firstReq = got[0]
+	}
+	mu.Unlock()
+	if runCountAfterTick2 != 1 || !firstReq.ReReview {
+		t.Fatalf("Tick 2 expected 1 deferred re-review, got count=%d req=%+v", runCountAfterTick2, firstReq)
+	}
+
+	// Tick 3: subsequent 304 Not Modified does not double-run the same trigger.
+	if _, err := sched.Tick(context.Background(), cfg); err != nil {
+		t.Fatalf("Tick 3 (304): %v", err)
+	}
+	mu.Lock()
+	runCountAfterTick3 := len(got)
+	mu.Unlock()
+	if runCountAfterTick3 != 1 {
+		t.Fatalf("Tick 3 expected no double-run (count=1), got %d", runCountAfterTick3)
+	}
+}
