@@ -18,7 +18,11 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
-var version = "2.0.0-dev"
+var (
+	version           = "2.0.0-dev"
+	insideContainerFn = hostproxy.InsideContainer
+	runUpgradeFn      = cli.RunUpgrade
+)
 
 const usageText = `auto-review - sandboxed pull request auto-reviewer
 
@@ -35,6 +39,7 @@ Commands:
   status    Show scheduler and daemon status
   version   Print binary version
   probe     Verify embedded prompts, sandbox profile, and git ops
+  upgrade   Upgrade container image and host CLI binary
   help      Show this help text
 
 Flags:
@@ -109,7 +114,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 	wantJSON = cli.HasJSONFlag(rest)
 
-	inside := hostproxy.InsideContainer()
+	inside := insideContainerFn()
 	if inside && hostFlags.ContainerExplicit {
 		return cli.Fail(wantJSON, stdout, stderr, "--container cannot be used inside a container")
 	}
@@ -122,6 +127,16 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	if cmd == "daemon" && hostFlags.ContainerExplicit {
 		return cli.Fail(wantJSON, stdout, stderr, "daemon is local-only and cannot be used with --container")
+	}
+
+	if cmd == "upgrade" {
+		if inside {
+			return cli.Fail(wantJSON, stdout, stderr, "upgrade must be run on the host, not inside a container")
+		}
+		if hostFlags.LocalExplicit && hostFlags.Local {
+			return cli.Fail(wantJSON, stdout, stderr, "upgrade cannot be used with --local")
+		}
+		return runUpgradeFn(cmdArgs, hostFlags.Container, version, stdout, stderr)
 	}
 
 	if !inside && !hostFlags.Local && hostproxy.ShouldProxy(cmd, cmdArgs) {
