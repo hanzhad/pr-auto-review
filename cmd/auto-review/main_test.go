@@ -70,6 +70,7 @@ func TestAssetsEmbedded(t *testing.T) {
 		"prompt/history.md",
 		"prompt/plan.md",
 		"prompt/reading.md",
+		"prompt/rereview.md",
 		"prompt/task.md",
 	}
 

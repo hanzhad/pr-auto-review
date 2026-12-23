@@ -22,6 +22,7 @@ type Options struct {
 	HistoryPath string
 	ReadingPlan bool
 	ReadingOver bool
+	ReReview    bool
 }
 
 // Render loads prompt/<name>.md (from AUTO_REVIEW_PROMPT_DIR when set, else embedded assets)
@@ -88,6 +89,13 @@ func RenderGuidance(opts Options) (string, error) {
 			return "", err
 		}
 		parts = append(parts, historyPart)
+	}
+	if opts.ReReview {
+		reReviewPart, err := Render("rereview", opts)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, reReviewPart)
 	}
 	return strings.Join(parts, "\n\n"), nil
 }

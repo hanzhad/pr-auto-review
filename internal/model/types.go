@@ -73,11 +73,14 @@ type Review struct {
 }
 
 type Comment struct {
-	ID        int64
-	Author    string
-	Path      string
-	Body      string
-	CreatedAt time.Time
+	ID                int64
+	Author            string
+	Path              string
+	Line              int
+	InReplyToID       int64
+	AuthorAssociation string
+	Body              string
+	CreatedAt         time.Time
 }
 
 type InlineComment struct {

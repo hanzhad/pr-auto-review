@@ -429,22 +429,61 @@ func (b *baseClient) listComments(ctx context.Context, repo string, pr int, reso
 	var out []model.Comment
 	for page := 0; nextURL != "" && page < 100; page++ {
 		var raw []struct {
-			ID        int64                  `json:"id"`
-			User      struct{ Login string } `json:"user"`
-			Path      string                 `json:"path"`
-			Body      string                 `json:"body"`
-			CreatedAt time.Time              `json:"created_at"`
+			ID                int64                  `json:"id"`
+			User              struct{ Login string } `json:"user"`
+			Path              string                 `json:"path"`
+			Line              int                    `json:"line"`
+			OriginalLine      int                    `json:"original_line"`
+			InReplyToID       int64                  `json:"in_reply_to_id"`
+			AuthorAssociation string                 `json:"author_association"`
+			Body              string                 `json:"body"`
+			CreatedAt         time.Time              `json:"created_at"`
 		}
 		_, hdr, err := b.doJSON(ctx, http.MethodGet, nextURL, nil, "", &raw)
 		if err != nil {
 			return nil, err
 		}
 		for _, c := range raw {
-			out = append(out, model.Comment{ID: c.ID, Author: c.User.Login, Path: c.Path, Body: c.Body, CreatedAt: c.CreatedAt})
+			out = append(out, model.Comment{
+				ID:                c.ID,
+				Author:            c.User.Login,
+				Path:              c.Path,
+				Line:              cmp.Or(c.Line, c.OriginalLine),
+				InReplyToID:       c.InReplyToID,
+				AuthorAssociation: c.AuthorAssociation,
+				Body:              c.Body,
+				CreatedAt:         c.CreatedAt,
+			})
 		}
 		nextURL = b.resolveNextLink(hdr.Get("Link"))
 	}
 	return out, nil
+}
+
+func (b *baseClient) AddCommentReaction(ctx context.Context, repo string, commentID int64, reaction string, isReviewComment bool) error {
+	if _, _, err := gitops.ValidateRepoSlug(repo); err != nil {
+		return err
+	}
+	if commentID <= 0 {
+		return fmt.Errorf("invalid comment ID %d", commentID)
+	}
+	reaction = strings.TrimSpace(reaction)
+	if reaction == "" {
+		return errors.New("reaction is empty")
+	}
+	resource := "issues"
+	if isReviewComment {
+		resource = "pulls"
+	}
+	payload, err := json.Marshal(struct {
+		Content string `json:"content"`
+	}{Content: reaction})
+	if err != nil {
+		return err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/comments/%d/reactions", b.baseURL, repo, resource, commentID)
+	_, _, err = b.doJSON(ctx, http.MethodPost, endpoint, bytes.NewReader(payload), "", nil)
+	return err
 }
 
 func (b *baseClient) doText(ctx context.Context, method, rawURL, accept string) (string, error) {

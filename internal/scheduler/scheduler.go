@@ -56,17 +56,22 @@ type prEntry struct {
 	revs        []model.Review
 	skipDecided bool
 	retargeted  bool
+	reReview    *reReviewTrigger
 }
 type reviewMatch struct {
-	exactMatch      bool
-	latestDismissed bool
-	lastSHA         string
+	exactMatch       bool
+	exactCount       int
+	latestExactState string
+	latestExactAt    time.Time
+	latestDismissed  bool
+	lastSHA          string
 }
 type reviewJob struct {
-	r   model.RepoConfig
-	idx int
-	pr  model.PullRequest
-	fg  forge.Forge
+	r        model.RepoConfig
+	idx      int
+	pr       model.PullRequest
+	fg       forge.Forge
+	reReview *reReviewTrigger
 }
 type daemonLock struct{ *os.File }
 
@@ -220,6 +225,16 @@ func (s *Scheduler) Tick(ctx context.Context, cfg model.Config) (model.StatusSna
 	if selected = selected[:keep]; len(selected) > 0 {
 		cursorIdx = selected[len(selected)-1].idx
 	}
+	for _, job := range selected {
+		if job.reReview != nil {
+			if rc := s.repos[strings.ToLower(job.r.Repo)]; rc != nil {
+				if ce, ok := rc.prCache[job.pr.Number]; ok {
+					ce.reReview = nil
+					rc.prCache[job.pr.Number] = ce
+				}
+			}
+		}
+	}
 	if err := writeAtomic(rtDir, "cursor", []byte(strconv.Itoa(cursorIdx)+"\n")); err != nil {
 		return snap, err
 	}
@@ -310,10 +325,10 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		cached, hasCached := rc.prCache[pr.Number]
 		sameSnap := hasCached && cached.sha == pr.HeadSHA && cached.baseRef == pr.BaseRef && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
 		retargeted := hasCached && (cached.retargeted || (cached.baseRef != "" && cached.baseRef != pr.BaseRef))
-		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable && rr.ErrorKind != "auth_fault" && rr.ErrorKind != "model_invalid")) {
+		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && cached.reReview == nil && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable && rr.ErrorKind != "auth_fault" && rr.ErrorKind != "model_invalid")) {
 			continue
 		}
-		if sameSnap && cached.skipDecided {
+		if sameSnap && cached.skipDecided && cached.reReview == nil {
 			continue
 		}
 		revs := cached.revs
@@ -325,19 +340,32 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			rc.prCache[pr.Number] = cached
 		}
 		rm := classifyReviews(revs, id.Login, pr.HeadSHA)
-		if rm.exactMatch {
-			if cached.retargeted {
-				cached.retargeted = false
-				rc.prCache[pr.Number] = cached
+		if !sameSnap && rm.exactMatch && rm.exactCount <= maxReReviewsPerSHA && !strings.EqualFold(rm.latestExactState, "APPROVED") {
+			rcList, rcErr := fg.ListReviewComments(ctx, r.Repo, pr.Number)
+			icList, icErr := fg.ListIssueComments(ctx, r.Repo, pr.Number)
+			if err := cmp.Or(rcErr, icErr); err != nil {
+				return nil, &res.RateLimit, err
 			}
-			continue
+			cached.reReview = findReReviewTrigger(rcList, icList, rm.latestExactAt, id)
+			rc.prCache[pr.Number] = cached
 		}
-		if !rm.latestDismissed && !retargeted && rm.lastSHA != "" && skipByTreeOrPatchID(ctx, fg, r.Repo, pr, rm.lastSHA) {
+		var pendingReReview *reReviewTrigger
+		if rm.exactMatch {
+			if cached.reReview == nil {
+				if cached.retargeted {
+					cached.retargeted = false
+					rc.prCache[pr.Number] = cached
+				}
+				continue
+			}
+			pendingReReview = cached.reReview
+		}
+		if pendingReReview == nil && !rm.latestDismissed && !retargeted && rm.lastSHA != "" && skipByTreeOrPatchID(ctx, fg, r.Repo, pr, rm.lastSHA) {
 			cached.skipDecided = true
 			rc.prCache[pr.Number] = cached
 			continue
 		}
-		if !retargeted && rm.lastSHA != "" {
+		if pendingReReview == nil && !retargeted && rm.lastSHA != "" {
 			if ok, err := fg.OnlyBaseMergesSince(ctx, r.Repo, pr.BaseRef, rm.lastSHA, pr.HeadSHA); err == nil && ok {
 				continue
 			}
@@ -356,7 +384,7 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			cached.retargeted = false
 			rc.prCache[pr.Number] = cached
 		}
-		jobs = append(jobs, reviewJob{r, idx, pr, fg})
+		jobs = append(jobs, reviewJob{r, idx, pr, fg, pendingReReview})
 	}
 	return jobs, &res.RateLimit, nil
 }
@@ -383,6 +411,9 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 		}()
 		runCtx, cancel := context.WithTimeout(ctx, 4*to)
 		defer cancel()
+		if job.reReview != nil {
+			_ = job.fg.AddCommentReaction(runCtx, job.r.Repo, job.reReview.CommentID, "eyes", job.reReview.IsReviewComment)
+		}
 		attempted := false
 		for _, rt := range routes {
 			rr := s.resolveRoute(cfg, rt)
@@ -391,7 +422,7 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 			}
 			attempted = true
 			rtCopy := rt
-			req := review.RunRequest{Repo: job.r.Repo, PR: job.pr.Number, Config: cfg, Store: s.opts.Store, Forge: job.fg, Route: &rtCopy}
+			req := review.RunRequest{Repo: job.r.Repo, PR: job.pr.Number, ReReview: job.reReview != nil, Config: cfg, Store: s.opts.Store, Forge: job.fg, Route: &rtCopy}
 			if s.opts.ReviewFunc != nil {
 				res, err = s.opts.ReviewFunc(runCtx, req)
 			} else {
@@ -496,9 +527,14 @@ func classifyReviews(reviews []model.Review, login, headSHA string) reviewMatch 
 		}
 		sha := rv.CommitID
 		if sha != "" && sha == headSHA {
+			out.exactCount++
+			if !out.exactMatch || rv.SubmittedAt.After(out.latestExactAt) {
+				out.latestExactState = rv.State
+				out.latestExactAt = rv.SubmittedAt
+			}
 			out.exactMatch = true
 			out.lastSHA = sha
-			return out
+			continue
 		}
 		if out.lastSHA == "" && sha != "" {
 			out.lastSHA = sha
