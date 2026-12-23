@@ -23,6 +23,7 @@ import (
 var testBinary string
 
 func TestMain(m *testing.M) {
+	_ = os.Setenv("AUTO_REVIEW_LOCAL", "1")
 	if envBin := os.Getenv("AUTO_REVIEW_SMOKE_BIN"); envBin != "" {
 		if !filepath.IsAbs(envBin) {
 			fmt.Fprintf(os.Stderr, "AUTO_REVIEW_SMOKE_BIN must be an absolute path: %q\n", envBin)

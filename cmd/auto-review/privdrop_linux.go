@@ -11,23 +11,14 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/hanzhad/pr-auto-review/internal/hostproxy"
 	"golang.org/x/sys/unix"
 )
 
 const gateUID, gateGID = 10001, 10001
 
 func insideContainer() bool {
-	if _, e1 := os.Stat("/.dockerenv"); e1 == nil {
-		return true
-	} else if _, e2 := os.Stat("/run/.containerenv"); e2 == nil {
-		return true
-	}
-	for _, p := range []string{"/proc/1/cgroup", "/proc/self/cgroup"} {
-		if raw, _ := os.ReadFile(p); strings.Contains(strings.ToLower(string(raw)), "/docker/") || strings.Contains(strings.ToLower(string(raw)), "/docker-") || strings.Contains(strings.ToLower(string(raw)), "/kubepods") || strings.Contains(strings.ToLower(string(raw)), "/containerd") || strings.Contains(strings.ToLower(string(raw)), "/libpod") || strings.Contains(strings.ToLower(string(raw)), "/lxc/") || strings.Contains(strings.ToLower(string(raw)), "/podman") || strings.Contains(strings.ToLower(string(raw)), "/crio") {
-			return true
-		}
-	}
-	return false
+	return hostproxy.InsideContainer()
 }
 
 func dropContainerPrivileges() error {

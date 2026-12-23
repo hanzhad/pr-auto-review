@@ -14,6 +14,7 @@ import (
 
 	"github.com/hanzhad/pr-auto-review/internal/config"
 	"github.com/hanzhad/pr-auto-review/internal/daemon"
+	"github.com/hanzhad/pr-auto-review/internal/hostproxy"
 	"github.com/hanzhad/pr-auto-review/internal/secret"
 )
 
@@ -46,22 +47,7 @@ func (c ContainerCapOptions) missingSetUID() bool {
 }
 
 func defaultInsideContainer() bool {
-	for _, p := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if _, err := os.Stat(p); err == nil {
-			return true
-		}
-	}
-	for _, p := range []string{"/proc/1/cgroup", "/proc/self/cgroup"} {
-		if raw, err := os.ReadFile(p); err == nil {
-			s := strings.ToLower(string(raw))
-			for _, tok := range []string{"/docker/", "/docker-", "/kubepods", "/containerd", "/libpod", "/lxc/", "/podman", "/crio"} {
-				if strings.Contains(s, tok) {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return hostproxy.InsideContainer()
 }
 
 func defaultHasCapSetUID() bool {
