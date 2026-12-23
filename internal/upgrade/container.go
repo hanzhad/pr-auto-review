@@ -37,9 +37,11 @@ type ContainerUpgradeResult struct {
 	ProbeOK         bool     `json:"probe_ok,omitempty"`
 	RolledBack      bool     `json:"rolled_back,omitempty"`
 	RollbackReason  string   `json:"rollback_reason,omitempty"`
-	SecretsMode     string   `json:"secrets_mode,omitempty"`
-	MissingSecrets  []string `json:"missing_secrets,omitempty"`
-	Warnings        []string `json:"warnings,omitempty"`
+	SecretsMode      string   `json:"secrets_mode,omitempty"`
+	SecretsPreserved bool     `json:"secrets_preserved,omitempty"`
+	MissingSecrets   []string `json:"missing_secrets,omitempty"`
+	PrunedImages     []string `json:"pruned_images,omitempty"`
+	Warnings         []string `json:"warnings,omitempty"`
 	Error           string   `json:"error,omitempty"`
 }
 type ContainerUpgrader struct {
@@ -71,12 +73,24 @@ func (u *ContainerUpgrader) Execute(ctx context.Context, opts ContainerUpgradeOp
 		res.Status, res.Error = "failed", derr.Error()
 		return res, derr
 	}
+	releaseHold := func() {}
+	var held bool
+	if volName := runtimeVolumeName(info); volName != "" {
+		var warn string
+		releaseHold, held, warn = startRuntimeHold(ctx, runner, opts.ContainerName, volName, res.TargetImage)
+		defer releaseHold()
+		if warn != "" {
+			res.Warnings = append(res.Warnings, warn)
+		}
+	}
+	var newInfo ContainerInfo
 	backupName := opts.ContainerName + "-prev"
 	stopped, renamed, cutErr := cutoverContainer(ctx, runner, res.Mode, opts.ContainerName, backupName, info, cfg, res.TargetImage, cmp.Or(opts.StopTimeoutSec, 30))
 	if cutErr == nil {
 		if ni, ierr := InspectContainer(ctx, runner, opts.ContainerName); ierr != nil {
 			cutErr = wrapErr(ErrCutoverFailed, "post-cutover inspect failed", ierr)
 		} else {
+			newInfo = ni
 			cutErr = ValidatePerimeter(ni)
 		}
 	}
@@ -86,6 +100,7 @@ func (u *ContainerUpgrader) Execute(ctx context.Context, opts ContainerUpgradeOp
 		}
 	}
 	if cutErr != nil {
+		releaseHold()
 		return rollbackContainer(ctx, runner, res, info, cfg, backupName, stopped, renamed, cutErr)
 	}
 	if res.Mode != ModeDockerCompose {
@@ -93,6 +108,13 @@ func (u *ContainerUpgrader) Execute(ctx context.Context, opts ContainerUpgradeOp
 			res.Warnings = append(res.Warnings, "backup container cleanup failed")
 		}
 	}
+	releaseHold()
+	if held {
+		res.SecretsPreserved = true
+	}
+	pruned, pruneWarns := PruneSupersededImages(ctx, runner, cmp.Or(opts.ImageRepo, defaultImageRepo), newInfo.Image)
+	res.PrunedImages = pruned
+	res.Warnings = append(res.Warnings, pruneWarns...)
 	if info.State.Running {
 		populateHealth(ctx, runner, opts.ContainerName, &res)
 	}
