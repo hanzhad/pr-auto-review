@@ -2,6 +2,10 @@ package review_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -302,5 +306,85 @@ func TestPrepareEndToEndAndCleanup(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Join(prep.RepoDir, ".git", "worktrees")); err == nil && len(entries) != 0 {
 		t.Fatalf("Prepare leaked worktree on failure: %v", entries)
+	}
+}
+
+func TestPrepareGitHubAppAutoDiscovery(t *testing.T) {
+	bareDir, headSHA := initReviewBareFixture(t)
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatalf("x509.MarshalPKCS8PrivateKey: %v", err)
+	}
+	pemText := string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE " + "KEY", Bytes: der}))
+	instTok := "inst-tok-" + strings.Repeat("PrepAuto1", 3)
+
+	var instCalls, tokCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+			instCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":101,"account":{"login":"acme"}}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/101/access_tokens":
+			tokCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = fmt.Fprintf(w, `{"token":%q,"expires_at":%q}`, instTok, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		case r.Header.Get("Authorization") != "Bearer "+instTok:
+			w.WriteHeader(http.StatusUnauthorized)
+		case r.URL.Path == "/repos/acme/api/pulls/7":
+			_, _ = fmt.Fprintf(w, `{"number":7,"title":"App prep PR","body":"Closes #12","draft":false,"updated_at":"2026-03-01T12:00:00Z","user":{"login":"alice","type":"User"},"head":{"sha":%q,"ref":"feat/m7a-prep"},"base":{"ref":"v2"},"labels":[],"assignees":[]}`, headSHA)
+		case r.URL.Path == "/repos/acme/api/pulls/7/reviews",
+			r.URL.Path == "/repos/acme/api/pulls/7/comments",
+			r.URL.Path == "/repos/acme/api/issues/7/comments":
+			_, _ = w.Write([]byte(`[]`))
+		case r.URL.Path == "/repos/acme/api/actions/runs":
+			_, _ = w.Write([]byte(`{"workflow_runs":[]}`))
+		case r.URL.Path == "/repos/acme/api/commits/"+headSHA+"/check-runs":
+			_, _ = w.Write([]byte(`{"check_runs":[]}`))
+		case r.URL.Path == "/repos/acme/api/commits/"+headSHA+"/status":
+			_, _ = w.Write([]byte(`{"state":"success","statuses":[]}`))
+		case r.URL.Path == "/graphql":
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}`))
+		case r.URL.Path == "/repos/acme/api/issues/12":
+			_, _ = w.Write([]byte(`{"number":12,"title":"Prep issue","body":"Auto discovery works.","state":"open"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st := secret.NewMemoryStore()
+	if err := st.Set(context.Background(), "app-key", []byte(pemText)); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	prof := model.AuthProfile{Kind: "github-app", AppID: 42, PrivateKeySecret: "app-key", BaseURL: srv.URL}
+	fg, err := github.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+	tr, err := githubissues.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("githubissues.New: %v", err)
+	}
+
+	prep, err := review.Prepare(context.Background(), review.PrepareRequest{
+		Repo:      "acme/api",
+		PR:        7,
+		CloneRoot: filepath.Join(t.TempDir(), "clones"),
+		RemoteURL: bareDir,
+		Config:    model.Config{Version: 2},
+		Forge:     fg,
+		Tracker:   tr,
+	})
+	if err != nil {
+		t.Fatalf("review.Prepare: %v", err)
+	}
+	defer func() { _ = prep.Cleanup() }()
+	if prep.Briefing.Fetched != 1 || instCalls.Load() == 0 || tokCalls.Load() == 0 {
+		t.Fatalf("unexpected Prepare auto-discovery result: fetched=%d instCalls=%d tokCalls=%d", prep.Briefing.Fetched, instCalls.Load(), tokCalls.Load())
 	}
 }

@@ -454,3 +454,84 @@ defaults:
 	}, &stdout, &stderr)
 	assertJSONErrorEnvelope(t, code, stdout.String())
 }
+
+func TestHealthProbesGitHubAppWithoutInstallationID(t *testing.T) {
+	dir := t.TempDir()
+	pemPath := filepath.Join(dir, "app.pem")
+	key, pemText := writeAppPEMKey(t, pemPath)
+
+	var appCalls, instCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/app" {
+			appCalls.Add(1)
+			verifyCLIAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42)
+			_, _ = w.Write([]byte(`{"id":42,"slug":"auto-app","name":"Auto App"}`))
+			return
+		}
+		instCalls.Add(1)
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	rtDir := filepath.Join(dir, "rt")
+	cfgPath := filepath.Join(dir, "config.yaml")
+	cfg := fmt.Sprintf(`version: 2
+secrets:
+  mode: ram
+  runtime_dir: %q
+  vps:
+    files:
+      app-key: %q
+auth:
+  app:
+    kind: github-app
+    app_id: 42
+    private_key_secret: app-key
+    base_url: %q
+defaults:
+  forge: github
+  forge_auth: app
+  tracker: github-issues
+repos:
+  - repo: acme/api
+`, rtDir, pemPath, srv.URL)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	code := cli.RunHealth([]string{"--vps-secrets", "--config", cfgPath, "--json"}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("health --json failed: code=%d out=%q err=%q", code, stdout.String(), stderr.String())
+	}
+	var hp struct {
+		OK     bool `json:"ok"`
+		Forges []struct {
+			Profile string `json:"profile"`
+			Kind    string `json:"kind"`
+			OK      bool   `json:"ok"`
+			Login   string `json:"login"`
+			Error   string `json:"error"`
+		} `json:"forges"`
+		Trackers []struct {
+			Profile string `json:"profile"`
+			Kind    string `json:"kind"`
+			OK      bool   `json:"ok"`
+			Error   string `json:"error"`
+		} `json:"trackers"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &hp); err != nil {
+		t.Fatalf("decode health JSON: %v (raw=%q)", err, stdout.String())
+	}
+	if !hp.OK || len(hp.Forges) != 1 || !hp.Forges[0].OK || hp.Forges[0].Login != "auto-app[bot]" {
+		t.Fatalf("unexpected forge health without installation_id: %+v", hp)
+	}
+	if len(hp.Trackers) != 1 || !hp.Trackers[0].OK {
+		t.Fatalf("unexpected tracker health without installation_id: %+v", hp)
+	}
+	if appCalls.Load() < 2 || instCalls.Load() != 0 {
+		t.Fatalf("expected GET /app probes without installation token calls: app=%d inst=%d", appCalls.Load(), instCalls.Load())
+	}
+	assertNoAppCLILeak(t, stdout.String()+stderr.String(), dir, pemText)
+}

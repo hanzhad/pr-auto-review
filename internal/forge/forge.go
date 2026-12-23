@@ -2,9 +2,29 @@ package forge
 
 import (
 	"context"
+	"strings"
 
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
+
+type repoContextKey struct{}
+
+// WithRepo returns a derived context carrying the target repository slug.
+func WithRepo(ctx context.Context, repo string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, repoContextKey{}, strings.TrimSpace(repo))
+}
+
+// RepoFromContext returns the repository slug carried by ctx, if any.
+func RepoFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	repo, _ := ctx.Value(repoContextKey{}).(string)
+	return repo
+}
 
 // Forge defines repository hosting operations required through M8a.
 type Forge interface {

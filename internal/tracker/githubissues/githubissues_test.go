@@ -273,8 +273,8 @@ func TestNewValidation(t *testing.T) {
 			store:   st,
 		},
 		{
-			name:    "app-zero-installation-id",
-			profile: model.AuthProfile{Kind: "github-app", AppID: 42, InstallationID: 0, PrivateKeySecret: "gh-app-key"},
+			name:    "app-negative-installation-id",
+			profile: model.AuthProfile{Kind: "github-app", AppID: 42, InstallationID: -1, PrivateKeySecret: "gh-app-key"},
 			store:   st,
 		},
 		{
@@ -301,6 +301,7 @@ func TestNewValidation(t *testing.T) {
 	for _, prof := range []model.AuthProfile{
 		{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: "http://127.0.0.1:1"},
 		{Kind: "github-app", AppID: 42, InstallationID: 84, PrivateKeySecret: "gh-app-key", BaseURL: "http://127.0.0.1:1"},
+		{Kind: "github-app", AppID: 42, InstallationID: 0, PrivateKeySecret: "gh-app-key", BaseURL: "http://127.0.0.1:1"},
 	} {
 		tr, err := githubissues.New(prof, st, nil)
 		if err != nil {
@@ -819,4 +820,100 @@ func TestGitHubIssuesTrackerContract(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestGitHubAppAutoDiscoveryHealthAndCrossRepo(t *testing.T) {
+	ctx := context.Background()
+	pemText := generateTrackerRSAKeyPEM(t)
+	tokAcme := syntheticTrackerInstToken("Acme101")
+	tokOther := syntheticTrackerInstToken("Other202")
+
+	var appStatus atomic.Int32
+	appStatus.Store(http.StatusOK)
+	var instCalls, gqlCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app":
+			st := int(appStatus.Load())
+			w.WriteHeader(st)
+			if st == http.StatusOK {
+				_, _ = w.Write([]byte(`{"id":42,"slug":"tracker-app"}`))
+			} else {
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "app rejected " + pemText})
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+			instCalls.Add(1)
+			_ = json.NewEncoder(w).Encode([]map[string]any{
+				{"id": 101, "account": map[string]any{"login": "acme"}},
+				{"id": 202, "account": map[string]any{"login": "other"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/101/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": tokAcme, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/202/access_tokens":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": tokOther, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			if r.Header.Get("Authorization") != "Bearer "+tokAcme {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			gqlCalls.Add(1)
+			_, _ = w.Write([]byte(`{"data":{"repository":{"pullRequest":{"closingIssuesReferences":{"nodes":[]}}}}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/acme/api/issues/12":
+			if r.Header.Get("Authorization") != "Bearer "+tokAcme {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"number":12,"title":"Acme Issue","body":"Acme body","state":"open"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/other/lib/issues/45":
+			if r.Header.Get("Authorization") != "Bearer "+tokOther {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"number":45,"title":"Other Issue","body":"## Acceptance Criteria\n- [ ] Cross-owner token works","state":"open"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st := newTrackerTestStore(t, "app-key", pemText)
+	tr, err := githubissues.New(model.AuthProfile{
+		Kind:             "github-app",
+		AppID:            42,
+		PrivateKeySecret: "app-key",
+		BaseURL:          srv.URL,
+	}, st, srv.Client())
+	if err != nil {
+		t.Fatalf("githubissues.New: %v", err)
+	}
+
+	// Health validates GET /app without requiring a pinned installation_id or GraphQL viewer query.
+	if err := tr.Health(ctx); err != nil {
+		t.Fatalf("Health without installation_id: %v", err)
+	}
+	if instCalls.Load() != 0 || gqlCalls.Load() != 0 {
+		t.Fatalf("Health unexpectedly called installations=%d gql=%d", instCalls.Load(), gqlCalls.Load())
+	}
+
+	// ResolveIssues passes repo/owner context for both primary repo GraphQL/REST and cross-repo issues.
+	b, err := tr.ResolveIssues(ctx, tracker.TrackerRequest{
+		Repo:  "acme/api",
+		PR:    7,
+		Title: "Cross-owner test",
+		Body:  "Closes #12\nRefs other/lib#45",
+	})
+	if err != nil {
+		t.Fatalf("ResolveIssues: %v", err)
+	}
+	if b.Fetched != 2 || !strings.Contains(b.Markdown, "Acme body") || !strings.Contains(b.Markdown, "Cross-owner token works") {
+		t.Fatalf("unexpected briefing: %+v", b)
+	}
+
+	appStatus.Store(http.StatusUnauthorized)
+	err = tr.Health(ctx)
+	assertTrackerErrScrubbed(t, err, pemText, tokAcme, tokOther)
 }

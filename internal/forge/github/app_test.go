@@ -194,11 +194,6 @@ func TestGitHubAppNewValidation(t *testing.T) {
 			store:   st,
 		},
 		{
-			name:    "zero-installation-id",
-			profile: model.AuthProfile{Kind: "github-app", AppID: 42, InstallationID: 0, PrivateKeySecret: "app-key"},
-			store:   st,
-		},
-		{
 			name:    "negative-installation-id",
 			profile: model.AuthProfile{Kind: "github-app", AppID: 42, InstallationID: -7, PrivateKeySecret: "app-key"},
 			store:   st,
@@ -222,6 +217,18 @@ func TestGitHubAppNewValidation(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("zero-installation-id-accepted", func(t *testing.T) {
+		fg, err := github.New(model.AuthProfile{
+			Kind:             "github-app",
+			AppID:            42,
+			InstallationID:   0,
+			PrivateKeySecret: "app-key",
+		}, st, nil)
+		if err != nil || fg == nil {
+			t.Fatalf("github.New(zero installation_id) = (%v, %v), want non-nil adapter", fg, err)
+		}
+	})
 
 	t.Run("missing-secret-returns-err-secret-not-found", func(t *testing.T) {
 		emptyStore := secret.NewMemoryStore()
@@ -845,5 +852,386 @@ func TestGitHubAppContract(t *testing.T) {
 			srv.SetAuth("", "rotated-app", instTok2)
 			return "rotated-app[bot]", instTok2
 		},
+	})
+}
+
+func TestGitHubAppInstallationDiscoveryAndCaching(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("per_owner_discovery_pagination_caching_and_multi_owner", func(t *testing.T) {
+		key, pkcs1PEM, _ := generateAppKeys(t)
+		tokAcme := syntheticInstToken("Acme101")
+		tokOther := syntheticInstToken("Other202")
+		const sha = "0123456789abcdef0123456789abcdef01234567"
+
+		var instCalls, acmeTokCalls, otherTokCalls, foreignCalls atomic.Int32
+		foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			foreignCalls.Add(1)
+			http.Error(w, "foreign server should not be called", http.StatusTeapot)
+		}))
+		defer foreignSrv.Close()
+
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/app":
+				now := time.Now()
+				verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "slug": "discover-app"})
+			case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+				now := time.Now()
+				verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				instCalls.Add(1)
+				if r.URL.Query().Get("page") == "2" {
+					w.Header().Set("Link", `<`+foreignSrv.URL+`/app/installations?page=3>; rel="next"`)
+					_ = json.NewEncoder(w).Encode([]map[string]any{
+						{"id": 202, "account": map[string]any{"login": "Other"}},
+					})
+					return
+				}
+				w.Header().Set("Link", `<`+srv.URL+`/app/installations?page=2>; rel="next"`)
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": 101, "account": map[string]any{"login": "Acme"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/101/access_tokens":
+				now := time.Now()
+				verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				acmeTokCalls.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token":      tokAcme,
+					"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/202/access_tokens":
+				now := time.Now()
+				verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				otherTokCalls.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"token":      tokOther,
+					"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				})
+			case r.URL.Path == "/repos/acme/api/pulls/7":
+				if r.Header.Get("Authorization") != "Bearer "+tokAcme {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"number":7,"title":"Acme PR","body":"","draft":false,"updated_at":"2026-03-01T12:00:00Z","user":{"login":"alice","type":"User"},"head":{"sha":"` + sha + `","ref":"f/7"},"base":{"ref":"main"},"labels":[],"assignees":[]}`))
+			case r.URL.Path == "/repos/acme/api/pulls/7/reviews":
+				if r.Header.Get("Authorization") != "Bearer "+tokAcme {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`[]`))
+			case r.URL.Path == "/repos/other/lib/pulls/9":
+				if r.Header.Get("Authorization") != "Bearer "+tokOther {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"number":9,"title":"Other PR","body":"","draft":false,"updated_at":"2026-03-01T12:00:00Z","user":{"login":"bob","type":"User"},"head":{"sha":"` + sha + `","ref":"f/9"},"base":{"ref":"main"},"labels":[],"assignees":[]}`))
+			case r.URL.Path == "/repos/acme/api":
+				if r.Header.Get("Authorization") != "Bearer "+tokAcme {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"full_name":"acme/api"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		st := newTestStore(t, "app-key", pkcs1PEM)
+		f, err := github.New(model.AuthProfile{
+			Kind:             "github-app",
+			AppID:            42,
+			PrivateKeySecret: "app-key",
+			BaseURL:          srv.URL,
+		}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("github.New: %v", err)
+		}
+
+		// Health(ctx, "") and WhoAmI(ctx) succeed via GET /app without hitting /app/installations or /access_tokens.
+		if err := f.Health(ctx, ""); err != nil {
+			t.Fatalf("Health(\"\"): %v", err)
+		}
+		if id, err := f.WhoAmI(ctx); err != nil || id.Login != "discover-app[bot]" || !id.IsApp {
+			t.Fatalf("WhoAmI = (%+v, %v)", id, err)
+		}
+		if instCalls.Load() != 0 || acmeTokCalls.Load() != 0 || otherTokCalls.Load() != 0 {
+			t.Fatalf("Health(\"\")/WhoAmI unexpectedly hit installations=%d acme=%d other=%d", instCalls.Load(), acmeTokCalls.Load(), otherTokCalls.Load())
+		}
+
+		// GitToken without repo context fails cleanly when installation_id is omitted.
+		if _, err := f.GitToken(ctx); err == nil {
+			t.Fatal("GitToken without repo context expected error when installation_id is omitted")
+		}
+
+		// First repo call discovers paginated installations (2 pages) and caches per-owner installation IDs + tokens.
+		pr7, err := f.GetPR(ctx, "acme/api", 7)
+		if err != nil || pr7.Number != 7 {
+			t.Fatalf("GetPR(acme/api, 7) = (%+v, %v)", pr7, err)
+		}
+		if _, err := f.ListReviews(ctx, "acme/api", 7); err != nil {
+			t.Fatalf("ListReviews(acme/api, 7): %v", err)
+		}
+		// Second owner uses discovered installation 202 from page 2 and caches its token independently.
+		pr9, err := f.GetPR(ctx, "other/lib", 9)
+		if err != nil || pr9.Number != 9 {
+			t.Fatalf("GetPR(other/lib, 9) = (%+v, %v)", pr9, err)
+		}
+		// Returning to first owner hits cached token without re-exchanging or re-discovering.
+		if err := f.Health(ctx, "acme/api"); err != nil {
+			t.Fatalf("Health(acme/api): %v", err)
+		}
+		if instCalls.Load() != 2 || acmeTokCalls.Load() != 1 || otherTokCalls.Load() != 1 {
+			t.Fatalf("unexpected call counts: installations=%d acmeTok=%d otherTok=%d", instCalls.Load(), acmeTokCalls.Load(), otherTokCalls.Load())
+		}
+		if foreignCalls.Load() != 0 {
+			t.Fatalf("foreign Link URL was requested %d times", foreignCalls.Load())
+		}
+		// Unknown owner fails cleanly after checking installations (without hitting foreign link).
+		if _, err := f.GetPR(ctx, "org/missing", 1); err == nil {
+			t.Fatal("expected error for owner without installation")
+		}
+	})
+
+	t.Run("rotation_invalidates_discovered_installations_and_tokens", func(t *testing.T) {
+		key1, pkcs1PEM1, _ := generateAppKeys(t)
+		key2, _, pkcs8PEM2 := generateAppKeys(t)
+		tokV1 := syntheticInstToken("RotV1_111")
+		tokV2 := syntheticInstToken("RotV2_222")
+
+		var rotated atomic.Bool
+		var instCalls, tok101Calls, tok303Calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			now := time.Now()
+			pub := &key1.PublicKey
+			if rotated.Load() {
+				pub = &key2.PublicKey
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+				verifyAppJWT(t, r.Header.Get("Authorization"), pub, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				instCalls.Add(1)
+				id := 101
+				if rotated.Load() {
+					id = 303
+				}
+				_ = json.NewEncoder(w).Encode([]map[string]any{
+					{"id": id, "account": map[string]any{"login": "acme"}},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/101/access_tokens":
+				verifyAppJWT(t, r.Header.Get("Authorization"), pub, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				tok101Calls.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": tokV1, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/303/access_tokens":
+				verifyAppJWT(t, r.Header.Get("Authorization"), pub, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				tok303Calls.Add(1)
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": tokV2, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+			case r.URL.Path == "/repos/acme/api/pulls/7":
+				wantTok := tokV1
+				if rotated.Load() {
+					wantTok = tokV2
+				}
+				if r.Header.Get("Authorization") != "Bearer "+wantTok {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				_, _ = w.Write([]byte(`{"number":7,"title":"PR","body":"","draft":false,"updated_at":"2026-03-01T12:00:00Z","user":{"login":"alice","type":"User"},"head":{"sha":"0123456789abcdef0123456789abcdef01234567","ref":"f/7"},"base":{"ref":"main"},"labels":[],"assignees":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		st := newTestStore(t, "app-key", pkcs1PEM1)
+		f, err := github.New(model.AuthProfile{
+			Kind:             "github-app",
+			AppID:            42,
+			PrivateKeySecret: "app-key",
+			BaseURL:          srv.URL,
+		}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("github.New: %v", err)
+		}
+		if _, err := f.GetPR(ctx, "acme/api", 7); err != nil {
+			t.Fatalf("initial GetPR: %v", err)
+		}
+
+		// Rotate secret: cached installation IDs and tokens must invalidate immediately.
+		rotated.Store(true)
+		if err := st.Set(ctx, "app-key", []byte(pkcs8PEM2)); err != nil {
+			t.Fatalf("store.Set rotate: %v", err)
+		}
+		if _, err := f.GetPR(ctx, "acme/api", 7); err != nil {
+			t.Fatalf("post-rotation GetPR: %v", err)
+		}
+		if instCalls.Load() != 2 || tok101Calls.Load() != 1 || tok303Calls.Load() != 1 {
+			t.Fatalf("unexpected rotation counts: inst=%d tok101=%d tok303=%d", instCalls.Load(), tok101Calls.Load(), tok303Calls.Load())
+		}
+	})
+
+	t.Run("explicit_override_and_multi_profile_isolation", func(t *testing.T) {
+		key1, pkcs1PEM1, _ := generateAppKeys(t)
+		key2, _, pkcs8PEM2 := generateAppKeys(t)
+		tokAuto1 := syntheticInstToken("Auto1_101")
+		tokAuto2 := syntheticInstToken("Auto2_404")
+		tokPinned := syntheticInstToken("Pin_999")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/app":
+				auth := r.Header.Get("Authorization")
+				now := time.Now()
+				parts := strings.Split(strings.TrimPrefix(auth, "Bearer "), ".")
+				if len(parts) != 3 {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				pay, _ := base64.RawURLEncoding.DecodeString(parts[1])
+				if strings.Contains(string(pay), `"iss":"77"`) {
+					verifyAppJWT(t, auth, &key2.PublicKey, 77, now.Add(-5*time.Second), now.Add(5*time.Second))
+					_ = json.NewEncoder(w).Encode(map[string]any{"id": 77, "slug": "app-77"})
+					return
+				}
+				verifyAppJWT(t, auth, &key1.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "slug": "app-42"})
+			case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+				auth := r.Header.Get("Authorization")
+				now := time.Now()
+				// Check which app signed the JWT.
+				if strings.HasPrefix(auth, "Bearer ") {
+					// Distinguish app 42 vs app 77 by trying verification.
+					if err := func() error {
+						parts := strings.Split(strings.TrimPrefix(auth, "Bearer "), ".")
+						if len(parts) != 3 {
+							return errors.New("bad jwt")
+						}
+						pay, _ := base64.RawURLEncoding.DecodeString(parts[1])
+						if strings.Contains(string(pay), `"iss":"77"`) {
+							verifyAppJWT(t, auth, &key2.PublicKey, 77, now.Add(-5*time.Second), now.Add(5*time.Second))
+							_ = json.NewEncoder(w).Encode([]map[string]any{
+								{"id": 404, "account": map[string]any{"login": "acme"}},
+							})
+							return nil
+						}
+						verifyAppJWT(t, auth, &key1.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+						_ = json.NewEncoder(w).Encode([]map[string]any{
+							{"id": 101, "account": map[string]any{"login": "acme"}},
+						})
+						return nil
+					}(); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/101/access_tokens":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": tokAuto1, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/404/access_tokens":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": tokAuto2, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+			case r.Method == http.MethodPost && r.URL.Path == "/app/installations/999/access_tokens":
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{"token": tokPinned, "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+			case r.URL.Path == "/repos/acme/api":
+				_, _ = w.Write([]byte(`{"full_name":"acme/api"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		st := secret.NewMemoryStore()
+		if err := st.Set(ctx, "app-key-1", []byte(pkcs1PEM1)); err != nil {
+			t.Fatalf("set key1: %v", err)
+		}
+		if err := st.Set(ctx, "app-key-2", []byte(pkcs8PEM2)); err != nil {
+			t.Fatalf("set key2: %v", err)
+		}
+
+		fAuto1, err := github.New(model.AuthProfile{Kind: "github-app", AppID: 42, PrivateKeySecret: "app-key-1", BaseURL: srv.URL}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("new fAuto1: %v", err)
+		}
+		fAuto2, err := github.New(model.AuthProfile{Kind: "github-app", AppID: 77, PrivateKeySecret: "app-key-2", BaseURL: srv.URL}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("new fAuto2: %v", err)
+		}
+		fPinned, err := github.New(model.AuthProfile{Kind: "github-app", AppID: 42, InstallationID: 999, PrivateKeySecret: "app-key-1", BaseURL: srv.URL}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("new fPinned: %v", err)
+		}
+
+		if err := fAuto1.Health(ctx, "acme/api"); err != nil {
+			t.Fatalf("fAuto1.Health: %v", err)
+		}
+		if err := fAuto2.Health(ctx, "acme/api"); err != nil {
+			t.Fatalf("fAuto2.Health: %v", err)
+		}
+		// Pinned profile must still honor explicit installation_id=999 even without repo context.
+		if tok, err := fPinned.GitToken(ctx); err != nil || tok != tokPinned {
+			t.Fatalf("fPinned.GitToken = (%q, %v), want %q", tok, err, tokPinned)
+		}
+		if tok, err := fAuto1.GitToken(forge.WithRepo(ctx, "acme/api")); err != nil || tok != tokAuto1 {
+			t.Fatalf("fAuto1.GitToken(WithRepo) = (%q, %v), want %q", tok, err, tokAuto1)
+		}
+		if tok, err := fAuto2.GitToken(forge.WithRepo(ctx, "acme/api")); err != nil || tok != tokAuto2 {
+			t.Fatalf("fAuto2.GitToken(WithRepo) = (%q, %v), want %q", tok, err, tokAuto2)
+		}
+	})
+
+	t.Run("discovery_error_scrubs_jwt_and_private_key", func(t *testing.T) {
+		key, pkcs1PEM, _ := generateAppKeys(t)
+		var mu sync.Mutex
+		var capturedJWT string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/app":
+				now := time.Now()
+				jwtStr := verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				mu.Lock()
+				capturedJWT = jwtStr
+				mu.Unlock()
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "bad app jwt " + jwtStr + " " + pkcs1PEM})
+			case "/app/installations":
+				now := time.Now()
+				jwtStr := verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+				mu.Lock()
+				capturedJWT = jwtStr
+				mu.Unlock()
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]string{"message": "boom " + jwtStr + " " + pkcs1PEM})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		st := newTestStore(t, "app-key", pkcs1PEM)
+		f, err := github.New(model.AuthProfile{Kind: "github-app", AppID: 42, PrivateKeySecret: "app-key", BaseURL: srv.URL}, st, srv.Client())
+		if err != nil {
+			t.Fatalf("github.New: %v", err)
+		}
+
+		_, err = f.GetPR(ctx, "acme/api", 7)
+		mu.Lock()
+		jwt1 := capturedJWT
+		mu.Unlock()
+		assertAppErrorScrubbed(t, err, pkcs1PEM, jwt1)
+
+		err = f.Health(ctx, "")
+		mu.Lock()
+		jwt2 := capturedJWT
+		mu.Unlock()
+		assertAppErrorScrubbed(t, err, pkcs1PEM, jwt2)
 	})
 }
