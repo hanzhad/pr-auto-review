@@ -199,7 +199,7 @@ func TestReReviewPATSelfReviewLoopPreventionAndStates(t *testing.T) {
 
 	t.Run("pat_commented_triggers_re_review", func(t *testing.T) {
 		fg := newFakeForge(model.Identity{Login: "alice", IsApp: false})
-		fg.PRs = []model.PullRequest{{Number: 5, Author: "alice", HeadSHA: "sha1", HeadRef: "feat/pat", BaseRef: "main", UpdatedAt: t0}}
+		fg.PRs = []model.PullRequest{{Number: 5, Author: "alice", Assignees: []string{"alice"}, HeadSHA: "sha1", HeadRef: "feat/pat", BaseRef: "main", UpdatedAt: t0}}
 		fg.ReviewsByPR[5] = []model.Review{{
 			ID:          1,
 			Author:      "alice",
@@ -241,7 +241,7 @@ func TestReReviewPATSelfReviewLoopPreventionAndStates(t *testing.T) {
 
 	t.Run("ignores_automated_review_footer_comment", func(t *testing.T) {
 		fg := newFakeForge(model.Identity{Login: "alice", IsApp: false})
-		fg.PRs = []model.PullRequest{{Number: 5, Author: "alice", HeadSHA: "sha1", HeadRef: "feat/pat", BaseRef: "main", UpdatedAt: t0}}
+		fg.PRs = []model.PullRequest{{Number: 5, Author: "alice", Assignees: []string{"alice"}, HeadSHA: "sha1", HeadRef: "feat/pat", BaseRef: "main", UpdatedAt: t0}}
 		fg.ReviewsByPR[5] = []model.Review{{
 			ID:          1,
 			Author:      "alice",
