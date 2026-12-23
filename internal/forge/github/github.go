@@ -489,6 +489,7 @@ func (b *baseClient) AddCommentReaction(ctx context.Context, repo string, commen
 	if err != nil {
 		return err
 	}
+	ctx = forge.WithRepo(ctx, repo)
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/comments/%d/reactions", b.baseURL, repo, resource, commentID)
 	_, _, err = b.doJSON(ctx, http.MethodPost, endpoint, bytes.NewReader(payload), "", nil)
 	return err
