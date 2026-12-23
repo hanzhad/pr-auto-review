@@ -100,7 +100,6 @@ func (u *ContainerUpgrader) Execute(ctx context.Context, opts ContainerUpgradeOp
 		}
 	}
 	if cutErr != nil {
-		releaseHold()
 		return rollbackContainer(ctx, runner, res, info, cfg, backupName, stopped, renamed, cutErr)
 	}
 	if res.Mode != ModeDockerCompose {
