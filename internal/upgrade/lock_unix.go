@@ -29,7 +29,7 @@ func (l *fileLockLease) Release() error {
 }
 func (l *FileLock) Acquire(ctx context.Context) (LockLease, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, wrapErr(ErrNetwork, err.Error(), err)
+		return nil, err
 	}
 	if err := os.MkdirAll(filepath.Dir(l.path), 0o700); err != nil {
 		return nil, mapFSError(err, l.path)

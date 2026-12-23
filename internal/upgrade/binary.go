@@ -106,18 +106,18 @@ func (u *AtomicBinaryUpdater) fetchExpectedHash(ctx context.Context, rel Release
 	if resp.StatusCode != http.StatusOK {
 		return "", wrapErr(ErrNetwork, fmt.Sprintf("SHA256SUMS HTTP %d", resp.StatusCode), nil)
 	}
-	if u.Checksum == nil {
-		u.Checksum = &SHA256Verifier{}
+	verifier := u.Checksum
+	if verifier == nil {
+		verifier = &SHA256Verifier{}
 	}
-	m, err := u.Checksum.ParseManifest(io.LimitReader(resp.Body, 1<<20))
+	m, err := verifier.ParseManifest(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return "", wrapErr(ErrChecksumMismatch, err.Error(), err)
 	}
-	h, ok := m[rel.BinaryAsset.Name]
-	if !ok {
-		return "", wrapErr(ErrChecksumAssetNotFound, "SHA256SUMS missing "+rel.BinaryAsset.Name, nil)
+	if h, ok := m[rel.BinaryAsset.Name]; ok {
+		return strings.ToLower(h), nil
 	}
-	return strings.ToLower(h), nil
+	return "", wrapErr(ErrChecksumAssetNotFound, "SHA256SUMS missing "+rel.BinaryAsset.Name, nil)
 }
 func (u *AtomicBinaryUpdater) downloadAndHash(ctx context.Context, a AssetInfo, dst io.Writer) (string, error) {
 	resp, err := doHTTPGet(ctx, u.HTTPClient, u.Scrubber, a.DownloadURL, "")
