@@ -1235,3 +1235,64 @@ func TestGitHubAppInstallationDiscoveryAndCaching(t *testing.T) {
 		assertAppErrorScrubbed(t, err, pkcs1PEM, jwt2)
 	})
 }
+
+func TestAddCommentReactionGitHubAppAutoDiscovery(t *testing.T) {
+	key, pkcs1PEM, _ := generateAppKeys(t)
+	instTok := syntheticInstToken("ReactAuto1")
+	var instCalls, tokCalls, reactCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/app/installations":
+			now := time.Now()
+			verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+			instCalls.Add(1)
+			_, _ = w.Write([]byte(`[{"id":101,"account":{"login":"acme"}}]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/101/access_tokens":
+			now := time.Now()
+			verifyAppJWT(t, r.Header.Get("Authorization"), &key.PublicKey, 42, now.Add(-5*time.Second), now.Add(5*time.Second))
+			tokCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      instTok,
+				"expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/api/pulls/comments/21/reactions":
+			if r.Header.Get("Authorization") != "Bearer "+instTok {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			var payload struct {
+				Content string `json:"content"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode reaction payload: %v", err)
+			}
+			if payload.Content != "eyes" {
+				t.Errorf("payload.Content = %q, want %q", payload.Content, "eyes")
+			}
+			reactCalls.Add(1)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":1,"content":"eyes"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	st := newTestStore(t, "app-key", pkcs1PEM)
+	f, err := github.New(model.AuthProfile{
+		Kind: "github-app", AppID: 42, PrivateKeySecret: "app-key", BaseURL: srv.URL,
+	}, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+
+	if err := f.AddCommentReaction(context.Background(), "acme/api", 21, "eyes", true); err != nil {
+		t.Fatalf("AddCommentReaction(auto-discovery): %v", err)
+	}
+	if instCalls.Load() != 1 || tokCalls.Load() != 1 || reactCalls.Load() != 1 {
+		t.Fatalf("unexpected call counts: inst=%d tok=%d react=%d", instCalls.Load(), tokCalls.Load(), reactCalls.Load())
+	}
+}

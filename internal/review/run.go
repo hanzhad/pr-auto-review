@@ -28,6 +28,7 @@ var ErrMalformedVerdict = errors.New("malformed review verdict")
 type RunRequest struct {
 	Repo, CloneRoot, RemoteURL, MaterialRoot string
 	PR                                       int
+	ReReview                                 bool
 	Config                                   model.Config
 	Store                                    secret.Store
 	Forge                                    forge.Forge
@@ -76,7 +77,7 @@ func Run(ctx context.Context, req RunRequest) (RunResult, error) {
 	prep, err := Prepare(ctx, PrepareRequest{
 		Repo: req.Repo, CloneRoot: req.CloneRoot, RemoteURL: req.RemoteURL,
 		ModelOverride: modelOverride,
-		PR:            req.PR, Config: req.Config, Forge: req.Forge, Tracker: req.Tracker,
+		PR:            req.PR, ReReview: req.ReReview, Config: req.Config, Forge: req.Forge, Tracker: req.Tracker,
 	})
 	if err != nil {
 		return RunResult{}, scrubWrap(sc, err)

@@ -26,6 +26,7 @@ type PrepareRequest struct {
 	Repo, CloneRoot, RemoteURL string
 	ModelOverride              string
 	PR                         int
+	ReReview                   bool
 	Config                     model.Config
 	Forge                      forge.Forge
 	Tracker                    tracker.Tracker
@@ -129,7 +130,7 @@ func Prepare(ctx context.Context, req PrepareRequest) (PreparedReview, error) {
 		return scrub(err)
 	}
 	ci, _ := req.Forge.GetCIStatus(ctx, req.Repo, prObj.HeadSHA)
-	pOpts := prompt.Options{Sentinel: prompt.Sentinel, PR: strconv.Itoa(req.PR), DiffPath: ".auto-review-diff.patch", MetaPath: ".auto-review-pr.md", ReadingPlan: needPlan, ReadingOver: overBudget}
+	pOpts := prompt.Options{Sentinel: prompt.Sentinel, PR: strconv.Itoa(req.PR), DiffPath: ".auto-review-diff.patch", MetaPath: ".auto-review-pr.md", ReadingPlan: needPlan, ReadingOver: overBudget, ReReview: req.ReReview}
 	if history != "" {
 		pOpts.HistoryPath = ".auto-review-history.md"
 	}
@@ -194,7 +195,18 @@ func collectHistory(ctx context.Context, fg forge.Forge, repo string, pr int) (s
 		}
 	}
 	for _, c := range append(rc, ic...) {
-		all = append(all, hEntry{c.CreatedAt, strings.TrimSuffix(fmt.Sprintf("comment by %s, on %s", c.Author, c.Path), ", on "), c.Body})
+		header := fmt.Sprintf("comment by %s", c.Author)
+		if c.Path != "" {
+			loc := c.Path
+			if c.Line > 0 {
+				loc = fmt.Sprintf("%s:%d", c.Path, c.Line)
+			}
+			header = fmt.Sprintf("comment #%d by %s, on %s", c.ID, c.Author, loc)
+			if c.InReplyToID > 0 {
+				header += fmt.Sprintf(", reply to #%d", c.InReplyToID)
+			}
+		}
+		all = append(all, hEntry{c.CreatedAt, header, c.Body})
 	}
 	sort.SliceStable(all, func(i, j int) bool { return all[i].when.Before(all[j].when) })
 	total, keep := 0, 0

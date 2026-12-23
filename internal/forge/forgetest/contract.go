@@ -140,6 +140,8 @@ func (s *FixtureServer) serve(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, jmap{"ok": true})
 	case sub == "check-runs" && r.Method == http.MethodPost:
 		writeJSON(w, 201, jmap{"id": 1})
+	case (strings.HasPrefix(sub, "pulls/comments/") || strings.HasPrefix(sub, "issues/comments/")) && strings.HasSuffix(sub, "/reactions") && r.Method == http.MethodPost:
+		writeJSON(w, 201, jmap{"id": 1, "content": "eyes"})
 	case strings.HasPrefix(sub, "git/commits/"):
 		sha := strings.TrimPrefix(sub, "git/commits/")
 		writeJSON(w, 200, jmap{"sha": sha, "tree": jmap{"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})
@@ -269,6 +271,8 @@ func RunContract(t *testing.T, cfg ContractConfig) {
 	rc, err2 := fg.ListReviewComments(ctx, "acme/api", 7)
 	ic, err3 := fg.ListIssueComments(ctx, "acme/api", 7)
 	chk(t, err == nil && err2 == nil && err3 == nil && len(revs) == 2 && revs[1].State == "APPROVED" && len(rc) == 2 && rc[0].Path == "a.go" && len(ic) == 2 && ic[1].Body == "ic2", "reviews/comments failed")
+	chk(t, fg.AddCommentReaction(ctx, "acme/api", 11, "eyes", true) == nil, "AddCommentReaction(review) failed")
+	chk(t, fg.AddCommentReaction(ctx, "acme/api", 21, "eyes", false) == nil, "AddCommentReaction(issue) failed")
 	res, err := fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{CommitID: "sha7", Body: "ok", Verdict: model.Verdict{Kind: model.VerdictClean}, PRAuthor: "dev"})
 	chk(t, err == nil && res.EventPosted == "APPROVE" && res.InlineCount == 0 && !res.FallbackUsed, "SubmitReview=(%+v,%v)", res, err)
 	inlRes, err := fg.SubmitReview(ctx, "acme/api", 7, forge.SubmitReviewRequest{

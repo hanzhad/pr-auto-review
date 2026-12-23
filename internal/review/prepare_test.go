@@ -124,7 +124,7 @@ func newReviewMockServer(t *testing.T, tok, headSHA string, withHistory *atomic.
 				_, _ = w.Write([]byte(`[]`))
 				return
 			}
-			_, _ = w.Write([]byte(`[{"id":2,"user":{"login":"alice"},"path":"src/app.go","body":"inline note","created_at":"2026-03-01T10:30:00Z"}]`))
+			_, _ = w.Write([]byte(`[{"id":2,"user":{"login":"alice"},"path":"src/app.go","line":42,"in_reply_to_id":1,"author_association":"OWNER","body":"inline note","created_at":"2026-03-01T10:30:00Z"}]`))
 		case "/repos/acme/api/issues/7/comments":
 			if failIssueComments.Load() {
 				w.WriteHeader(http.StatusInternalServerError)
@@ -306,6 +306,77 @@ func TestPrepareEndToEndAndCleanup(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Join(prep.RepoDir, ".git", "worktrees")); err == nil && len(entries) != 0 {
 		t.Fatalf("Prepare leaked worktree on failure: %v", entries)
+	}
+}
+
+func TestPrepareReReviewAndHistoryCommentMetadata(t *testing.T) {
+	bareDir, headSHA := initReviewBareFixture(t)
+	tok := "gh" + "p_" + strings.Repeat("ReRevPrep7", 4)
+	var withHistory, failComments atomic.Bool
+	withHistory.Store(true)
+	srv := newReviewMockServer(t, tok, headSHA, &withHistory, &failComments)
+
+	st := secret.NewMemoryStore()
+	if err := st.Set(context.Background(), "gh-pat", []byte(tok)); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	prof := model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}
+	fg, err := github.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+	tr, err := githubissues.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("githubissues.New: %v", err)
+	}
+
+	cloneRoot := filepath.Join(t.TempDir(), "clones")
+	cfg := model.Config{
+		Version: 2,
+		Defaults: model.DefaultsConfig{
+			Model:         "sonnet",
+			SmallModel:    "haiku",
+			SmallUnder:    500,
+			PlanOver:      1500,
+			PlanOverFiles: 40,
+			ReadBudget:    150000,
+			Timeout:       "600s",
+		},
+	}
+
+	prepNormal, err := review.Prepare(context.Background(), review.PrepareRequest{
+		Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir,
+		Config: cfg, Forge: fg, Tracker: tr,
+	})
+	if err != nil {
+		t.Fatalf("review.Prepare(normal): %v", err)
+	}
+	defer func() { _ = prepNormal.Cleanup() }()
+
+	// Inline review comment header must include #ID, :Line, and reply to #InReplyToID.
+	for _, want := range []string{"#2", "src/app.go:42", "reply to #1"} {
+		if !strings.Contains(prepNormal.History, want) {
+			t.Fatalf("History missing %q:\n%s", want, prepNormal.History)
+		}
+	}
+
+	prepReReview, err := review.Prepare(context.Background(), review.PrepareRequest{
+		Repo: "acme/api", PR: 7, CloneRoot: cloneRoot, RemoteURL: bareDir,
+		Config: cfg, Forge: fg, Tracker: tr, ReReview: true,
+	})
+	if err != nil {
+		t.Fatalf("review.Prepare(ReReview=true): %v", err)
+	}
+	defer func() { _ = prepReReview.Cleanup() }()
+
+	if prepReReview.Guidance == prepNormal.Guidance {
+		t.Fatal("Prepare(ReReview=true) did not include dispute-verification guidance in Guidance")
+	}
+	added := strings.ToLower(strings.TrimPrefix(prepReReview.Guidance, prepNormal.Guidance))
+	for _, want := range []string{"disput", "verify", "code"} {
+		if !strings.Contains(added, want) {
+			t.Fatalf("Prepare(ReReview=true) guidance missing %q:\n%s", want, added)
+		}
 	}
 }
 

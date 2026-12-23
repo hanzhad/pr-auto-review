@@ -36,6 +36,7 @@ type Forge interface {
 	ListReviews(ctx context.Context, repo string, pr int) ([]model.Review, error)
 	ListReviewComments(ctx context.Context, repo string, pr int) ([]model.Comment, error)
 	ListIssueComments(ctx context.Context, repo string, pr int) ([]model.Comment, error)
+	AddCommentReaction(ctx context.Context, repo string, commentID int64, reaction string, isReviewComment bool) error
 	SubmitReview(ctx context.Context, repo string, pr int, req SubmitReviewRequest) (SubmitReviewResult, error)
 	PublishCheckRun(ctx context.Context, repo string, req CheckRunRequest) error
 	ListOpenPRs(ctx context.Context, repo string, opts ListOptions, etag string) (PRListResult, error)

@@ -13,30 +13,38 @@ import (
 	"github.com/hanzhad/pr-auto-review/internal/model"
 )
 
+// RecordedReaction records a comment reaction posted to FakeForge.
+type RecordedReaction struct {
+	IsReviewComment bool
+	CommentID       int64
+	Reaction        string
+}
+
 // FakeForge implements forge.Forge in memory for unit and daemon tests.
 type FakeForge struct {
-	Mu                                             sync.Mutex
-	Identity                                       model.Identity
-	Token, ETag, LastIfNoneMatch                   string
-	NotModified, LastWas304                        bool
-	RateLimit                                      model.RateLimitInfo
-	DefaultCI                                      model.CIState
-	PR                                             model.PullRequest
-	PRs                                            []model.PullRequest
-	Secrets                                        []string
-	CIBySHA                                        map[string]model.CIStatus
-	ReviewsByPR                                    map[int][]model.Review
-	ReviewCommsByPR, IssueCommsByPR                map[int][]model.Comment
-	BaseMerges                                     map[string]bool
-	CommitTrees, CompareDiffs                      map[string]string
-	Err, ListErr, HealthErr, SubmitErr, CheckErr   error
-	ListCalls, GetPRCalls, SubmitCalls, CheckCalls int
-	GetPRCallsByPR, ListReviewCalls                map[int]int
-	GetCICalls                                     map[string]int
-	LastListOpts                                   forge.ListOptions
-	OnListOpen, OnGetPR                            func()
-	Submitted                                      []forge.SubmitReviewRequest
-	CheckRuns                                      []forge.CheckRunRequest
+	Mu                                                       sync.Mutex
+	Identity                                                 model.Identity
+	Token, ETag, LastIfNoneMatch                             string
+	NotModified, LastWas304                                  bool
+	RateLimit                                                model.RateLimitInfo
+	DefaultCI                                                model.CIState
+	PR                                                       model.PullRequest
+	PRs                                                      []model.PullRequest
+	Secrets                                                  []string
+	CIBySHA                                                  map[string]model.CIStatus
+	ReviewsByPR                                              map[int][]model.Review
+	ReviewCommsByPR, IssueCommsByPR                          map[int][]model.Comment
+	BaseMerges                                               map[string]bool
+	CommitTrees, CompareDiffs                                map[string]string
+	Err, ListErr, HealthErr, SubmitErr, CheckErr, ReactionErr error
+	ListCalls, GetPRCalls, SubmitCalls, CheckCalls           int
+	GetPRCallsByPR, ListReviewCalls                          map[int]int
+	GetCICalls                                               map[string]int
+	LastListOpts                                             forge.ListOptions
+	OnListOpen, OnGetPR                                      func()
+	Submitted                                                []forge.SubmitReviewRequest
+	CheckRuns                                                []forge.CheckRunRequest
+	Reactions                                                []RecordedReaction
 }
 
 // NewFakeForge returns a FakeForge initialized with default maps and token.
@@ -154,6 +162,27 @@ func (f *FakeForge) ListReviewComments(_ context.Context, repo string, pr int) (
 
 func (f *FakeForge) ListIssueComments(_ context.Context, repo string, pr int) ([]model.Comment, error) {
 	return withRepo(f, repo, func() ([]model.Comment, error) { return slices.Clone(f.IssueCommsByPR[pr]), f.Err })
+}
+
+func (f *FakeForge) AddCommentReaction(_ context.Context, repo string, commentID int64, reaction string, isReviewComment bool) error {
+	_, err := withRepo(f, repo, func() (int, error) {
+		if commentID <= 0 {
+			return 0, fmt.Errorf("invalid comment ID %d", commentID)
+		}
+		if strings.TrimSpace(reaction) == "" {
+			return 0, fmt.Errorf("reaction is empty")
+		}
+		if err := cmp.Or(f.ReactionErr, f.Err); err != nil {
+			return 0, err
+		}
+		f.Reactions = append(f.Reactions, RecordedReaction{
+			IsReviewComment: isReviewComment,
+			CommentID:       commentID,
+			Reaction:        reaction,
+		})
+		return 0, nil
+	})
+	return err
 }
 
 func (f *FakeForge) SubmitReview(_ context.Context, repo string, _ int, req forge.SubmitReviewRequest) (forge.SubmitReviewResult, error) {

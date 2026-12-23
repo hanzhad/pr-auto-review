@@ -2,6 +2,7 @@ package github_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -161,5 +162,155 @@ func TestListCommentsValidationAndTokenScrubbing(t *testing.T) {
 		t.Fatal("ListIssueComments expected HTTP 500 error")
 	} else if strings.Contains(err.Error(), tok) {
 		t.Fatalf("ListIssueComments error leaked token: %v", err)
+	}
+}
+
+func TestListCommentsMetadataFields(t *testing.T) {
+	ctx := context.Background()
+	tok := syntheticPAT("CmtMeta99")
+	t1 := "2026-03-01T10:00:00Z"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/repos/acme/api/pulls/7/comments":
+			_, _ = w.Write([]byte(fmt.Sprintf(`[
+				{"id":21,"user":{"login":"alice"},"path":"src/a.go","line":42,"original_line":30,"in_reply_to_id":10,"author_association":"OWNER","body":"reply with line","created_at":%q},
+				{"id":22,"user":{"login":"bob"},"path":"src/b.go","line":0,"original_line":18,"in_reply_to_id":11,"author_association":"COLLABORATOR","body":"fallback to original_line","created_at":%q},
+				{"id":23,"user":{"login":"carol"},"path":"src/c.go","original_line":7,"author_association":"MEMBER","body":"absent line falls back","created_at":%q}
+			]`, t1, t1, t1)))
+			return
+		case "/repos/acme/api/issues/7/comments":
+			_, _ = w.Write([]byte(fmt.Sprintf(`[
+				{"id":31,"user":{"login":"alice"},"author_association":"OWNER","body":"/re-review","created_at":%q}
+			]`, t1)))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	st := newTestStore(t, "gh-pat", tok)
+	f, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+
+	rc, err := f.ListReviewComments(ctx, "acme/api", 7)
+	if err != nil {
+		t.Fatalf("ListReviewComments: %v", err)
+	}
+	if len(rc) != 3 {
+		t.Fatalf("len(rc) = %d, want 3", len(rc))
+	}
+	if rc[0].InReplyToID != 10 || rc[0].Line != 42 || rc[0].AuthorAssociation != "OWNER" {
+		t.Fatalf("rc[0] metadata mismatch: %+v", rc[0])
+	}
+	if rc[1].InReplyToID != 11 || rc[1].Line != 18 || rc[1].AuthorAssociation != "COLLABORATOR" {
+		t.Fatalf("rc[1] original_line fallback mismatch: %+v", rc[1])
+	}
+	if rc[2].InReplyToID != 0 || rc[2].Line != 7 || rc[2].AuthorAssociation != "MEMBER" {
+		t.Fatalf("rc[2] absent line fallback mismatch: %+v", rc[2])
+	}
+
+	ic, err := f.ListIssueComments(ctx, "acme/api", 7)
+	if err != nil {
+		t.Fatalf("ListIssueComments: %v", err)
+	}
+	if len(ic) != 1 || ic[0].AuthorAssociation != "OWNER" {
+		t.Fatalf("unexpected issue comment metadata: %+v", ic)
+	}
+}
+
+func TestAddCommentReactionEndpointsValidationAndScrubbing(t *testing.T) {
+	ctx := context.Background()
+	tok := syntheticPAT("ReactTok55")
+	var hits atomic.Int32
+	var gotPaths []string
+	var failErr atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if failErr.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprintf(w, `{"message":"denied bearer %s"}`, tok)
+			return
+		}
+		if r.Method != http.MethodPost {
+			t.Errorf("method = %s, want POST", r.Method)
+		}
+		var payload struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode reaction payload: %v", err)
+		}
+		if payload.Content != "eyes" {
+			t.Errorf("payload.Content = %q, want %q", payload.Content, "eyes")
+		}
+		gotPaths = append(gotPaths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":1,"content":"eyes"}`))
+	}))
+	defer srv.Close()
+
+	st := newTestStore(t, "gh-pat", tok)
+	f, err := github.New(model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+
+	// Validation must fail before hitting HTTP.
+	badCases := []struct {
+		repo     string
+		id       int64
+		reaction string
+		isReview bool
+	}{
+		{"badslug", 21, "eyes", true},
+		{"acme/api?x=1", 21, "eyes", false},
+		{"acme/api", 0, "eyes", true},
+		{"acme/api", -5, "eyes", false},
+		{"acme/api", 21, "", true},
+		{"acme/api", 21, "   ", false},
+	}
+	for _, bc := range badCases {
+		if err := f.AddCommentReaction(ctx, bc.repo, bc.id, bc.reaction, bc.isReview); err == nil {
+			t.Fatalf("AddCommentReaction(%q, %d, %q, %v) expected validation error", bc.repo, bc.id, bc.reaction, bc.isReview)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("validation hit HTTP server %d times", hits.Load())
+	}
+
+	if err := f.AddCommentReaction(ctx, "acme/api", 21, "eyes", true); err != nil {
+		t.Fatalf("AddCommentReaction review comment: %v", err)
+	}
+	if err := f.AddCommentReaction(ctx, "acme/api", 31, "eyes", false); err != nil {
+		t.Fatalf("AddCommentReaction issue comment: %v", err)
+	}
+	if len(gotPaths) != 2 ||
+		gotPaths[0] != "/repos/acme/api/pulls/comments/21/reactions" ||
+		gotPaths[1] != "/repos/acme/api/issues/comments/31/reactions" {
+		t.Fatalf("unexpected reaction paths: %v", gotPaths)
+	}
+
+	failErr.Store(true)
+	err = f.AddCommentReaction(ctx, "acme/api", 21, "eyes", true)
+	if err == nil {
+		t.Fatal("expected HTTP 403 error from AddCommentReaction")
+	}
+	if strings.Contains(err.Error(), tok) {
+		t.Fatalf("AddCommentReaction error leaked token: %v", err)
 	}
 }

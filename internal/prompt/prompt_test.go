@@ -176,6 +176,72 @@ func TestRenderPromptDirOverride(t *testing.T) {
 	}
 }
 
+func TestRenderReReviewGuidance(t *testing.T) {
+	baseOpts := prompt.Options{
+		DiffPath:    "/tmp/pr.diff",
+		MetaPath:    "/tmp/pr.md",
+		HistoryPath: ".auto-review-history.md",
+		ReReview:    false,
+	}
+	withoutReReview, err := prompt.RenderGuidance(baseOpts)
+	if err != nil {
+		t.Fatalf("RenderGuidance(ReReview=false): %v", err)
+	}
+
+	reReviewOpts := baseOpts
+	reReviewOpts.ReReview = true
+	withReReview, err := prompt.RenderGuidance(reReviewOpts)
+	if err != nil {
+		t.Fatalf("RenderGuidance(ReReview=true): %v", err)
+	}
+
+	if withReReview == withoutReReview {
+		t.Fatal("RenderGuidance(ReReview=true) did not add re-review dispute-verification guidance")
+	}
+	if !strings.Contains(withReReview, withoutReReview) {
+		t.Fatal("RenderGuidance(ReReview=true) did not preserve base guidance content")
+	}
+	added := strings.ToLower(strings.TrimPrefix(withReReview, withoutReReview))
+	for _, want := range []string{"disput", "verify", "code"} {
+		if !strings.Contains(added, want) {
+			t.Errorf("re-review guidance missing %q:\n%s", want, added)
+		}
+	}
+	if strings.Contains(strings.ToLower(withoutReReview), "disput") {
+		t.Errorf("RenderGuidance(ReReview=false) unexpectedly included dispute guidance:\n%s", withoutReReview)
+	}
+
+	// Verify AUTO_REVIEW_PROMPT_DIR override loads rereview.md only when ReReview is true.
+	dir := t.TempDir()
+	files := map[string]string{
+		"guidance.md": "BASE {{sentinel}}\n",
+		"reading.md":  "READ\n",
+		"history.md":  "HIST {{history}}\n",
+		"rereview.md": "DISPUTE CHECK {{history}}\n",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	t.Setenv("AUTO_REVIEW_PROMPT_DIR", dir)
+
+	overrideOff, err := prompt.RenderGuidance(baseOpts)
+	if err != nil {
+		t.Fatalf("RenderGuidance override off: %v", err)
+	}
+	if strings.Contains(overrideOff, "DISPUTE CHECK") {
+		t.Fatalf("override off included rereview.md: %q", overrideOff)
+	}
+	overrideOn, err := prompt.RenderGuidance(reReviewOpts)
+	if err != nil {
+		t.Fatalf("RenderGuidance override on: %v", err)
+	}
+	if !strings.Contains(overrideOn, "DISPUTE CHECK .auto-review-history.md") {
+		t.Fatalf("override on missing rereview.md output: %q", overrideOn)
+	}
+}
+
 func firstDiffContext(want, got string) string {
 	wantLines := strings.Split(want, "\n")
 	gotLines := strings.Split(got, "\n")
