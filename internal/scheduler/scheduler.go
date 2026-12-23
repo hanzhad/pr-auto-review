@@ -65,6 +65,8 @@ type reviewMatch struct {
 	latestExactAt    time.Time
 	latestDismissed  bool
 	lastSHA          string
+	lastState        string
+	lastAt           time.Time
 }
 type reviewJob struct {
 	r        model.RepoConfig
@@ -340,13 +342,20 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			rc.prCache[pr.Number] = cached
 		}
 		rm := classifyReviews(revs, id.Login, pr.HeadSHA)
-		if !sameSnap && rm.exactMatch && rm.exactCount <= maxReReviewsPerSHA && !strings.EqualFold(rm.latestExactState, "APPROVED") {
+		fetchReReview := func(since time.Time) (*reReviewTrigger, error) {
 			rcList, rcErr := fg.ListReviewComments(ctx, r.Repo, pr.Number)
 			icList, icErr := fg.ListIssueComments(ctx, r.Repo, pr.Number)
-			if err := cmp.Or(rcErr, icErr); err != nil {
-				return nil, &res.RateLimit, err
+			if tErr := cmp.Or(rcErr, icErr); tErr != nil {
+				return nil, tErr
 			}
-			cached.reReview = findReReviewTrigger(rcList, icList, rm.latestExactAt, id)
+			return findReReviewTrigger(rcList, icList, since, id), nil
+		}
+		if !sameSnap && rm.exactMatch && rm.exactCount <= maxReReviewsPerSHA && !strings.EqualFold(rm.latestExactState, "APPROVED") {
+			trig, tErr := fetchReReview(rm.latestExactAt)
+			if tErr != nil {
+				return nil, &res.RateLimit, tErr
+			}
+			cached.reReview = trig
 			rc.prCache[pr.Number] = cached
 		}
 		var pendingReReview *reReviewTrigger
@@ -359,15 +368,39 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 				continue
 			}
 			pendingReReview = cached.reReview
+		} else {
+			pendingReReview = cached.reReview
 		}
 		if pendingReReview == nil && !rm.latestDismissed && !retargeted && rm.lastSHA != "" && skipByTreeOrPatchID(ctx, fg, r.Repo, pr, rm.lastSHA) {
-			cached.skipDecided = true
-			rc.prCache[pr.Number] = cached
-			continue
+			if !sameSnap && !strings.EqualFold(rm.lastState, "APPROVED") {
+				trig, tErr := fetchReReview(rm.lastAt)
+				if tErr != nil {
+					return nil, &res.RateLimit, tErr
+				}
+				cached.reReview = trig
+				rc.prCache[pr.Number] = cached
+				pendingReReview = trig
+			}
+			if pendingReReview == nil {
+				cached.skipDecided = true
+				rc.prCache[pr.Number] = cached
+				continue
+			}
 		}
 		if pendingReReview == nil && !retargeted && rm.lastSHA != "" {
 			if ok, err := fg.OnlyBaseMergesSince(ctx, r.Repo, pr.BaseRef, rm.lastSHA, pr.HeadSHA); err == nil && ok {
-				continue
+				if !sameSnap && !strings.EqualFold(rm.lastState, "APPROVED") {
+					trig, tErr := fetchReReview(rm.lastAt)
+					if tErr != nil {
+						return nil, &res.RateLimit, tErr
+					}
+					cached.reReview = trig
+					rc.prCache[pr.Number] = cached
+					pendingReReview = trig
+				}
+				if pendingReReview == nil {
+					continue
+				}
 			}
 		}
 		ci, err := fg.GetCIStatus(ctx, r.Repo, pr.HeadSHA)
@@ -534,10 +567,14 @@ func classifyReviews(reviews []model.Review, login, headSHA string) reviewMatch 
 			}
 			out.exactMatch = true
 			out.lastSHA = sha
+			out.lastState = out.latestExactState
+			out.lastAt = out.latestExactAt
 			continue
 		}
-		if out.lastSHA == "" && sha != "" {
+		if sha != "" && (out.lastSHA == "" || rv.SubmittedAt.After(out.lastAt)) {
 			out.lastSHA = sha
+			out.lastState = rv.State
+			out.lastAt = rv.SubmittedAt
 		}
 	}
 	return out
