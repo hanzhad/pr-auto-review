@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"cmp"
 	"regexp"
 	"strings"
 	"time"
@@ -103,4 +104,57 @@ func findReReviewTrigger(reviewComments, issueComments []model.Comment, latestEx
 	consider(reviewComments, true)
 	consider(issueComments, false)
 	return best
+}
+
+func effectiveCIState(ci model.CIStatus, checkRunName string, id model.Identity) model.CIState {
+	if len(ci.Items) == 0 {
+		return ci.State
+	}
+	ignoredAny := false
+	var pending, failed bool
+	for _, item := range ci.Items {
+		if isOwnCheckRun(item, checkRunName, id) {
+			ignoredAny = true
+			continue
+		}
+		if item.Kind == "commit_status" {
+			pending = pending || item.Status == "pending"
+			failed = failed || item.Status == "failure" || item.Status == "error"
+		} else {
+			pending = pending || item.Status != "completed"
+			failed = failed || (item.Status == "completed" && isFailedCIConclusion(item.Conclusion))
+		}
+	}
+	if !ignoredAny {
+		return ci.State
+	}
+	if pending {
+		return model.CIPending
+	}
+	if failed {
+		return model.CIFailed
+	}
+	return model.CISettled
+}
+
+func isOwnCheckRun(item model.CICheckItem, checkRunName string, id model.Identity) bool {
+	ownName := cmp.Or(strings.TrimSpace(checkRunName), "auto-review")
+	if !strings.EqualFold(strings.TrimSpace(item.Name), ownName) {
+		return false
+	}
+	switch item.Kind {
+	case "check_run":
+		if item.AppSlug != "" {
+			return id.AppSlug != "" && strings.EqualFold(item.AppSlug, id.AppSlug)
+		}
+		return true
+	case "":
+		return item.AppSlug == ""
+	default:
+		return false
+	}
+}
+
+func isFailedCIConclusion(c string) bool {
+	return c == "failure" || c == "timed_out" || c == "cancelled" || c == "action_required" || c == "startup_failure"
 }
