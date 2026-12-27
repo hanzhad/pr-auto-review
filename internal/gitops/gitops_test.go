@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -227,6 +228,77 @@ func TestDefaultAndEnsureCloneRoot(t *testing.T) {
 	}
 	if _, err := gitops.EnsureCloneRoot(fileRoot); err == nil {
 		t.Fatalf("expected EnsureCloneRoot to reject regular file %q", fileRoot)
+	}
+}
+
+func TestEnsureWorktreeRoot(t *testing.T) {
+	cloneRoot := filepath.Join(t.TempDir(), "clones")
+	want := filepath.Clean(filepath.Join(cloneRoot, ".worktrees"))
+
+	// Creates <cloneRoot>/.worktrees with 0700 mode and returns its cleaned path.
+	got, err := gitops.EnsureWorktreeRoot(cloneRoot + string(os.PathSeparator))
+	if err != nil {
+		t.Fatalf("EnsureWorktreeRoot create failed: %v", err)
+	}
+	if got != want {
+		t.Fatalf("EnsureWorktreeRoot = %q, want %q", got, want)
+	}
+	info, err := os.Lstat(got)
+	if err != nil {
+		t.Fatalf("Lstat worktree root: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		t.Fatalf("unexpected worktree root type/mode: %v", info.Mode())
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("worktree root perm = %o, want 0700", info.Mode().Perm())
+	}
+
+	// Succeeds idempotently on an existing directory and tightens overly broad permissions.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(got, 0o755); err != nil {
+			t.Fatalf("Chmod worktree root 0755: %v", err)
+		}
+	}
+	gotAgain, err := gitops.EnsureWorktreeRoot(cloneRoot)
+	if err != nil {
+		t.Fatalf("EnsureWorktreeRoot idempotent call failed: %v", err)
+	}
+	if gotAgain != want {
+		t.Fatalf("EnsureWorktreeRoot idempotent = %q, want %q", gotAgain, want)
+	}
+	if runtime.GOOS != "windows" {
+		info, err = os.Lstat(gotAgain)
+		if err != nil || info.Mode().Perm() != 0o700 {
+			t.Fatalf("expected tightened 0700 perms on worktree root, got %v (err=%v)", info.Mode().Perm(), err)
+		}
+	}
+
+	// Rejects a symlink at <cloneRoot>/.worktrees.
+	symlinkCloneRoot := filepath.Join(t.TempDir(), "symlink-clones")
+	if err := os.MkdirAll(symlinkCloneRoot, 0o700); err != nil {
+		t.Fatalf("MkdirAll symlinkCloneRoot: %v", err)
+	}
+	target := t.TempDir()
+	symlinkWT := filepath.Join(symlinkCloneRoot, ".worktrees")
+	if err := os.Symlink(target, symlinkWT); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := gitops.EnsureWorktreeRoot(symlinkCloneRoot); err == nil {
+		t.Fatalf("expected EnsureWorktreeRoot to reject symlink %q", symlinkWT)
+	}
+
+	// Rejects a regular file at <cloneRoot>/.worktrees.
+	fileCloneRoot := filepath.Join(t.TempDir(), "file-clones")
+	if err := os.MkdirAll(fileCloneRoot, 0o700); err != nil {
+		t.Fatalf("MkdirAll fileCloneRoot: %v", err)
+	}
+	fileWT := filepath.Join(fileCloneRoot, ".worktrees")
+	if err := os.WriteFile(fileWT, []byte("not-a-dir"), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := gitops.EnsureWorktreeRoot(fileCloneRoot); err == nil {
+		t.Fatalf("expected EnsureWorktreeRoot to reject regular file %q", fileWT)
 	}
 }
 

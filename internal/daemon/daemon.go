@@ -282,7 +282,7 @@ func (d *Daemon) interval() time.Duration {
 }
 
 func (d *Daemon) pruneOrphans(ctx context.Context) {
-	for _, pat := range []string{filepath.Join(d.opts.RuntimeDir, "material", "*"), filepath.Join(d.opts.RuntimeDir, "worktree", "*"), filepath.Join(d.opts.MaterialRoot, "auto-review-material.*")} {
+	for _, pat := range []string{filepath.Join(d.opts.RuntimeDir, "material", "*"), filepath.Join(d.opts.RuntimeDir, "worktree", "*"), filepath.Join(d.opts.MaterialRoot, "auto-review-material.*"), filepath.Join(d.opts.CloneRoot, ".worktrees", "auto-review-wt-*")} {
 		if info, err := os.Lstat(filepath.Dir(pat)); err == nil && info.Mode()&os.ModeSymlink == 0 && info.IsDir() {
 			ms, _ := filepath.Glob(pat)
 			for _, m := range ms {
@@ -292,6 +292,9 @@ func (d *Daemon) pruneOrphans(ctx context.Context) {
 	}
 	repos, _ := filepath.Glob(filepath.Join(d.opts.CloneRoot, "*", "*"))
 	for _, r := range repos {
+		if filepath.Base(filepath.Dir(r)) == ".worktrees" {
+			continue
+		}
 		if info, err := os.Lstat(r); err == nil && info.IsDir() {
 			_ = gitops.WorktreePrune(ctx, r)
 		}

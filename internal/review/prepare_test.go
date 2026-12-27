@@ -459,3 +459,72 @@ func TestPrepareGitHubAppAutoDiscovery(t *testing.T) {
 		t.Fatalf("unexpected Prepare auto-discovery result: fetched=%d instCalls=%d tokCalls=%d", prep.Briefing.Fetched, instCalls.Load(), tokCalls.Load())
 	}
 }
+
+func TestPrepareWorktreeUnderCloneRoot(t *testing.T) {
+	isolatedTmp := t.TempDir()
+	t.Setenv("TMPDIR", isolatedTmp)
+
+	bareDir, headSHA := initReviewBareFixture(t)
+	tok := "gh" + "p_" + strings.Repeat("WtRootTest", 4)
+	var withHistory, failComments atomic.Bool
+	srv := newReviewMockServer(t, tok, headSHA, &withHistory, &failComments)
+
+	st := secret.NewMemoryStore()
+	if err := st.Set(context.Background(), "gh-pat", []byte(tok)); err != nil {
+		t.Fatalf("store.Set: %v", err)
+	}
+	prof := model.AuthProfile{Kind: "github-pat", TokenSecret: "gh-pat", BaseURL: srv.URL}
+	fg, err := github.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("github.New: %v", err)
+	}
+	tr, err := githubissues.New(prof, st, srv.Client())
+	if err != nil {
+		t.Fatalf("githubissues.New: %v", err)
+	}
+
+	cloneRoot := filepath.Join(t.TempDir(), "clones")
+	prep, err := review.Prepare(context.Background(), review.PrepareRequest{
+		Repo:      "acme/api",
+		PR:        7,
+		CloneRoot: cloneRoot,
+		RemoteURL: bareDir,
+		Config:    model.Config{Version: 2},
+		Forge:     fg,
+		Tracker:   tr,
+	})
+	if err != nil {
+		t.Fatalf("review.Prepare: %v", err)
+	}
+
+	wtRoot := filepath.Join(cloneRoot, ".worktrees")
+	relWT, err := filepath.Rel(wtRoot, prep.WorktreeDir)
+	if err != nil || relWT == "." || relWT == ".." || strings.HasPrefix(relWT, ".."+string(os.PathSeparator)) {
+		_ = prep.Cleanup()
+		t.Fatalf("WorktreeDir %q is not under %q (rel=%q, err=%v)", prep.WorktreeDir, wtRoot, relWT, err)
+	}
+	wtParent := filepath.Dir(prep.WorktreeDir)
+	if filepath.Base(prep.WorktreeDir) != "wt" || !strings.HasPrefix(filepath.Base(wtParent), "auto-review-wt-7-") || filepath.Clean(filepath.Dir(wtParent)) != filepath.Clean(wtRoot) {
+		_ = prep.Cleanup()
+		t.Fatalf("WorktreeDir %q does not match <cloneRoot>/.worktrees/auto-review-wt-7-*/wt", prep.WorktreeDir)
+	}
+
+	if relTmp, err := filepath.Rel(isolatedTmp, prep.WorktreeDir); err == nil && relTmp != ".." && !strings.HasPrefix(relTmp, ".."+string(os.PathSeparator)) {
+		_ = prep.Cleanup()
+		t.Fatalf("WorktreeDir %q must not be under TMPDIR %q", prep.WorktreeDir, isolatedTmp)
+	}
+
+	if err := prep.Cleanup(); err != nil {
+		t.Fatalf("Cleanup: %v", err)
+	}
+	if _, err := os.Stat(prep.WorktreeDir); !os.IsNotExist(err) {
+		t.Fatalf("WorktreeDir still exists after Cleanup: %v", err)
+	}
+	if _, err := os.Stat(wtParent); !os.IsNotExist(err) {
+		t.Fatalf("worktree parent %q still exists after Cleanup: %v", wtParent, err)
+	}
+	info, err := os.Lstat(wtRoot)
+	if err != nil || !info.IsDir() {
+		t.Fatalf("expected worktree root %q preserved after Cleanup, info=%v err=%v", wtRoot, info, err)
+	}
+}

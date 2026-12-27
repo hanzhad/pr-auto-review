@@ -336,6 +336,40 @@ func EnsureCloneRoot(root string) (string, error) {
 	return root, nil
 }
 
+// EnsureWorktreeRoot creates or validates <cloneRoot>/.worktrees as a non-symlink 0700 directory.
+func EnsureWorktreeRoot(cloneRoot string) (string, error) {
+	root, err := EnsureCloneRoot(cloneRoot)
+	if err != nil {
+		return "", err
+	}
+	wtRoot := filepath.Join(root, ".worktrees")
+	info, err := os.Lstat(wtRoot)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		if err := os.MkdirAll(wtRoot, 0o700); err != nil {
+			return "", err
+		}
+		if err := os.Chmod(wtRoot, 0o700); err != nil {
+			return "", err
+		}
+		return wtRoot, nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("worktree root %q must not be a symlink", wtRoot)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("worktree root %q is not a directory", wtRoot)
+	}
+	if info.Mode().Perm() != 0o700 {
+		if err := os.Chmod(wtRoot, 0o700); err != nil {
+			return "", err
+		}
+	}
+	return wtRoot, nil
+}
+
 // ValidateRepoSlug verifies that slug has the form owner/repo without dot segments.
 func ValidateRepoSlug(slug string) (string, string, error) {
 	owner, name, ok := strings.Cut(slug, "/")

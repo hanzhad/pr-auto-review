@@ -60,7 +60,10 @@ func Prepare(ctx context.Context, req PrepareRequest) (PreparedReview, error) {
 		if tok, err = req.Forge.GitToken(ctx); err == nil {
 			if repoDir, err = gitops.Clone(ctx, gitops.CloneOptions{CloneRoot: req.CloneRoot, Repo: req.Repo, RemoteURL: req.RemoteURL, Token: tok}); err == nil {
 				if err = gitops.FetchPR(ctx, gitops.FetchPROptions{RepoDir: repoDir, PR: req.PR, BaseRef: prObj.BaseRef, Token: tok}); err == nil {
-					wtBase, err = os.MkdirTemp("", fmt.Sprintf("auto-review-wt-%d-*", req.PR))
+					var wtRoot string
+					if wtRoot, err = gitops.EnsureWorktreeRoot(filepath.Dir(filepath.Dir(repoDir))); err == nil {
+						wtBase, err = os.MkdirTemp(wtRoot, fmt.Sprintf("auto-review-wt-%d-*", req.PR))
+					}
 				}
 			}
 		}

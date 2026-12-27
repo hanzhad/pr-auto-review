@@ -29,6 +29,12 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 	base := shortTmpDir(t, "ar-dlock-*")
 	rtDir := filepath.Join(base, "rt")
 	matRoot := filepath.Join(base, "mat-root")
+	cloneRoot := filepath.Join(base, "clones")
+	wtRoot := filepath.Join(cloneRoot, ".worktrees")
+	orphanWT := filepath.Join(wtRoot, "auto-review-wt-42-stale")
+	orphanWTFile := filepath.Join(orphanWT, "wt", "nested.txt")
+	validRepo := filepath.Join(cloneRoot, "acme", "api")
+	validRepoFile := filepath.Join(validRepo, "README.md")
 	if err := os.MkdirAll(filepath.Join(rtDir, "material", "orphan-1"), 0o700); err != nil {
 		t.Fatalf("mkdir orphan material: %v", err)
 	}
@@ -40,6 +46,18 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 	}
 	if err := os.MkdirAll(filepath.Join(matRoot, "auto-review-material.stale"), 0o755); err != nil {
 		t.Fatalf("mkdir stale material root dir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(orphanWTFile), 0o700); err != nil {
+		t.Fatalf("mkdir orphan clone worktree: %v", err)
+	}
+	if err := os.WriteFile(orphanWTFile, []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write orphan clone worktree file: %v", err)
+	}
+	if err := os.MkdirAll(validRepo, 0o700); err != nil {
+		t.Fatalf("mkdir valid repo: %v", err)
+	}
+	if err := os.WriteFile(validRepoFile, []byte("keep\n"), 0o600); err != nil {
+		t.Fatalf("write valid repo file: %v", err)
 	}
 	if err := os.Chmod(rtDir, 0o700); err != nil {
 		t.Fatalf("chmod rtDir: %v", err)
@@ -62,6 +80,7 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 		ConfigExplicit: true,
 		RuntimeDir:     rtDir,
 		MaterialRoot:   matRoot,
+		CloneRoot:      cloneRoot,
 		Store:          secret.NewMemoryStore(),
 		ForgeFactory: func(context.Context, model.Config, model.RepoConfig, secret.Store) (forge.Forge, error) {
 			return newDaemonFakeForge(model.Identity{Login: "bot[bot]", IsApp: true}), nil
@@ -92,10 +111,17 @@ func TestDaemonLockUnlinkAndOrphanCleanup(t *testing.T) {
 		filepath.Join(rtDir, "material", "orphan-1"),
 		filepath.Join(rtDir, "worktree", "orphan-2"),
 		filepath.Join(matRoot, "auto-review-material.stale"),
+		orphanWT,
 	} {
 		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected orphan %q removed on startup, stat err=%v", p, err)
 		}
+	}
+	if info, err := os.Lstat(wtRoot); err != nil || !info.IsDir() {
+		t.Fatalf("expected worktree root %q preserved on startup, info=%v err=%v", wtRoot, info, err)
+	}
+	if _, err := os.Lstat(validRepoFile); err != nil {
+		t.Fatalf("expected valid cloned repo %q preserved on startup: %v", validRepoFile, err)
 	}
 	if _, err := os.Lstat(filepath.Join(rtDir, "cursor")); err != nil {
 		t.Fatalf("expected valid cursor preserved: %v", err)
