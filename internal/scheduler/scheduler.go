@@ -327,7 +327,9 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		cached, hasCached := rc.prCache[pr.Number]
 		sameSnap := hasCached && cached.sha == pr.HeadSHA && cached.baseRef == pr.BaseRef && (res.NotModified || cached.at.Equal(pr.UpdatedAt))
 		retargeted := hasCached && (cached.retargeted || (cached.baseRef != "" && cached.baseRef != pr.BaseRef))
-		if rr, ok := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]; ok && rr.SHA == pr.HeadSHA && cached.reReview == nil && ((rr.ErrorKind == "malformed_verdict" && !rr.Retryable) || (sameSnap && !rr.Retryable && rr.ErrorKind != "auth_fault" && rr.ErrorKind != "model_invalid")) {
+		rr, hasRR := s.recentResults[fmt.Sprintf("%s#%d", r.Repo, pr.Number)]
+		malformedBlocked := hasRR && rr.SHA == pr.HeadSHA && rr.ErrorKind == "malformed_verdict" && !rr.Retryable
+		if hasRR && rr.SHA == pr.HeadSHA && cached.reReview == nil && sameSnap && !rr.Retryable && rr.ErrorKind != "auth_fault" && rr.ErrorKind != "model_invalid" {
 			continue
 		}
 		if sameSnap && cached.skipDecided && cached.reReview == nil {
@@ -350,7 +352,23 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 			}
 			return findReReviewTrigger(rcList, icList, since, id), nil
 		}
-		if !sameSnap && rm.exactMatch && rm.exactCount <= maxReReviewsPerSHA && !strings.EqualFold(rm.latestExactState, "APPROVED") {
+		if malformedBlocked {
+			if !sameSnap {
+				malformedAt, parseErr := time.Parse(time.RFC3339, rr.At)
+				if parseErr != nil {
+					continue
+				}
+				trig, tErr := fetchReReview(malformedAt)
+				if tErr != nil {
+					return nil, &res.RateLimit, tErr
+				}
+				cached.reReview = trig
+				rc.prCache[pr.Number] = cached
+			}
+			if cached.reReview == nil {
+				continue
+			}
+		} else if !sameSnap && rm.exactMatch && rm.exactCount <= maxReReviewsPerSHA && !strings.EqualFold(rm.latestExactState, "APPROVED") {
 			trig, tErr := fetchReReview(rm.latestExactAt)
 			if tErr != nil {
 				return nil, &res.RateLimit, tErr
@@ -407,10 +425,11 @@ func (s *Scheduler) pollRepo(ctx context.Context, cfg model.Config, rtDir string
 		if err != nil {
 			return nil, &res.RateLimit, err
 		}
-		if ci.State == model.CIPending {
+		ciState := effectiveCIState(ci, d.CheckRunName, id)
+		if ciState == model.CIPending {
 			rc.ciPending[pr.Number] = true
 			continue
-		} else if delete(rc.ciPending, pr.Number); (ci.State == model.CIFailed && ciGate) || fault {
+		} else if delete(rc.ciPending, pr.Number); (ciState == model.CIFailed && ciGate) || fault {
 			continue
 		}
 		if cached.retargeted {
@@ -503,7 +522,7 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 	mu.Lock()
 	defer mu.Unlock()
 	snap.Active = slices.DeleteFunc(snap.Active, func(a model.ActiveReview) bool { return a.Repo == job.r.Repo && a.PR == job.pr.Number })
-	rr := model.RecentResult{SHA: job.pr.HeadSHA, Attempts: 1, At: nowUTC(), Result: cmp.Or(string(res.Verdict.Kind), "clean")}
+	rr := model.RecentResult{SHA: job.pr.HeadSHA, Attempts: 1, At: s.now().UTC().Format(time.RFC3339), Result: cmp.Or(string(res.Verdict.Kind), "clean")}
 	if prev := s.recentResults[key]; prev.SHA == job.pr.HeadSHA {
 		rr.Attempts = prev.Attempts + 1
 	}
@@ -523,6 +542,14 @@ func (s *Scheduler) execJob(ctx context.Context, cfg model.Config, sc *secret.Sc
 			}
 		} else if strings.HasPrefix(rr.Reason, "worker panic:") {
 			rr.ErrorKind = "panic"
+		}
+		if job.reReview != nil && (rr.Retryable || rr.ErrorKind == "auth_fault" || rr.ErrorKind == "model_invalid") {
+			if rc := s.repos[strings.ToLower(job.r.Repo)]; rc != nil {
+				if ce, ok := rc.prCache[job.pr.Number]; ok && ce.sha == job.pr.HeadSHA && ce.reReview == nil {
+					ce.reReview = job.reReview
+					rc.prCache[job.pr.Number] = ce
+				}
+			}
 		}
 	}
 	if s.recentResults[key] = rr; len(s.recentResults) > 500 {

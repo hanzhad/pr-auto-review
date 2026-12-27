@@ -111,6 +111,8 @@ type CICheckItem struct {
 	Name       string
 	Status     string
 	Conclusion string
+	Kind       string
+	AppSlug    string
 }
 
 type Identity struct {

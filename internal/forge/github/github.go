@@ -349,7 +349,14 @@ func (b *baseClient) GetCIStatus(ctx context.Context, repo, headSHA string) (mod
 	} {
 		var resp struct {
 			WorkflowRuns []model.CICheckItem `json:"workflow_runs"`
-			CheckRuns    []model.CICheckItem `json:"check_runs"`
+			CheckRuns    []struct {
+				Name       string `json:"name"`
+				Status     string `json:"status"`
+				Conclusion string `json:"conclusion"`
+				App        struct {
+					Slug string `json:"slug"`
+				} `json:"app"`
+			} `json:"check_runs"`
 		}
 		if st, _, err := b.doJSON(ctx, http.MethodGet, b.baseURL+ep.path, nil, "", &resp); st == http.StatusForbidden {
 			out.Unreadable = append(out.Unreadable, ep.name)
@@ -358,7 +365,20 @@ func (b *baseClient) GetCIStatus(ctx context.Context, repo, headSHA string) (mod
 			return model.CIStatus{}, err
 		}
 		readable++
-		for _, item := range append(resp.WorkflowRuns, resp.CheckRuns...) {
+		for _, item := range resp.WorkflowRuns {
+			item.Kind = "workflow_run"
+			out.Items = append(out.Items, item)
+			pending = pending || item.Status != "completed"
+			failed = failed || (item.Status == "completed" && isFailedConclusion(item.Conclusion))
+		}
+		for _, cr := range resp.CheckRuns {
+			item := model.CICheckItem{
+				Name:       cr.Name,
+				Status:     cr.Status,
+				Conclusion: cr.Conclusion,
+				Kind:       "check_run",
+				AppSlug:    cr.App.Slug,
+			}
 			out.Items = append(out.Items, item)
 			pending = pending || item.Status != "completed"
 			failed = failed || (item.Status == "completed" && isFailedConclusion(item.Conclusion))
@@ -375,7 +395,7 @@ func (b *baseClient) GetCIStatus(ctx context.Context, repo, headSHA string) (mod
 	} else {
 		readable++
 		for _, s := range cs.Statuses {
-			out.Items = append(out.Items, model.CICheckItem{Name: s.Context, Status: s.State, Conclusion: s.State})
+			out.Items = append(out.Items, model.CICheckItem{Name: s.Context, Status: s.State, Conclusion: s.State, Kind: "commit_status"})
 			pending, failed = pending || s.State == "pending", failed || s.State == "failure" || s.State == "error"
 		}
 		pending = pending || (len(cs.Statuses) > 0 && cs.State == "pending")
